@@ -39,6 +39,9 @@ unhealthy. No one holds the RC stick.
 - **A 2D 360° lidar will be added soon** (RPLIDAR C1 or D500 / STL-19P, whichever is bought):
   side/rear obstacles, 360° collision stop, localization aid. The camera stays primary for terrain.
 - **A second Pi will be added for telemetry + WFB-NG only.** This Pi keeps autonomy.
+  > ⚠️ **Superseded by operator decision 2026-11-28:** the second Pi (`ROZ-NAV2`) runs the depth
+  > camera, scans and Nav2, and the companion keeps every FC-facing link and WFB-NG. See
+  > [`roz_nav2_compute_node.md`](roz_nav2_compute_node.md). The line above is kept as the 11-10 direction.
 
 ## Facts corrected by this direction
 
