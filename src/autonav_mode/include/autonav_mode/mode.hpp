@@ -115,6 +115,16 @@ static constexpr double kFootprintMargin = 0.06;      // [m]
 // not enough to lunge. An asymmetric skid-steer spin TRANSLATES, which is how an
 // ungated yaw leg reached the wall despite the forward brake working correctly.
 static constexpr double kBlockedYawRate = 0.3;   // [rad/s] max |yaw| while blocked
+// NO-PIVOT GUARD, added 2026-11-29 (operator: "no pivots from rest"). The rover has
+// NO side or rear sensing, so a turn on the spot swings the 0.73 m body through space
+// nothing on it can see. Nav2's PreferForward critic does NOT prevent this: measured
+// disarmed 11-29, 198/200 /cmd_vel samples were in-place rotation with it loaded.
+// So the funnel enforces a minimum turning radius: |yaw| <= |speed| / radius.
+// Zero speed => zero yaw. Applied AFTER the reflex, so a blocked rover STOPS rather
+// than rotating away at kBlockedYawRate (that rotation is exactly the blind pivot).
+// 0.30 m > half the 0.31 m track => the inner wheels still roll forward in a turn.
+// The floor (0.155 = track/2) is what makes "no pivot" true; it cannot be disabled.
+static constexpr double kMinTurnRadius = 0.30;   // [m]
 
 class AutoNavMode : public px4_ros2::ModeBase {
  public:
@@ -165,6 +175,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
         readOnly(0.0, 0.15));
     _blocked_yaw_rate = node.declare_parameter<double>("collision.blocked_yaw_rate", kBlockedYawRate,
         readOnly(0.0, 1.00));
+    _min_turn_radius = node.declare_parameter<double>("guard.min_turn_radius", kMinTurnRadius,
+        readOnly(0.155, 2.00));
     // When /scan is stale/absent: true = fail-safe (block forward, no blind driving),
     // false = permit forward with no perception (drivetrain-only bench runs).
     _require_scan = node.declare_parameter<bool>("collision.require_scan", true, readOnly());
@@ -241,6 +253,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
         _require_scan ? "yes" : "no", _min_valid_fraction * 100.0,
         _footprint_front, _footprint_half_width, _footprint_margin,
         _blocked_yaw_rate);
+    RCLCPP_INFO(_node.get_logger(), "AutoNav no-pivot guard ON: |yaw| <= |speed| / %.3fm",
+        _min_turn_radius);
 
     // Passive diagnostic: reports the collision-stop decision continuously,
     // even while disarmed/inactive, so the brake can be validated on stands
@@ -298,6 +312,15 @@ class AutoNavMode : public px4_ros2::ModeBase {
             yaw_rate, std::copysign(cap, yaw_rate), frontClearance());
         yaw_rate = std::copysign(cap, yaw_rate);
       }
+    }
+
+    // No-pivot guard: last, so it also sees the speed the reflex left. See kMinTurnRadius.
+    const float max_yaw = std::abs(speed) / static_cast<float>(_min_turn_radius);
+    if (std::abs(yaw_rate) > max_yaw) {
+      RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
+          "no-pivot guard: yaw %.2f -> %.2f rad/s at speed %.2f m/s",
+          yaw_rate, std::copysign(max_yaw, yaw_rate), speed);
+      yaw_rate = std::copysign(max_yaw, yaw_rate);
     }
 
     _rover_setpoint->update(speed, yaw_rate);
@@ -498,6 +521,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
   double _min_valid_fraction{kMinValidFraction};
   double _front_overhang{kFrontOverhang};
   double _blocked_yaw_rate{kBlockedYawRate};
+  double _min_turn_radius{kMinTurnRadius};
 
   // collision-stop state
   float _front_min_range{std::numeric_limits<float>::infinity()};
