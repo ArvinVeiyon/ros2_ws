@@ -164,9 +164,15 @@ controller_server:
       #   PreferForward penalises ROTATING IN PLACE and REVERSING  <- the guard we need
       #   Twirling      penalises ALL yaw, including the useful arc <- this was what
       #                 stopped every turn; it stays OUT.
-      # THE CONFIGURATION T3 PASSED ON, 2026-09-19. Restored verbatim.
+      # THE CONFIGURATION T3 PASSED ON, 2026-09-19, was the list WITHOUT
+      # PreferForward -- the "RE-ADDED at 15" note above never reached the list
+      # (true since 79c82bf), so there was NO spin guard on T3.
+      # 2026-11-29: PreferForward ACTUALLY ADDED at 15, alone, before T4 (blocked
+      # corridor = the pivot case). Twirling stays OUT. Verify DISARMED first:
+      # /cmd_vel must show no in-place rotation.
       critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "ObstacleFootprint",
-                "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
+                "GoalAlign", "PathAlign", "PathDist", "GoalDist", "PreferForward"]
+      PreferForward.scale: 15.0
       BaseObstacle.scale: 0.02
       ObstacleFootprint.scale: 32.0
       PathAlign.scale: 32.0
