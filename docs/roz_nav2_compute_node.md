@@ -166,13 +166,14 @@ or they sit at 0 Hz indefinitely.
    CLI is not a reliable ruler). Confirm `rover-odometry` publishes `/odom`.
 2. **ROZ-NAV2 perception** (enabled at boot; verify, don't assume): `rover-camera` →
    `rover-scan` → `rover-scan-3d` all `active`, **and** rates measured, e.g. `~/hz_probe.py`.
-3. **Nav2 on ROZ-NAV2:** `sudo systemctl start rover-nav2`. Confirm the controller no longer
+3. **Nav2 on ROZ-NAV2:** `rover-nav2` is ENABLED at boot there (2026-11-29); verify it logs
+   "Managed nodes are active". ⛔ never launch Nav2 by hand beside the service. Confirm the controller no longer
    logs `Timed out waiting for transform from base_link to odom`.
 4. **AutoNav registration on the companion**, disarmed: restart `rover-autonav-mode` and confirm
    the arming-check handshake (not `is-active`). 🔴 PX4 will not register an external mode while
    armed, and an FC reboot wipes the registration without the node noticing.
-5. Arming and run procedure: `setup_manual.md` §D6. 🔴 Armed autonomy is still **held** on the
-   companion 5 V rail (§6).
+5. Arming and run procedure: `setup_manual.md` §D6. ✅ The 5 V hold was lifted by the operator
+   2026-11-29.
 
 Stopping a run: stop `rover-nav2` on ROZ-NAV2. Restarting it also clears the costmaps.
 
@@ -180,7 +181,7 @@ Stopping a run: stop `rover-nav2` on ROZ-NAV2. Restarting it also clears the cos
 
 ## 8. Verification checklist
 
-| Check | Pass criterion | 2026-11-28 |
+| Check | Pass criterion | 2026-11-28 → 11-29 |
 |---|---|---|
 | Hostname / IP survive a reboot | `ROZ-NAV2`, `10.10.10.11` | ✅ |
 | Time synced to companion | timesyncd synchronised to 10.10.10.10 | ✅ |
@@ -188,51 +189,36 @@ Stopping a run: stop `rover-nav2` on ROZ-NAV2. Restarting it also clears the cos
 | 5 V rail, camera at 30 fps | 0 samples < 4.9 V, `0x0` | ✅ |
 | Camera + scans at rate | depth/points/scan ≈ 30 Hz | ✅ |
 | Cross-host DDS | companion receives ROZ-NAV2 topics | ✅ (camera gyro) |
-| Companion `/odom` + `/tf` at ROZ-NAV2 | non-zero rate, no extrapolation errors | ❌ **blocked: no FC DDS (§9 item 1)** |
-| TF latency across the link | 📋 to be measured with FC up | — |
-| Nav2 active, TF available | no `Timed out waiting for transform` | ❌ blocked by the item above |
-| No duplicate FC-side nodes on ROZ-NAV2 | `rover-odometry`, `rover-autonav-mode` inactive and masked | ❌ §9 item 2 |
+| Companion `/odom` + `/tf` at ROZ-NAV2 | non-zero rate, no extrapolation errors | ✅ 11-29: `/odom` + `/tf` 100 Hz, 1 publisher |
+| TF latency across the link | `/odom` header age at ROZ-NAV2 | ✅ 11-29: median 1.2 ms, p95 2.1, max 4.3 (clock offset 35 µs, ping 0.24 ms) |
+| Nav2 active, TF available | no `Timed out waiting for transform` | ✅ 11-29 |
+| No duplicate FC-side nodes on ROZ-NAV2 | `rover-odometry`, `rover-autonav-mode` inactive and masked | ✅ 11-29 (14 units masked) |
 
 ---
 
 ## 9. Open items
 
-1. 🔴 **FC → companion uXRCE-DDS link is down, and has been since about 2026-11-15** — *not* caused
-   by the PSU swap. Evidence:
-   - The agent journal's last `session established` is stamped 11-13. Boots before the RTC fit
-     on 11-15 have a wrong clock, so treat that date as approximate. Every agent start since then
-     (12) has had no session.
-   - MAVLink on TELEM2 is healthy.
-   - The FC config is correct: `UXRCE_DDS_CFG`=103 (TELEM3), `SER_TEL3_BAUD`=921600, matching
-     the agent's `ttyAMA4` at 921600. It was read only, nothing written.
-   - With the agent stopped, **0 bytes** arrived on `ttyAMA4` in 5–6 s. An FC reboot and a
-     cable reseat at the FC changed nothing.
-   - 🔑 **The discriminator:** the companion's UART4 **TX, GPIO12 (header pin 32), reads LOW
-     constantly**. Every other UART TX idles HIGH (GPIO4/5, 14/15). Something is pulling the TX
-     line to ground. Header pins 30 and 34 are GND, adjacent to 32/33.
-   - The only `config.txt` change on 11-15 was `dtparam=rtc_bbat_vchg` (RTC battery). Fitting
-     the battery meant handling the Pi, so a disturbed UART4 connector is the prime suspect.
-   - ⏭ **Next test:** unplug the UART4 cable at the Pi header and re-read GPIO12. HIGH means the
-     cable or seating is at fault; still LOW means the GPIO12 pad is damaged, so move DDS to
-     another UART (config change, operator approval).
-   - Until fixed, there is no `/odom`, no TF and no AutoNav registration.
-2. 🔴 **`rover-nav2` pulls FC-side nodes onto ROZ-NAV2.** The unit (identical on both hosts) has
-   `Wants=rover-camera rover-scan rover-odometry rover-autonav-mode`, so starting Nav2 on ROZ-NAV2
-   **started its disabled `rover-odometry` and `rover-autonav-mode`** (observed 2026-11-28 11:03).
-   Today the extra odometry publishes nothing because there is no FC data. With DDS restored it
-   would publish a second `/odom` and `odom→base_link`. ⏭ **Fix, awaiting operator approval:** on
-   ROZ-NAV2 only, `systemctl stop` + `mask rover-odometry rover-autonav-mode`. `Wants=` tolerates
-   a masked unit, and `unmask` reverts. A drop-in cannot clear an inherited `Wants=`.
-3. ⚠️ **`wifibroadcast@drone` is still `enabled` on ROZ-NAV2** (inactive today, no radio NIC
-   fitted). The commissioning notes recorded it disabled. ⏭ `systemctl disable wifibroadcast@drone`
-   on ROZ-NAV2, awaiting approval.
-4. ⚠️ `autonav_goal.md` still describes the second Pi as telemetry + WFB only. A pointer to this
-   document has been added there. The operator's text itself is unchanged.
-5. ⚠️ Companion `Linger=no` (see §5.1).
-6. 📋 Measure TF/`/odom` rate and latency at ROZ-NAV2 with the FC up, then decide whether Nav2's
-   `transform_tolerance` needs to change for the extra network hop.
-7. 📋 Loaded 5 V verify on the companion with the new PSU. Lifting the armed-autonomy hold depends
-   on it.
+*Rewritten 2026-11-29. Closed since 11-28: FC DDS (pin misconnection at the header, fixed by the
+operator 11-28 21:20) · the `Wants=` coupling and `wifibroadcast@drone` (14 companion units masked
+on ROZ-NAV2, unit files moved to `/etc/systemd/system/.companion-units-removed-20261129/`) · the
+TF/`/odom` latency measurement (§8) · the companion 5 V hold (lifted by the operator).*
+
+1. ⚠️ **Peer shutdown — installed 2026-11-29, real power-off NOT yet tested.** Companion unit
+   `nav2-peer-power.service` (oneshot, `RemainAfterExit`, `After=network-online`, `User=roz`);
+   its ExecStop runs `/usr/local/bin/nav2-peer-poweroff`, which acts **only when a poweroff/halt
+   job is queued**: it ssh's `sudo -n /sbin/shutdown -h now` to 10.10.10.11 and waits up to 30 s
+   for ping to stop. Companion **reboot ⇒ ROZ-NAV2 stays up**; a manual `systemctl stop` of the
+   unit also leaves it up (✅ tested). No sudoers change was needed — ROZ-NAV2 already allows
+   NOPASSWD `/sbin/shutdown`. Sources: `codex-work/System_files/`. ⏭ test one real companion
+   power-off (G-Control or RC CH10 1514) with the operator present. Manual fallback:
+   `ssh roz@10.10.10.11 sudo shutdown -h now`.
+2. ⚠️ `autonav_goal.md` still describes the second Pi as telemetry + WFB only (pointer added there).
+3. ⚠️ Companion `Linger=no` (see §5.1).
+4. ⚠️ Colour fps fell 27.5 → 20.8 (set 30) on 11-29 with rail `0x0`; depth unaffected. Log the
+   colour rate over minutes. `depth_registration:=true` ⇒ a colour death takes depth with it.
+5. ℹ️ **No extra heartbeat is needed between the Pis.** If ROZ-NAV2 or the cable dies, the
+   companion's `/cmd_vel` watchdog (`kCmdVelTimeout` 0.5 s in `autonav_mode`) zeroes the setpoint.
+   If the companion dies, Nav2 cannot reach PX4 at all; what PX4 does then is test N6 (open).
 
 ---
 
@@ -242,3 +228,4 @@ Stopping a run: stop `rover-nav2` on ROZ-NAV2. Restarting it also clears the cos
 |---|---|
 | 2026-11-28 | Node commissioned: clone de-duplicated, network/time, linger, USB current, workspace synced. Camera stack moved from the companion. |
 | 2026-11-28 | PSUs swapped on both Pis. ROZ-NAV2 rail verified at 15 and 30 fps (§6). Camera restored to `depth_fps:=30`. `rover-camera`, `rover-scan`, `rover-scan-3d` enabled at boot. `rover-nav2` started (flat config). FC DDS fault and the `Wants=` coupling found (§9). |
+| 2026-11-29 | 14 companion units masked on ROZ-NAV2; `rover-nav2` enabled there. Link latency measured (1.2 ms median). uXRCE agent stays on the companion (FC TELEM3 is wired there). Peer-shutdown unit installed on the companion (§9 item 1). |

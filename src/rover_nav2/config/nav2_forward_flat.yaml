@@ -161,15 +161,19 @@ controller_server:
       # 2026-09-19 (late): PreferForward RE-ADDED at 15 after a pivot-in-place
       # failure (159/260 samples rotating, 0.14 m travelled, goal aborted).
       # THE TWO CRITICS DO DIFFERENT JOBS AND MUST NOT BE LUMPED TOGETHER:
-      #   PreferForward penalises ROTATING IN PLACE and REVERSING  <- the guard we need
+      #   PreferForward penalises REVERSING, STANDING STILL, and |theta| scaled
+      #                 (2026-11-29: NOT a pivot guard -- see the note below)
       #   Twirling      penalises ALL yaw, including the useful arc <- this was what
       #                 stopped every turn; it stays OUT.
       # THE CONFIGURATION T3 PASSED ON, 2026-09-19, was the list WITHOUT
       # PreferForward -- the "RE-ADDED at 15" note above never reached the list
       # (true since 79c82bf), so there was NO spin guard on T3.
-      # 2026-11-29: PreferForward ACTUALLY ADDED at 15, alone, before T4 (blocked
-      # corridor = the pivot case). Twirling stays OUT. Verify DISARMED first:
-      # /cmd_vel must show no in-place rotation.
+      # 2026-11-29: PreferForward ACTUALLY ADDED at 15, alone. DISARMED check, lateral
+      # goal 1.2 m left: 198/200 /cmd_vel samples still in-place rotation (vx <= 0.032).
+      # Caveat: disarmed, /odom vx stays 0, so DWB's window caps vx near 0.05 and the
+      # test over-reports pivots. Either way it is NOT the spin guard -- that is now the
+      # no-pivot guard in autonav_mode (mode.hpp kMinTurnRadius, |yaw| <= |v| / 0.30 m).
+      # Keep or drop PreferForward = operator call (pending).
       critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "ObstacleFootprint",
                 "GoalAlign", "PathAlign", "PathDist", "GoalDist", "PreferForward"]
       PreferForward.scale: 15.0
@@ -188,9 +192,10 @@ controller_server:
       # it cannot go forward, and this rover has NO rear or side sensing, so a
       # spin drives it through space nothing on it can see. Both critics are
       # stock dwb_critics plugins, already built here.
-      #   PreferForward penalises trajectories with |x| < strafe_x while
-      #   |theta| > strafe_theta -- i.e. rotating on the spot -- and anything
-      #   with x < 0. Twirling penalises |theta| generally.
+      #   CORRECTED 2026-11-29 from dwb_critics/prefer_forward.hpp: PreferForward
+      #   returns the penalty if x < 0, or if x < strafe_x AND |theta| < strafe_theta
+      #   (i.e. nearly STOPPED); otherwise theta_scale * |theta|. It does NOT single
+      #   out rotation on the spot. Twirling penalises |theta| generally.
       # These are FIRST-CUT weights, deliberately strong but not infinite: if
       # rotation is genuinely the only option DWB can still pick it, and T4's
       # criterion is that it does NOT. Re-tune against the T4 /cmd_vel log.
