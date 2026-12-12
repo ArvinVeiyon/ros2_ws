@@ -12,17 +12,11 @@ ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collis
   - logs: `log/`
 - Local helper script: `fake_vo.py`
 
-## Branching
-- Primary working branch: `main_dev`
-- Stable reference branch: `main`
-- Latest release branch: `release/2026-02-22`
-- Latest release tag: `release-20260222`
-
-## Current Release Alignment (2026-02-22)
-- `main_dev` -> `115a91b`
-- `release/2026-02-22` -> `115a91b`
-- `release-20260222` -> `115a91b`
-- Status: working branch, current release branch, and current release tag are aligned to the same commit.
+## Branching and releases
+- Working branch: `main` (there is no `main_dev` any more)
+- Latest release tag: **`v1.3.0`** (2026-12-12) — notes in [`releases/v1.3.0.md`](releases/v1.3.0.md).
+  Previous: `v1.2.0` (2026-08-01); `release-20260222` / branch `release/2026-02-22` are historical.
+- Tools catalogue: [`TOOLS.md`](TOOLS.md) · docs index: [`docs/README.md`](docs/README.md)
 
 ## Workspace Package Map (`src/`)
 - PX4 interface and messages:
