@@ -460,7 +460,7 @@ def main():
         print(f'⛔ rover-ekf-bridge is {br}, not active.')
         print('   Without it PX4 has no velocity estimate at all and this run proves nothing.')
         print('   Start it (FLOOR ONLY - wheels-up is a limit-cycle hazard):')
-        print('     printf \'1987\\n\' | sudo -S systemctl start rover-ekf-bridge')
+        print('     printf \'<pw>\\n\' | sudo -S systemctl start rover-ekf-bridge')
         return 2
 
     rclpy.init()

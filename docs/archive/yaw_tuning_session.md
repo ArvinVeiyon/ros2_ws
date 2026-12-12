@@ -21,7 +21,7 @@ forward (was ~700–850 rpm yaw vs ~156 rpm forward on stands — gains were tun
 systemctl is-active rover-camera rover-scan rover-odometry rover-autonav-mode   # expect: active x4
 
 # 2. start the bridge BY HAND (deliberately not enabled — AutoNav can't arm without it)
-printf '1987\n' | sudo -S systemctl start rover-ekf-bridge
+printf '<pw>\n' | sudo -S systemctl start rover-ekf-bridge
 
 # 3. confirm EKF has real velocity (and /odom is flowing = bus powered)
 source /opt/ros/jazzy/setup.bash && source ~/ros2_ws/install/setup.bash
@@ -64,7 +64,7 @@ Two questions the baseline answers:
 ## Teardown
 
 - [ ] Disarm
-- [ ] `printf '1987\n' | sudo -S systemctl stop rover-ekf-bridge`
+- [ ] `printf '<pw>\n' | sudo -S systemctl stop rover-ekf-bridge`
 - [ ] Leave FC in **Hold**, rover safe
 - [ ] Record the chosen `RO_YAW_RATE_P/I` values + the baseline/after rpm numbers back in `roadmap.md` and memory
 
