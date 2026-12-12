@@ -77,10 +77,44 @@ lost. ⚠️ The window included RC driving with all four ESCs on USB.
 4. Session B standoff ladder, then T4, T5 ⇒ **M2 done**.
 5. Desk, in parallel: relocalization 0/20 diagnosis.
 6. Fit the lidar: Nav2 obstacle source, then reflex, then localization. One change at a time.
-7. Wire `/scan_3d` into the planner (G4), then height map + traversability cost. Test course:
+7. Wire `/scan_3d` into the planner (G4), then height map + traversability cost *(→ 12-12: `ground_hazard`, now step 4)*. Test course:
    ramp, kerb, hole.
-8. Visual odometry for no-GPS outdoor; GPS as aid.
+8. Visual odometry for no-GPS outdoor; GPS as aid. *(→ 12-12: parked; GPS pulled forward)*
 9. M3 mapped patrol + health monitor + return to base.
 10. QGC map view and click-to-go.
 
 Live status of each step is tracked in the memory `todos.md`, section "AUTONAV GOAL — ORDER OF WORK".
+
+> ⚠️ **Order revised by the operator on 2026-12-12 — see the next section.** The list above is kept as the 11-10 direction.
+
+## Revision 2026-12-12 — testing moves outdoors; order of work revisited
+
+Operator: *"we test outdoor mostly, no more indoor, due to safety concern."* The goal and the
+IS / IS NOT lists above are unchanged. Whether the product venue also changes is not yet stated.
+
+Every pending item was checked against the goal. New order:
+
+1. **Outdoor safety basics** (O5 pulled forward): RC range, speed cap, kill switch (ch12) at range,
+   test-area boundary, and the failsafe decisions (N5) — RC loss does not disarm today (`NAV_RCL_ACT` = 1).
+2. **Standoff at Nav2 speed (0.35 m/s) + formal kill-switch test (S1)** — one session.
+3. **Yaw re-check in Manual on the outdoor surface**, with one dry pivot (replaces old steps 1–2).
+4. **Ground hazards into Nav2** — `ground_hazard` package (steps, holes, slopes, rough ground,
+   remembered in the odom frame); add slope against gravity. Replaces old step 7.
+5. **T4 (blocked ⇒ stop and report, because of the no-pivot guard) and T5** ⇒ M2 done.
+6. **Reflex corridor-validity gate (N8)** and the **companion-crash test (N6)**.
+7. **GPS as the outdoor position aid** (O2 pulled forward) — first confirm a GPS is fitted to the rover.
+8. **360° lidar** (D500): Nav2 source → reflex → localization.
+9. **Health monitor, waypoints, return to base (ours, through Nav2), blocked/lost handling,
+   registration watchdog** ⇒ M3.
+10. **QGC map view and click-to-go.**
+
+Desk, in parallel and lower than before: relocalization on a saved map (0/20).
+
+Smaller: motor tuning reduced to one pivot check; `PreferForward` dropped (the no-pivot guard in
+`autonav_mode` does the job); CPU budget checked per Pi. Turning on the spot stays blocked until the
+lidar and the ground map can show the turning circle clear.
+
+Dropped or parked: the reflex commanding a brake (VESC firmware), the ESC zero-dropout figure, the
+second coast run, T1 re-examination, the FC heading fault for the rover (a drone issue),
+`vehicle_angular_velocity` over DDS, odometry CPU profiling, the deck crop (already done), visual
+odometry (old step 8), and outdoor lidar SLAM / GPS waypoint Nav2 (O3, O4) until M3.
