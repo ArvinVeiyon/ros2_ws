@@ -332,6 +332,14 @@ Each layer lands as its own commit(s) on `main`; tag `v1.2.0` when L7 passes.
   `/camera/accel/sample` after fitting, as was done on 07-21. See the AFTER-FITTING checklist at the
   foot of `launch/depth_to_scan.launch.py`.
 
+  **Update 2026-12-19 — camera remounted at the FRONT EDGE (CAMMOUNT v1.1, operator decision 12-18).**
+  The 07-26 centre mount above is superseded. Live TF (`a6fe477`): **`cam_x 0.331`, `cam_y +0.0475`**
+  (`camera_link` = the left IR depth lens, per the driver's own TF), **`cam_z 0.332`**, pitch **0.0315**
+  (1.81° nose-down vs the deck: camera IMU minus PX4 attitude), roll 0. x/z from CAD + the 0.267 deck
+  tape, not yet taped as built. Accepted cost: a ~0.26 m blind strip ahead of the nudge bar.
+  ⚠️ `front_overhang` 0.337 and the reflex footprint constants in `mode.hpp` still describe the old
+  mount — fix, rebuild and re-run the standoff before any armed run. Detail: `rover_geometry.md` §2.
+
   *Throughput note.* Depth delivers ~24 Hz against a configured 30, and `/scan` ~20 Hz — suspect CPU/USB
   contention with `vision_streaming` on the LG FPV camera (R6 compute budget). Not blocking; revisit if
   Nav2 costmap updates lag.

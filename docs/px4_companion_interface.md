@@ -210,7 +210,9 @@ VIO estimates pose *"relative to a local starting position"*.
   sensor focal point in body frame … relative to vehicle centre of gravity"*. Today the velocity
   comes from **wheel odometry at the body frame**, so zero is right. 🔑 **The moment a
   CAMERA-derived pose is fed, these must be set from the measured mount** — and we already have the
-  numbers from G0 (`front_overhang` 0.337, `cam_z` 0.305). ⛔ Do not enable position fusion without
+  numbers from G0 (`front_overhang` 0.337, `cam_z` 0.305) — 🔄 **superseded by the 2026-12-19 front
+  remount: lever arm `camera_link` = (0.331, +0.0475, 0.332) m in `base_link`** (`rover_geometry.md` §2;
+  `front_overhang` to re-measure). ⛔ Do not enable position fusion without
   setting them: an unmodelled lever arm turns yaw rate into spurious lateral velocity.
 * ⚠️ **`EKF2_EV_DELAY` reads 0.0 — untuned.** PX4: estimate the IMU-to-vision offset from logs, then
   *"vary the parameter to find the value that yields the lowest EKF innovations during dynamic

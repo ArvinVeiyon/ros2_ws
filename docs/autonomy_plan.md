@@ -170,6 +170,9 @@ building outdoor**, because it determines whether RTL is a PX4 behaviour or a Na
   and would be published as an obstacle. The comment there says "5.0, not 8.0 ... indoors the extra
   range was never used. **Re-derive if cam_z changes.**" ⏭ **Outdoors that re-derivation is exactly
   the work**, because range_max is what caps safe mission speed.
+  🔄 **2026-12-19 front remount:** `cam_z` 0.332, pitch 1.81° nose-down ⇒ the floor now enters the
+  band at **~4.1 m** (lower edge 0.049 + tan 1.81° per metre). The 6.25 m figure ignored pitch; with
+  the 09-10 pitch it was also ~4.1 m. `range_max` 5.0 unchanged so far → `rover_geometry.md` §2.
 * ⚠️ Speed arithmetic: at 0.6 m/s a 235 ms perception gap is ~14 cm.
 * 92 deg FOV => cannot see a hazard approaching from the side.
 * Gemini 336L **is** outdoor-capable (the old "blind in sunlight" note was wrong).

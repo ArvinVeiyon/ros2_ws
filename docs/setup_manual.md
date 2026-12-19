@@ -368,7 +368,8 @@ ros2 launch orbbec_camera gemini_330_series.launch.py \
 Two nodes:
 
 **`static_transform_publisher`** — publishes `base_link → camera_link` from launch arguments
-`cam_x/y/z`, `cam_yaw/pitch/roll`. Current: `(0.000, 0.000, 0.305)`, pitch 0.0406, roll 0.0100 rad.
+`cam_x/y/z`, `cam_yaw/pitch/roll`. Current (2026-12-19 front remount, `a6fe477`): `(0.331, 0.0475, 0.332)`, pitch 0.0315, roll 0 rad. (Was `(0.000, 0.000, 0.305)`, pitch 0.0406 → 0.0251, roll 0.0100 → −0.0078.) → `rover_geometry.md` §2.
+⚠️ **The service runs on ROZ-NAV2 (`10.10.10.11`)**; restarting it needs sudo there. Sync the launch file first (`git push roz@10.10.10.11:ros2_ws main:sync-from-companion`, then `git merge --ff-only sync-from-companion` on ROZ-NAV2).
 ⛔ This is the **only** source of that transform — never repoint this service at `/scan_3d`.
 
 **`depthimage_to_laserscan_node`**
@@ -432,7 +433,7 @@ perception loss fails safe.
 | `collision.clear_distance` | 0.50 m | hysteresis |
 | `collision.sector_half_angle` | 0.35 rad | |
 | `collision.corridor_half_width` | 0.275 m | plate half-width + heading margin |
-| `collision.front_overhang` | 0.337 m | makes thresholds mean **bumper** clearance |
+| `collision.front_overhang` | 0.337 m | makes thresholds mean **bumper** clearance. 🔴 **STALE since the 12-19 front remount** (nominal ~0.038 m) — reflex stops ~0.30 m early until re-measured + rebuilt |
 | `collision.footprint_front` | 0.345 m | |
 | `collision.footprint_half_width` | 0.225 m | |
 | `collision.footprint_margin` | 0.06 m | |

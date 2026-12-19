@@ -207,7 +207,9 @@ new requirement is the Orbbec wrapper plus a USB3 port.
 
 🔴 **The camera MUST stay bolted to the rover — re-route the cable, do not hand-carry it.** The
 mount geometry is load-bearing (`cam_x 0.00`, `cam_z 0.305`, pitch 2.33° nose-down, as-built in
-`rover_geometry.md`). Hand-carrying builds a map from a trajectory the rover cannot reproduce.
+`rover_geometry.md`). 🔄 **2026-12-19: camera moved to the FRONT EDGE** (`cam_x 0.331`, `cam_y +0.0475`,
+`cam_z 0.332`, pitch 1.81°) ⇒ **every map/bag recorded before 12-19 (incl. `house_map_v4.db`) used the
+OLD mount**; replaying them with the new TF is wrong. Hand-carrying builds a map from a trajectory the rover cannot reproduce.
 
 **The design question: where does `/odom` come from?**
 - **Preferred — laptop joins the ROS2 domain over WFB and subscribes to `/odom`.** This works

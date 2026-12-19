@@ -40,6 +40,7 @@ An interposer node on the `/cmd_vel` topic could be routed around; a clamp in `u
   (rover parked square against a flat wall, zero gap: 178 consecutive scans, min == max == 0.337 m);
   it agrees with the 0.345 m `base_link`→plate-tip figure in the requirements doc to within 8 mm.
   **Re-measure the same way after any camera remount.**
+  🔴 **2026-12-19: the camera was remounted at the FRONT EDGE (lens x 0.331, `rover_geometry.md` §2) ⇒ 0.337 is STALE**, nominal now ~0.038 m to the nudge bar. Until `mode.hpp` is rebuilt the reflex treats obstacles as ~0.30 m closer (stops at ~0.65 m real clearance — early, the safe direction). ⛔ The zero-gap method cannot be repeated (a touching wall is inside the 0.300 m depth min) — re-measure at a taped distance.
 - In `updateSetpoint()`, the block decision is evaluated **every tick** (not only when driving forward),
   so the hysteresis state tracks reality continuously. When blocked:
   - forward (`speed > 0`) is clamped to **0**;
@@ -119,7 +120,7 @@ An interposer node on the `/cmd_vel` topic could be routed around; a clamp in `u
 | `collision.enabled` | `true` | master enable |
 | `collision.stop_distance` | `0.35 m` | block forward closer than this — **at the bumper** (raw scan 0.69 m) |
 | `collision.clear_distance` | `0.50 m` | release only past this — **at the bumper** (raw scan 0.84 m) |
-| `collision.front_overhang` | `0.337 m` | scan origin → front bumper; measured, re-measure after a remount |
+| `collision.front_overhang` | `0.337 m` | scan origin → front bumper; measured, re-measure after a remount. 🔴 STALE since the 12-19 front remount (~0.038 m nominal) |
 | `collision.blocked_yaw_rate` | `0.30 rad/s` | max \|yaw\| while blocked (cap, not cancel) |
 | `collision.min_valid_fraction` | `0.35` | **perception-health gate**: fraction of the WHOLE scan that must carry a valid range before the clearance test runs at all. Healthy 0.875; **blind 0.001–0.082 measured 2026-08-10** (~4× margin). Below it, blocks like a stale scan |
 | `collision.sector_half_angle` | `0.35 rad` (≈20°) | half-width of the forward cone |

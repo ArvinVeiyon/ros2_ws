@@ -18,7 +18,7 @@ Re-measured **2026-07-26**; supersedes the 07-21 figures, several of which were 
 |---|---|---|
 | Top plate length | **0.730 m** | |
 | Top plate width | **0.450 m** | ⚠️ 07-21 said 0.405 — **wrong**, and the bad value reached shipped code |
-| Ground → top plate | **0.235 m** | ⚠️ 07-21 said 0.180 — wrong |
+| Ground → top plate | **0.235 m** | ⚠️ 07-21 said 0.180 — wrong. ⚠️ **Operator re-taped 0.267 m (floor → deck top) on 2026-12-18**; the 12-19 camera TF uses 0.267. The reference point of 0.235 is unknown — re-tape before relying on either. |
 | Wheelbase (hub to hub) | 0.430 m | |
 | Track (hub to hub) | 0.310 m | **not** the widest extent — wheels sit *inboard* of the plate |
 | Front plate tip → front axle | 0.130 m | 07-21 said 0.150 |
@@ -41,6 +41,39 @@ circumscribing radius = sqrt(0.385^2 + 0.225^2) = 0.446 m
 ---
 
 ## 2. Depth camera mount
+
+### ✅ CURRENT — 2026-12-19: FRONT-EDGE mount, CAMMOUNT v1.1 (live since `a6fe477`)
+
+Operator decision 2026-12-18: the camera moved from the rotation centre to the **front edge, level**,
+because the top plate filled ~35 % of every colour frame and hid the floor for ~0.85 m past the bumper
+(potholes, kerbs: outdoor testing). Mount designed by Claude Desktop (mailbox `~/pxlabs_docs`
+`inbox/MSG_07`, `MSG_11`/`11a`); one-piece PETG base, 8 × M4 into the deck, tilt detents 0/5/10/15°
+(0° set). Nudge bar T7 fitted in front of it (front face x ≈ 0.369).
+
+| | Value | Source |
+|---|---|---|
+| `base_link → camera_link` | **(0.331, +0.0475, 0.332) m** | x, z: CAD (pivot x 0.316, z deck + 0.046, offset 0.014/0.019 rotated by the tilt) + deck **0.267** (operator tape 12-18). **Not yet taped as built.** |
+| why y = +0.0475 | `camera_link` **is the depth optical centre** = the **LEFT IR lens** | driver TF `camera_link → camera_depth_optical_frame` = (0,0,0); colour is 24 mm to its right. ⚠️ The old mount used y 0, i.e. 47.5 mm off since 07-26. |
+| pitch | **0.0315 rad = 1.81° nose-down** relative to the deck | camera IMU 2.76° vs gravity (956 samples, \|g\| 9.773) **minus** PX4 `vehicle_attitude` pitch 0.95° nose-down at the same moment. Design was 0°. |
+| roll | 0 (measured ~0.1°) | |
+| yaw | 0 | unobservable from gravity — **wall check still owed** |
+
+Consequences of the move:
+- **The rover's own plate is OUT of view** (Desktop ray-trace: 0 of 7503 rays blocked). §4's self-view
+  sliver no longer exists; the filters built for it (`obstacle_min_range` 0.40, `cloud_to_scan`
+  `range_min`, `mode.hpp` footprint rejection) need re-deriving, not deleting blindly.
+- **A blind strip now exists ahead of the bumper** — exactly the trade §4 warned about, accepted by the
+  operator: depth min range 0.300 m from the lens ⇒ nothing seen before x ≈ 0.631, i.e. **~0.26 m
+  ahead of the nudge bar**. The floor itself is first seen at x ≈ 0.90 (level).
+- **`cam_x ≠ 0`:** the sensor now traces an arc when pivoting. The TF carries the offset, so
+  consumers that use TF are correct; anything that assumes scan origin = rotation centre is not.
+- 🔴 **`front_overhang` 0.337 (§5) is STALE**: nominal lens → nudge-bar front is now ~0.038 m, and
+  `mode.hpp` still uses 0.337 ⇒ the reflex treats every obstacle as ~0.30 m closer than it is
+  (stops early). Fix + rebuild + standoff re-run **before any armed AutoNav run**.
+- Floor enters the 2D `/scan` band at ≈ 0.332 / (0.049 + tan 1.81°) = **4.1 m** — the same as with the
+  09-10 TF, so `range_max` 5.0 is unchanged.
+
+### 🗄 HISTORY — 2026-07-26 centre mount (superseded 2026-12-19)
 
 Remounted **2026-07-26** onto a custom printed bracket. Published by
 `launch/depth_to_scan.launch.py` as a static TF; `rover-scan.service` launches it with no overrides,
@@ -116,6 +149,11 @@ layer both do, or they mark a permanent obstacle around the rover's own nose.
 
 ### Do NOT move the camera forward to avoid this
 
+> 🗄 **SUPERSEDED 2026-12-18 by operator decision — the camera WAS moved forward (§2 CURRENT).** The
+> argument below only weighed the 45 mm plate sliver; it missed that the plate also filled ~35 % of the
+> colour frame and hid the floor for ~0.85 m past the bumper, which matters outdoors. The blind-strip
+> cost it predicts is real and now accepted (~0.26 m ahead of the nudge bar). Kept as the reasoning record.
+
 Moving forward by Δ deletes the sliver once `Δ ≥ 45 mm` (the plate edge falls inside the min-range
 circle). It is still the wrong trade:
 
@@ -151,6 +189,12 @@ circle). It is still the wrong trade:
 > ⚠️ `front_overhang` is what makes the collision thresholds mean **bumper clearance** rather than
 > lens clearance. Getting it wrong put the rover into a wall on 2026-07-28: 0.60 m of raw range was
 > only 0.255 m of real clearance. **Re-measure it the same way after any remount.**
+>
+> 🔴 **2026-12-19: the 0.337 m above belongs to the OLD centre mount and is now WRONG.** Nominal for
+> the front mount: lens x 0.331 → nudge-bar front x ≈ 0.369 = **~0.038 m**. ⛔ **The zero-gap wall
+> method no longer works** — a wall touching the bumper is 0.038 m from the lens, inside the 0.300 m
+> depth minimum. Re-measure with the rover parked at a **taped distance** (e.g. 0.50 m bumper → wall)
+> and take `overhang = /scan range − tape`.
 
 > ⚠️ The floor plane is from **one location**. Repeat at two or three spots before generalising.
 > Measure it with a **RANSAC plane fit** — percentiles do not work, because depth noise grows with
@@ -168,6 +212,9 @@ Change a number above and these must all be revisited:
 | `launch/cloud_to_scan.launch.py` | `min_height`, `max_height`, `range_min` (the footprint/plate exclusion) |
 | `src/autonav_mode/include/autonav_mode/mode.hpp` | `kFrontOverhang`, `kCorridorHalfWidth`, the sector-vs-corridor geometry |
 | `src/rover_nav2/config/nav2_forward.yaml` | `footprint` (local **and** global costmaps — keep them identical), `min_obstacle_height`, `obstacle_min_range` |
+| `src/rover_nav2/config/nav2_forward_flat.yaml` | same as above — **this is the file ARMED runs use**; its `obstacle_min_range` 0.40 was set for the old plate self-view |
+| `src/ground_hazard/` | camera height/pitch via TF; its blind-zone assumptions (0.85 m) changed with the 12-19 remount |
+| `tools/cam_mount_probe.py` | IMU → pitch/roll for the TF (gravity only; subtract the rover's own PX4 pitch) |
 | `docs/rover_autonav_collision_stop.md` | the threshold table |
 | `docs/rover_autonav_requirements.md` §R3 | the footprint paragraph |
 

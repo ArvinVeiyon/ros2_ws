@@ -110,18 +110,18 @@ centre, on the ground plane.
 |---|---|---|
 | Top plate length | **0.730 m** | the widest and longest extent — **this is the footprint** |
 | Top plate width | **0.450 m** | wheels sit *inboard* of the plate |
-| Ground → top plate | **0.235 m** | |
+| Ground → top plate | **0.235 m** | ⚠️ operator re-taped **0.267 m** (floor → deck top) 2026-12-18; the 12-19 camera TF uses 0.267. Reference point of the old 0.235 unknown — re-tape both before relying on either. |
 | Track (hub to hub) | **0.310 m** | ⚠️ NOT the widest extent |
 | Wheelbase (hub to hub) | 0.430 m | ⚠️ **never use as track** |
 | Rotation centre → front plate tip | **0.345 m** | defines where `base_link` sits |
-| `front_overhang` (scan origin → bumper) | **0.337 m** | ✅ measured: parked square to a wall, zero gap, 178 consecutive scans with min == max |
+| `front_overhang` (scan origin → bumper) | **0.337 m** | ✅ measured (OLD centre mount): parked square to a wall, zero gap, 178 consecutive scans with min == max. 🔴 **STALE since the 2026-12-19 front remount** — nominal now ~0.038 m (lens x 0.331 → nudge bar x 0.369); `mode.hpp` still uses 0.337 ⇒ reflex stops ~0.30 m early. Re-measure at a TAPED distance (zero-gap no longer works: inside the 0.300 m depth min) → [`rover_geometry.md`](rover_geometry.md) §5. |
 | `/scan` range scale | **0.9845** (−1.55%) | ✅ **Two-point tape calibration 2026-08-12.** Tape 1.960 m → `/scan` 1.932; tape 0.345 m → `/scan` 0.342. Fitting `scan = a·tape + b` gives **a = 0.9845, b = +2.3 mm** — i.e. a pure scale error with **no meaningful offset**. 🔑 Two consequences: **`front_overhang` 0.337 m is confirmed to within 2 mm** (a wrong overhang would appear as an offset), and `/scan` reads **short**, so the reflex triggers slightly **early** — the safe direction. Apply the 1.55% when comparing `/scan` travel against any other ruler. ✅ **RE-CONFIRMED 2026-08-13 at a THIRD range by operator tape**: parked 1.973 m from the bumper, the straight-ahead ray read **2.273 m against 2.274 predicted — 1 mm.** A rival free fit (scale 0.9573, overhang 0.377) that matched two closer points equally well was **refuted by 26 mm** at this range. Both constants stand unchanged. ⚠️ **Two traps found while measuring, both of which produced a wrong answer first:** (1) the operator taped to a **14 mm rib at the base of the wall** — but the `/scan` band sits **0.23–0.38 m above the floor** at ~1.5 m (cam_z 0.305, ±2.79°), so it ranges the **wall FACE and cannot see a skirting rib**; tape the face at ~0.30 m up. (2) **A person standing beside the rover while taping appears in the ±20° cone** — one 2° bin at +18° read 1.751 m against a 2.39 m wall and dragged the sector minimum *below* the reading from a closer position. 🔑 **Always profile range-vs-angle before trusting a sector minimum; a single anomalous bin is a body, not a wall** |
 | Corridor half-width | **0.275 m** | plate half-width 0.225 + 50 mm heading margin |
-| `base_link → camera_link` | **(0.000, 0.000, 0.305) m** | camera is centred |
+| `base_link → camera_link` | **(0.331, +0.0475, 0.332) m, pitch 0.0315 rad (1.81° nose-down)** | ✅ **2026-12-19 FRONT-EDGE remount (CAMMOUNT v1.1), live `a6fe477`.** x/z from CAD + deck tape (not yet taped as built); y = left IR lens (`camera_link` = depth optical centre); pitch = camera IMU − PX4 attitude. Was (0.000, 0.000, 0.305) centred. → [`rover_geometry.md`](rover_geometry.md) §2 |
 | Floor forward tilt | **+0.37°** | RANSAC plane fit |
 | Camera roll residual | **1.54°** | ⚠️ **uncorrected**, from `z = +0.00638x +0.02681y −0.01203`, one location only |
 
-**Why the camera stays centred.** Centring puts the 0.300 m minimum-range circle 45 mm *behind* the
+🗄 **SUPERSEDED 2026-12-18 — the operator moved the camera to the front edge** (the plate filled ~35 % of the colour frame and hid ~0.85 m of floor past the bumper; outdoor hazards). The trade below is now accepted: a ~0.26 m blind strip ahead of the nudge bar, `cam_x ≠ 0`, and `front_overhang` + TF to redo. Kept as the record: **Why the camera stayed centred.** Centring puts the 0.300 m minimum-range circle 45 mm *behind* the
 bumper, so there is no blind strip ahead of the vehicle. It trades a known, static, croppable object
 (the rover's own plate in frame) for a genuine blind spot. Moving the camera breaks `cam_x = 0`,
 `front_overhang` and the TF chain simultaneously.
