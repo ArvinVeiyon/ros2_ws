@@ -91,13 +91,37 @@ def generate_launch_description():
     #                   instead of 6.25 m -- it reads as a wall dead ahead and
     #                   the reflex collision-stop will act on it. This is why the
     #                   angle is worth carrying rather than rounding to zero.
+    # ---------------------------------------------------------------------
+    # REMOUNT 2026-12-19 -- CAMMOUNT v1.1, camera moved to the FRONT EDGE.
+    # Everything above about cam_x 0 / cam_z 0.305 / the plate in view is
+    # HISTORY. Operator: "tilt you take care, rest you take" from the CAD.
+    #   cam_x  0.331  -- CAD (Desktop MSG_11 s2): pivot x 0.316 + 0.014cos(t)
+    #                    + 0.019sin(t) at t = 1.81 deg. Glass plane; the
+    #                    nudge-bar front is at x ~0.369, 38 mm ahead.
+    #   cam_y  0.0475 -- camera_link IS the depth optical centre (driver TF:
+    #                    camera_link -> camera_depth_optical_frame = 0,0,0;
+    #                    colour sits 24 mm to its right) => the LEFT IR lens,
+    #                    47.5 mm left of the housing centreline.
+    #   cam_z  0.332  -- deck 0.267 (operator tape 12-18) + CAD
+    #                    0.046 + 0.019cos(t) - 0.014sin(t).
+    #   cam_pitch 0.0315 -- 1.81 deg NOSE DOWN relative to the deck, from the
+    #                    camera IMU (956 samples, |g| 9.773, 2.76 deg vs
+    #                    gravity) MINUS PX4 vehicle_attitude pitch 0.95 deg
+    #                    nose-down at the same moment. Design was 0 deg.
+    #   cam_roll 0    -- measured ~0.1 deg, kept 0 (pivot axis on y).
+    #   cam_yaw  0    -- unobservable from gravity; wall check still owed.
+    # x/z are CAD values, NOT taped -- replace them if a tape disagrees by >5 mm.
+    # Floor enters the /scan band at ~0.332/(0.049+tan 1.81) = 4.1 m, the same
+    # as with the 09-10 TF, so range_max 5.0 is unchanged by this remount.
+    # ⚠️ autonav_mode's reflex does NOT use this TF: kFrontOverhang 0.337 etc.
+    # in mode.hpp still describe the OLD centre mount.
     mount_args = [
-        DeclareLaunchArgument('cam_x', default_value='0.00'),
-        DeclareLaunchArgument('cam_y', default_value='0.00'),
-        DeclareLaunchArgument('cam_z', default_value='0.305'),
+        DeclareLaunchArgument('cam_x', default_value='0.331'),       # 2026-12-19, was 0.00
+        DeclareLaunchArgument('cam_y', default_value='0.0475'),      # 2026-12-19, was 0.00
+        DeclareLaunchArgument('cam_z', default_value='0.332'),       # 2026-12-19, was 0.305
         DeclareLaunchArgument('cam_yaw', default_value='0.0'),
-        DeclareLaunchArgument('cam_pitch', default_value='0.0251'),   # 2026-09-10, was 0.0406
-        DeclareLaunchArgument('cam_roll', default_value='-0.0078'),   # 2026-09-10, was 0.0100
+        DeclareLaunchArgument('cam_pitch', default_value='0.0315'),  # 2026-12-19, was 0.0251
+        DeclareLaunchArgument('cam_roll', default_value='0.0'),      # 2026-12-19, was -0.0078
     ]
 
     base_to_camera = Node(
