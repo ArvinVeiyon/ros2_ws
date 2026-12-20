@@ -137,8 +137,8 @@ static constexpr double kBlockedYawRate = 0.3;   // [rad/s] max |yaw| while bloc
 // 0.30 m > half the 0.31 m track => the inner wheels still roll forward in a turn.
 // The floor (0.155 = track/2) is what makes "no pivot" true; it cannot be disabled.
 static constexpr double kMinTurnRadius = 0.30;   // [m]
-// LIDAR, added 2026-12-20: the D500 360 lidar on ROZ-NAV2 (/scan_lidar, already
-// self-filtered: mast pillars + GPS antenna removed) is a SECOND reflex source. Either
+// LIDAR, added 2026-12-20: the D500 360 lidar on ROZ-NAV2 (/scan_lidar_raw since 12-21 -- the
+// mast pillars + GPS antenna are kept as the self-witness) is a SECOND reflex source. Either
 // source can block; the lidar can never release a block the camera holds.
 // Unlike the camera path, the lidar path works in base_link: each ray is placed with
 // the lidar's mount pose (same values as the static TF in d500_lidar.launch.py,
@@ -154,6 +154,16 @@ static constexpr double kLidarTimeout = 0.5;     // [s]
 // field is a near-empty scan by right. What a lidar can fail at is arriving short
 // (driver hiccup, partial revolution); a full D500 scan is ~500 beams.
 static constexpr int kLidarMinBeams = 300;
+// SELF-WITNESS, added 2026-12-21 (review finding 3). The driver writes NaN both for "no return"
+// and for a fault, so a full-length scan of nothing but NaN looked like open space and released
+// the lidar block. But the lidar ALWAYS sees the rover's own mast pillars + GPS antenna behind
+// it: measured 12-21, 14-18 returns per scan, min 14 over 119 scans. Fewer than this many
+// returns inside the body outline => the lidar is not seeing => treated as stale (fail closed).
+// Hence the reflex reads /scan_lidar_RAW (the self-filter removes exactly these); it already
+// ignores everything behind the bumper, and in front of it raw == filtered (margin_front 0).
+static constexpr int kLidarMinSelfReturns = 5;
+static constexpr double kFootprintRear = -0.385;  // [m] base_link -> rear, nav2_forward_flat.yaml
+static constexpr double kStampRebaseline = 2.0;   // [s] see newStamp()
 // CAMERA HOLD RELEASE BY MEASURED RETREAT, added 2026-12-21 (review finding 1). A reverse
 // COMMAND used to clear the camera hold, and so did re-activation -- neither proves the
 // rover moved, and an obstacle inside the camera's depth minimum is invisible, so the hold
@@ -223,7 +233,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
     // false = permit forward with no perception (drivetrain-only bench runs).
     _require_scan = node.declare_parameter<bool>("collision.require_scan", true, readOnly());
     // Lidar source. Empty topic = lidar path OFF (camera-only, the pre-12-20 behaviour).
-    _lidar_topic = node.declare_parameter<std::string>("collision.lidar_topic", "/scan_lidar",
+    _lidar_topic = node.declare_parameter<std::string>("collision.lidar_topic", "/scan_lidar_raw",
         readOnly());
     _lidar_x = node.declare_parameter<double>("collision.lidar_x", kLidarX, readOnly(0.0, 0.80));
     _lidar_y = node.declare_parameter<double>("collision.lidar_y", kLidarY, readOnly(-0.30, 0.30));
@@ -233,6 +243,9 @@ class AutoNavMode : public px4_ros2::ModeBase {
         readOnly(0.15, 1.00));
     // true = a stale/short lidar blocks forward exactly like a stale camera does.
     _require_lidar = node.declare_parameter<bool>("collision.require_lidar", true, readOnly());
+    // 0 disables the self-witness (e.g. masts removed) -- flagged as WEAKENED below.
+    _lidar_min_self = static_cast<int>(node.declare_parameter<int64_t>("collision.lidar_min_self_returns",
+        kLidarMinSelfReturns, readOnly()));
     _cam_retreat_release = node.declare_parameter<double>("collision.camera_retreat_release",
         kCamRetreatRelease, readOnly(0.30, 1.00));  // floor: never inside the blind zone
 
@@ -245,11 +258,13 @@ class AutoNavMode : public px4_ros2::ModeBase {
       throw std::invalid_argument(
           "collision.corridor_half_width must be >= collision.footprint_half_width");
     }
-    if (!_collision_enabled || !_require_scan || (lidarEnabled() && !_require_lidar)) {
+    if (!_collision_enabled || !_require_scan ||
+        (lidarEnabled() && (!_require_lidar || _lidar_min_self <= 0))) {
       RCLCPP_WARN(_node.get_logger(),
-          "⚠️ collision reflex WEAKENED: enabled=%s require_scan=%s require_lidar=%s -- bench use only",
+          "⚠️ collision reflex WEAKENED: enabled=%s require_scan=%s require_lidar=%s "
+          "lidar_min_self_returns=%d -- bench use only",
           _collision_enabled ? "true" : "false", _require_scan ? "true" : "false",
-          _require_lidar ? "true" : "false");
+          _require_lidar ? "true" : "false", _lidar_min_self);
     }
 
     _cmd_vel_sub = node.create_subscription<geometry_msgs::msg::Twist>(
@@ -261,7 +276,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
           if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->angular.z)) {
             _speed = 0.f;
             _yaw_rate = 0.f;
-            _last_cmd_time = _node.get_clock()->now();
+            _last_cmd_time = _steady.now();
             RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
                 "non-finite /cmd_vel (x=%f z=%f) -- holding zero", msg->linear.x, msg->angular.z);
             return;
@@ -273,7 +288,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
           // proven on the floor: commanded +0.4 rad/s, the rover turned right.
           // T3 would have steered INTO the obstacle it was routing around.
           _yaw_rate = std::clamp(-static_cast<float>(msg->angular.z), -kMaxYawRate, kMaxYawRate);
-          _last_cmd_time = _node.get_clock()->now();
+          _last_cmd_time = _steady.now();
         });
 
     // Which scan feeds the brake. Default stays /scan (depthimage_to_laserscan, a
@@ -309,10 +324,10 @@ class AutoNavMode : public px4_ros2::ModeBase {
           [this](sensor_msgs::msg::LaserScan::UniquePtr msg) { onLidar(*msg); });
       RCLCPP_INFO(_node.get_logger(),
           "AutoNav collision-stop LIDAR ON on %s: pose base_link (%.3f, %.4f) yaw %.1fdeg, same "
-          "bumper stop/clear, corridor=+/-%.2fm about the centreline, timeout=%.2fs min_beams=%d "
+          "bumper stop/clear, corridor=+/-%.2fm about the centreline, timeout=%.2fs min_beams=%d min_self=%d "
           "require_lidar=%s",
           _lidar_topic.c_str(), _lidar_x, _lidar_y, _lidar_yaw * 180.0 / M_PI,
-          _corridor_half_width, _lidar_timeout, kLidarMinBeams, _require_lidar ? "yes" : "no");
+          _corridor_half_width, _lidar_timeout, kLidarMinBeams, _lidar_min_self, _require_lidar ? "yes" : "no");
     } else {
       RCLCPP_WARN(_node.get_logger(), "AutoNav collision-stop LIDAR OFF (collision.lidar_topic empty)");
     }
@@ -345,7 +360,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
     // never reuse a stale command from a previous activation
     _speed = 0.f;
     _yaw_rate = 0.f;
-    _last_cmd_time = rclcpp::Time(0, 0, _node.get_clock()->get_clock_type());
+    _last_cmd_time = rclcpp::Time(0, 0, RCL_STEADY_TIME);
     // _blocked_cam is deliberately NOT cleared: it may be the only record of an obstacle
     // now inside the camera's depth minimum. See kCamRetreatRelease.
     _blocked_lidar = false;
@@ -362,7 +377,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
   void updateSetpoint(float /*dt_s*/) override
   {
     const bool cmd_fresh = _last_cmd_time.nanoseconds() > 0 &&
-        (_node.get_clock()->now() - _last_cmd_time).seconds() < kCmdVelTimeout;
+        (_steady.now() - _last_cmd_time).seconds() < kCmdVelTimeout;
 
     float speed = cmd_fresh ? _speed : 0.f;
     float yaw_rate = cmd_fresh ? _yaw_rate : 0.f;
@@ -443,6 +458,9 @@ class AutoNavMode : public px4_ros2::ModeBase {
   // added), so it is compared with the bumper line directly; see kCameraX.
   void onScan(const sensor_msgs::msg::LaserScan& scan)
   {
+    if (!newStamp(scan.header.stamp, _last_scan_stamp, "camera")) {
+      return;
+    }
     float min_x = std::numeric_limits<float>::infinity();
     size_t valid_total = 0;
     for (size_t i = 0; i < scan.ranges.size(); ++i) {
@@ -492,16 +510,20 @@ class AutoNavMode : public px4_ros2::ModeBase {
     _scan_valid_fraction = scan.ranges.empty()
         ? 0.f
         : static_cast<float>(valid_total) / static_cast<float>(scan.ranges.size());
-    _last_scan_time = _node.get_clock()->now();
+    _last_scan_time = _steady.now();
   }
 
   // Lidar ray -> base_link; keep it only if it lies in the corridor AHEAD OF THE BUMPER.
   // The corridor here is centred on the rover's centreline (base_link y = 0), not on the
   // sensor, because these are true body coordinates. Anything at or behind the bumper
-  // line is either the rover (already removed by scan_self_filter) or beside/behind it.
+  // line is either the rover (counted as the self-witness, kLidarMinSelfReturns) or beside/behind it.
   void onLidar(const sensor_msgs::msg::LaserScan& scan)
   {
+    if (!newStamp(scan.header.stamp, _last_lidar_stamp, "lidar")) {
+      return;
+    }
     float min_x = std::numeric_limits<float>::infinity();
+    int self = 0;
     const double c0 = std::cos(_lidar_yaw), s0 = std::sin(_lidar_yaw);
     for (size_t i = 0; i < scan.ranges.size(); ++i) {
       const float r = scan.ranges[i];
@@ -512,14 +534,24 @@ class AutoNavMode : public px4_ros2::ModeBase {
       const double ca = std::cos(ang), sa = std::sin(ang);
       const double x = _lidar_x + r * (ca * c0 - sa * s0);   // cos(ang + yaw)
       const double y = _lidar_y + r * (sa * c0 + ca * s0);   // sin(ang + yaw)
-      if (x <= _footprint_front || std::fabs(y) > _corridor_half_width) {
+      if (x <= _footprint_front) {
+        // Behind the bumper: not an obstacle. Inside the body outline it is the rover itself --
+        // the self-witness count (kLidarMinSelfReturns).
+        if (x >= kFootprintRear - _footprint_margin &&
+            std::fabs(y) <= _footprint_half_width + _footprint_margin) {
+          ++self;
+        }
+        continue;
+      }
+      if (std::fabs(y) > _corridor_half_width) {
         continue;
       }
       min_x = std::min(min_x, static_cast<float>(x));
     }
     _lidar_min_x = min_x;
     _lidar_beams = static_cast<int>(scan.ranges.size());
-    _last_lidar_time = _node.get_clock()->now();
+    _lidar_self = self;
+    _last_lidar_time = _steady.now();
   }
 
   // Integrates reverse travel while the camera hold is set. Signed, so forward creep
@@ -542,14 +574,34 @@ class AutoNavMode : public px4_ros2::ModeBase {
     }
   }
 
+  // A scan only counts as NEW evidence if its acquisition stamp moved forward (review finding
+  // 2): a re-delivered old frame must not refresh freshness. A backward jump of more than
+  // kStampRebaseline is a publisher restart or clock step on ROZ-NAV2: accept it and re-baseline,
+  // or the reflex would block forever. (No absolute age test: the stamp is ROZ-NAV2's clock.)
+  bool newStamp(const builtin_interfaces::msg::Time& st, rclcpp::Time& last, const char* src)
+  {
+    const rclcpp::Time t(st, RCL_ROS_TIME);
+    if (last.nanoseconds() > 0 && t <= last) {
+      if ((last - t).seconds() < kStampRebaseline) {
+        RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 2000,
+            "collision-stop: %s frame not newer than the last (re-delivered?) -- ignored", src);
+        return false;
+      }
+      RCLCPP_WARN(_node.get_logger(), "collision-stop: %s stamp jumped back %.1fs -- re-baselined",
+          src, (last - t).seconds());
+    }
+    last = t;
+    return true;
+  }
+
   bool lidarEnabled() const { return !_lidar_topic.empty(); }
 
-  // Fresh AND a complete revolution. See kLidarMinBeams for why there is no valid-fraction gate.
+  // Fresh, a complete revolution, AND it can see the rover's own masts (kLidarMinSelfReturns).
   bool lidarHealthy() const
   {
     const bool fresh = _last_lidar_time.nanoseconds() > 0 &&
-        (_node.get_clock()->now() - _last_lidar_time).seconds() < _lidar_timeout;
-    return fresh && _lidar_beams >= kLidarMinBeams;
+        (_steady.now() - _last_lidar_time).seconds() < _lidar_timeout;
+    return fresh && _lidar_beams >= kLidarMinBeams && _lidar_self >= _lidar_min_self;
   }
 
   // Bumper clearance by lidar; infinity = nothing in the corridor ahead (or lidar off).
@@ -581,7 +633,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
   bool forwardBlocked()
   {
     const bool scan_fresh = _last_scan_time.nanoseconds() > 0 &&
-        (_node.get_clock()->now() - _last_scan_time).seconds() < _scan_timeout;
+        (_steady.now() - _last_scan_time).seconds() < _scan_timeout;
     if (!scan_fresh) {
       // No trustworthy perception: fail-safe blocks forward unless explicitly permitted.
       return _require_scan;
@@ -602,8 +654,9 @@ class AutoNavMode : public px4_ros2::ModeBase {
     const bool lidar_ok = lidarEnabled() && lidarHealthy();
     if (lidarEnabled() && !lidar_ok) {
       RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
-          "collision-stop: lidar %s (%d beams) — %s",
-          _last_lidar_time.nanoseconds() > 0 ? "stale/short" : "never received", _lidar_beams,
+          "collision-stop: lidar %s (%d beams, %d self) — %s",
+          _last_lidar_time.nanoseconds() > 0 ? "stale/short/blind" : "never received", _lidar_beams,
+          _lidar_self,
           _require_lidar ? "forward blocked" : "camera only");
       if (_require_lidar) {
         return true;
@@ -650,7 +703,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
       case DiagState::ClearStale: return "clear (stale, permitted)";
       case DiagState::BlockBlind: return "BLOCK forward (BLIND)";
       case DiagState::ClearBlind: return "clear (blind, permitted)";
-      case DiagState::BlockLidar: return "BLOCK forward (lidar stale)";
+      case DiagState::BlockLidar: return "BLOCK forward (lidar stale/blind)";
       case DiagState::BlockHold:  return "BLOCK forward (camera hold: obstacle went inside depth min)";
       case DiagState::Clear:      break;
     }
@@ -663,7 +716,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
   void diagTick()
   {
     const bool scan_fresh = _last_scan_time.nanoseconds() > 0 &&
-        (_node.get_clock()->now() - _last_scan_time).seconds() < _scan_timeout;
+        (_steady.now() - _last_scan_time).seconds() < _scan_timeout;
     // Three states, not two: a BLIND report must be distinguishable from a
     // clear one in the log, otherwise the ratchet that caused the 08-10 contact
     // is invisible during on-stands validation — it printed "clear" both times.
@@ -687,10 +740,10 @@ class AutoNavMode : public px4_ros2::ModeBase {
     if (!_diag_inited || state != _diag_last) {
       RCLCPP_INFO(_node.get_logger(),
           "collision-diag: %s  (scan_fresh=%s valid=%.0f%% bumper=%.2fm cam_x=%.2fm | lidar %s "
-          "bumper=%.2fm beams=%d)",
+          "bumper=%.2fm beams=%d self=%d)",
           diagLabel(state), scan_fresh ? "yes" : "no", _scan_valid_fraction * 100.f,
           frontClearance(), _front_min_range,
-          !lidarEnabled() ? "off" : (lidarHealthy() ? "ok" : "STALE"), lidarClearance(), _lidar_beams);
+          !lidarEnabled() ? "off" : (lidarHealthy() ? "ok" : "STALE"), lidarClearance(), _lidar_beams, _lidar_self);
       _diag_last = state;
       _diag_inited = true;
     }
@@ -703,9 +756,14 @@ class AutoNavMode : public px4_ros2::ModeBase {
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr _lidar_sub;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr _odom_sub;
 
+  // ALL freshness deadlines (cmd_vel, /scan, lidar, odom) run on a STEADY clock (2026-12-21,
+  // review finding 2): the ROS clock is wall time, and a backward step made every
+  // upper-bound-only age test read fresh until the clock caught up.
+  rclcpp::Clock _steady{RCL_STEADY_TIME};
+
   float _speed{0.f};
   float _yaw_rate{0.f};
-  rclcpp::Time _last_cmd_time{0, 0, RCL_ROS_TIME};
+  rclcpp::Time _last_cmd_time{0, 0, RCL_STEADY_TIME};
 
   // collision-stop config
   bool _collision_enabled{true};
@@ -730,6 +788,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
   double _lidar_yaw{kLidarYaw};
   double _lidar_timeout{kLidarTimeout};
   bool _require_lidar{true};
+  int _lidar_min_self{kLidarMinSelfReturns};
 
   // collision-stop state
   float _front_min_range{std::numeric_limits<float>::infinity()};
@@ -737,19 +796,21 @@ class AutoNavMode : public px4_ros2::ModeBase {
   // this optimistically: the window between activation and the first scan would
   // then be a fail-open hole of exactly the kind this gate exists to close.
   float _scan_valid_fraction{0.f};
-  rclcpp::Time _last_scan_time{0, 0, RCL_ROS_TIME};
+  rclcpp::Time _last_scan_time{0, 0, RCL_STEADY_TIME};
+  rclcpp::Time _last_scan_stamp{0, 0, RCL_ROS_TIME};
   bool _blocked{false};
   bool _blocked_cam{false};
   bool _blocked_lidar{false};
   // Camera hold retreat release (kCamRetreatRelease).
   double _cam_retreat_release{kCamRetreatRelease};
   double _cam_retreat{0.0};
-  rclcpp::Clock _steady{RCL_STEADY_TIME};
   rclcpp::Time _last_odom_time{0, 0, RCL_STEADY_TIME};
   // Lidar state. Never-received => lidarHealthy() false => fail-safe, same rule as the camera.
   float _lidar_min_x{std::numeric_limits<float>::infinity()};
   int _lidar_beams{0};
-  rclcpp::Time _last_lidar_time{0, 0, RCL_ROS_TIME};
+  rclcpp::Time _last_lidar_time{0, 0, RCL_STEADY_TIME};
+  rclcpp::Time _last_lidar_stamp{0, 0, RCL_ROS_TIME};
+  int _lidar_self{0};
 
   // passive on-stands diagnostic
   rclcpp::TimerBase::SharedPtr _diag_timer;
