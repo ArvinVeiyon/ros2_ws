@@ -27,7 +27,7 @@ base_link = ground level, midway between the axles, centreline
 """
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, Shutdown
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -45,7 +45,11 @@ def generate_launch_description():
         DeclareLaunchArgument('yaw', default_value='-1.5708'),
     ]
 
+    # Every child is essential: if one exits, end the whole launch so systemd (Restart=always)
+    # restarts the unit. Otherwise a dead driver left the service "active" with no scans, and
+    # the AutoNav reflex blocked forward until a manual restart (review finding 13, 2026-12-21).
     lidar = Node(
+        on_exit=Shutdown(reason='d500_lidar driver exited'),
         package='ldlidar_stl_ros2',
         executable='ldlidar_stl_ros2_node',
         name='d500_lidar',
@@ -64,6 +68,7 @@ def generate_launch_description():
     )
 
     tf = Node(
+        on_exit=Shutdown(reason='lidar static TF exited'),
         package='tf2_ros',
         executable='static_transform_publisher',
         name='base_link_to_lidar_link',
@@ -80,6 +85,7 @@ def generate_launch_description():
 
     # Same pose values as the static TF above, passed in so the filter needs no TF lookup.
     self_filter = ExecuteProcess(
+        on_exit=Shutdown(reason='scan_self_filter exited'),
         cmd=['python3', '/home/roz/ros2_ws/tools/scan_self_filter.py', '--ros-args',
              '-p', ['input:=/', LaunchConfiguration('topic')],
              '-p', 'output:=/scan_lidar',
