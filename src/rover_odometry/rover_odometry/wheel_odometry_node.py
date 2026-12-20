@@ -309,6 +309,13 @@ class WheelOdometryNode(Node):
         wz = (row[0] * msg.angular_velocity.x
               + row[1] * msg.angular_velocity.y
               + row[2] * msg.angular_velocity.z)
+        if not math.isfinite(wz):
+            # Reject BEFORE the freshness stamp, the bias sum and the integration: one NaN in
+            # the running sum poisons the bias forever while arrivals keep the source "fresh",
+            # so the wheel-yaw fallback never engages (review finding 8, 2026-12-21).
+            self.get_logger().warn('non-finite camera gyro sample -- dropped',
+                                   throttle_duration_sec=5.0)
+            return
 
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         wall = self.get_clock().now().nanoseconds / 1e9

@@ -562,7 +562,13 @@ class AutoNavMode : public px4_ros2::ModeBase {
     const double dt = _last_odom_time.nanoseconds() > 0 ? (now - _last_odom_time).seconds() : 0.0;
     _last_odom_time = now;
     const double v = odom.twist.twist.linear.x;
-    if (!_blocked_cam || !std::isfinite(v) || dt <= 0.0 || dt > kOdomMaxGap) {
+    if (!_blocked_cam) {
+      return;
+    }
+    if (!std::isfinite(v) || dt <= 0.0 || dt > kOdomMaxGap) {
+      // Unobserved motion (gap or bad sample) may have been FORWARD: retreat already counted
+      // no longer proves net distance from the obstacle. Start over (Codex final review).
+      _cam_retreat = 0.0;
       return;
     }
     _cam_retreat = std::max(0.0, _cam_retreat - v * dt);
@@ -580,6 +586,13 @@ class AutoNavMode : public px4_ros2::ModeBase {
   // or the reflex would block forever. (No absolute age test: the stamp is ROZ-NAV2's clock.)
   bool newStamp(const builtin_interfaces::msg::Time& st, rclcpp::Time& last, const char* src)
   {
+    if (st.sec < 0) {
+      // rclcpp::Time throws on a negative stamp, and nothing above us catches it: a malformed
+      // frame would terminate AutoNav. Reject it here instead (Codex final review).
+      RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 2000,
+          "collision-stop: %s frame has a negative stamp -- ignored", src);
+      return false;
+    }
     const rclcpp::Time t(st, RCL_ROS_TIME);
     if (t.nanoseconds() == 0) {
       // Unstamped frames would bypass the progression check entirely; ours are always stamped.

@@ -165,12 +165,13 @@ class RCControlNode(Node):
         pwm2 = vals[self.sys_ch]
         now  = time.monotonic()         # wall time can step; a step must not complete a hold
 
-        # A lost link, or a gap in the frames, is not a held switch.
-        if msg.rc_lost or (self.sys_last_sample is not None
+        # A lost link, receiver failsafe frames, or a gap in the frames, is not a held switch.
+        rc_bad = msg.rc_lost or msg.rc_failsafe
+        if rc_bad or (self.sys_last_sample is not None
                            and now - self.sys_last_sample > SYS_MAX_GAP_S):
             self._reset_sys_holds()
         self.sys_last_sample = now
-        if msg.rc_lost:
+        if rc_bad:
             return
 
         in_shutdown = (self.shutdown_pwm is not None
