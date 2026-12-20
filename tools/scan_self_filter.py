@@ -32,6 +32,10 @@ class ScanSelfFilter(Node):
         self.xmin, self.xmax = p('footprint_x_min', -0.385), p('footprint_x_max', 0.345)
         self.ymin, self.ymax = p('footprint_y_min', -0.225), p('footprint_y_max', 0.225)
         self.margin = p('margin', 0.03)
+        # NO margin on the FRONT edge (2026-12-21, review finding 4): +3 cm there blanked the first
+        # 30 mm past the bumper, so an obstacle the rover coasted up to read as EMPTY and released the
+        # reflex's lidar block. Every measured self-return (masts, GPS) is BEHIND the lidar.
+        self.margin_front = p('margin_front', 0.0)
         self.cache = None                      # per-beam mask, rebuilt if the scan geometry changes
         self.pub = self.create_publisher(LaserScan, self.out, qos_profile_sensor_data)
         self.create_subscription(LaserScan, self.inp, self.cb, qos_profile_sensor_data)
@@ -39,7 +43,8 @@ class ScanSelfFilter(Node):
         self.create_timer(60.0, self.report)
         self.get_logger().info(
             f'self-filter {self.inp} -> {self.out}: blank points inside footprint '
-            f'x[{self.xmin:+.3f},{self.xmax:+.3f}] y[{self.ymin:+.3f},{self.ymax:+.3f}] + {self.margin:.2f} m; '
+            f'x[{self.xmin:+.3f},{self.xmax:+.3f}] y[{self.ymin:+.3f},{self.ymax:+.3f}] + {self.margin:.2f} m '
+            f'(front edge + {self.margin_front:.2f} m); '
             f'lidar at ({self.lx:.3f}, {self.ly:.4f}) yaw {math.degrees(self.lyaw):+.1f} deg')
 
     def cb(self, m: LaserScan):
@@ -52,7 +57,7 @@ class ScanSelfFilter(Node):
         x = self.lx + r * c
         y = self.ly + r * s
         g = self.margin
-        inside = np.isfinite(r) & (x >= self.xmin - g) & (x <= self.xmax + g) & (y >= self.ymin - g) & (y <= self.ymax + g)
+        inside = np.isfinite(r) & (x >= self.xmin - g) & (x <= self.xmax + self.margin_front) & (y >= self.ymin - g) & (y <= self.ymax + g)
         if inside.any():
             r = r.copy(); r[inside] = np.inf
         self.n += 1; self.blanked += int(inside.sum())

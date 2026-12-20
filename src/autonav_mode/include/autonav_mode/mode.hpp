@@ -3,6 +3,7 @@
 #include <px4_ros2/components/mode.hpp>
 #include <px4_ros2/control/setpoint_types/experimental/rover/speed_rate.hpp>
 #include <geometry_msgs/msg/twist.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <rclcpp/rclcpp.hpp>
 
@@ -153,6 +154,15 @@ static constexpr double kLidarTimeout = 0.5;     // [s]
 // field is a near-empty scan by right. What a lidar can fail at is arriving short
 // (driver hiccup, partial revolution); a full D500 scan is ~500 beams.
 static constexpr int kLidarMinBeams = 300;
+// CAMERA HOLD RELEASE BY MEASURED RETREAT, added 2026-12-21 (review finding 1). A reverse
+// COMMAND used to clear the camera hold, and so did re-activation -- neither proves the
+// rover moved, and an obstacle inside the camera's depth minimum is invisible, so the hold
+// is the only memory of it. Now the hold releases only on a MEASURED camera clearance
+// > clear_distance, or once /odom (wheel ERPM) has integrated this much reverse travel since
+// the hold was last (re)asserted. Wheel odom under-reads at crawl speed, so the real retreat
+// is >= this. No /odom => no release by retreat (fail closed).
+static constexpr double kCamRetreatRelease = 0.10;  // [m]
+static constexpr double kOdomMaxGap = 0.25;         // [s] longer gaps are not integrated
 
 class AutoNavMode : public px4_ros2::ModeBase {
  public:
@@ -219,6 +229,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
         readOnly(0.15, 1.00));
     // true = a stale/short lidar blocks forward exactly like a stale camera does.
     _require_lidar = node.declare_parameter<bool>("collision.require_lidar", true, readOnly());
+    _cam_retreat_release = node.declare_parameter<double>("collision.camera_retreat_release",
+        kCamRetreatRelease, readOnly(0.05, 0.50));
 
     // Cross-parameter checks a per-value range cannot express.
     if (!(_stop_distance < _clear_distance)) {
@@ -277,6 +289,12 @@ class AutoNavMode : public px4_ros2::ModeBase {
     // rejection in onScan() is what makes that safe -- do not bypass it.
     _scan_topic = node.declare_parameter<std::string>("collision.scan_topic", "/scan");
 
+    // Wheel odometry, for the camera hold's retreat release only. Integrated whether or not
+    // the mode is active, so backing off under RC in Manual counts too.
+    _odom_sub = node.create_subscription<nav_msgs::msg::Odometry>(
+        "/odom", rclcpp::QoS(10),
+        [this](nav_msgs::msg::Odometry::UniquePtr msg) { onOdom(*msg); });
+
     // Sensor data QoS (best-effort) matches typical LaserScan publishers.
     _scan_sub = node.create_subscription<sensor_msgs::msg::LaserScan>(
         _scan_topic, rclcpp::SensorDataQoS(),
@@ -297,12 +315,13 @@ class AutoNavMode : public px4_ros2::ModeBase {
 
     RCLCPP_INFO(_node.get_logger(),
         "AutoNav collision-stop %s on %s: bumper stop<%.2fm clear>%.2fm (camera base_link (%.3f, "
-        "%.4f), bumper x=%.3f; empty corridor never releases a camera block) corridor=+/-%.2fm "
+        "%.4f), bumper x=%.3f; camera block releases only on measured clear or %.2fm odom retreat) "
+        "corridor=+/-%.2fm "
         "sector<=+/-%.0fdeg scan_timeout=%.2fs require_scan=%s "
         "min_valid=%.0f%% footprint x<%.3f&|y|<%.3f (+%.3f margin) rejected blocked_yaw<=%.2frad/s",
         _collision_enabled ? "ON" : "OFF", _scan_topic.c_str(),
         _stop_distance, _clear_distance, _camera_x, _camera_y, _footprint_front,
-        _corridor_half_width, _sector_half * 180.0 / M_PI, _scan_timeout,
+        _cam_retreat_release, _corridor_half_width, _sector_half * 180.0 / M_PI, _scan_timeout,
         _require_scan ? "yes" : "no", _min_valid_fraction * 100.0,
         _footprint_front, _footprint_half_width, _footprint_margin,
         _blocked_yaw_rate);
@@ -323,10 +342,12 @@ class AutoNavMode : public px4_ros2::ModeBase {
     _speed = 0.f;
     _yaw_rate = 0.f;
     _last_cmd_time = rclcpp::Time(0, 0, _node.get_clock()->get_clock_type());
-    _blocked = false;
-    _blocked_cam = false;
+    // _blocked_cam is deliberately NOT cleared: it may be the only record of an obstacle
+    // now inside the camera's depth minimum. See kCamRetreatRelease.
     _blocked_lidar = false;
-    RCLCPP_INFO(_node.get_logger(), "AutoNav activated — holding zero until /cmd_vel arrives");
+    _blocked = _blocked_cam;
+    RCLCPP_INFO(_node.get_logger(), "AutoNav activated — holding zero until /cmd_vel arrives%s",
+        _blocked_cam ? " (camera hold carried over)" : "");
   }
 
   void onDeactivate() override
@@ -346,13 +367,6 @@ class AutoNavMode : public px4_ros2::ModeBase {
     if (!std::isfinite(speed) || !std::isfinite(yaw_rate)) {
       speed = 0.f;
       yaw_rate = 0.f;
-    }
-
-    // Backing off is the one way out of a camera hold on an empty corridor (see
-    // forwardBlocked): reversing brings a too-close obstacle back past the depth minimum,
-    // and the next scans re-block if it is still there.
-    if (speed < 0.f) {
-      _blocked_cam = false;
     }
 
     // Reflex collision-stop. Evaluated every tick (not only when driving forward) so
@@ -504,6 +518,26 @@ class AutoNavMode : public px4_ros2::ModeBase {
     _last_lidar_time = _node.get_clock()->now();
   }
 
+  // Integrates reverse travel while the camera hold is set. Signed, so forward creep
+  // takes it back. Receipt time on a steady clock, so a wall-clock step cannot inflate it.
+  void onOdom(const nav_msgs::msg::Odometry& odom)
+  {
+    const rclcpp::Time now = _steady.now();
+    const double dt = _last_odom_time.nanoseconds() > 0 ? (now - _last_odom_time).seconds() : 0.0;
+    _last_odom_time = now;
+    const double v = odom.twist.twist.linear.x;
+    if (!_blocked_cam || !std::isfinite(v) || dt <= 0.0 || dt > kOdomMaxGap) {
+      return;
+    }
+    _cam_retreat = std::max(0.0, _cam_retreat - v * dt);
+    if (_cam_retreat >= _cam_retreat_release) {
+      _blocked_cam = false;
+      _cam_retreat = 0.0;
+      RCLCPP_INFO(_node.get_logger(), "collision-stop: camera hold released after %.2fm measured "
+          "retreat", _cam_retreat_release);
+    }
+  }
+
   bool lidarEnabled() const { return !_lidar_topic.empty(); }
 
   // Fresh AND a complete revolution. See kLidarMinBeams for why there is no valid-fraction gate.
@@ -576,11 +610,12 @@ class AutoNavMode : public px4_ros2::ModeBase {
     // CAMERA: an EMPTY corridor (inf) never releases its block. At the front-edge mount
     // the depth minimum ends 0.294 m past the bumper, so an obstacle the rover has
     // stopped (or coasted) close to VANISHES rather than moving away -- see
-    // kCameraMinRange. Release needs a MEASURED clearance > clear_distance, a reverse
-    // command (updateSetpoint), or re-activation (onActivate).
+    // kCameraMinRange. Release needs a MEASURED clearance > clear_distance, or measured
+    // reverse travel (onOdom, kCamRetreatRelease). Re-seeing it close restarts the retreat.
     const float cam = frontClearance();
     if (cam < _stop_distance) {
       _blocked_cam = true;
+      _cam_retreat = 0.0;
     } else if (std::isfinite(cam) && cam > _clear_distance) {
       _blocked_cam = false;
     }  // between stop and clear, or empty: hold
@@ -662,6 +697,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr _cmd_vel_sub;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr _scan_sub;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr _lidar_sub;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr _odom_sub;
 
   float _speed{0.f};
   float _yaw_rate{0.f};
@@ -701,6 +737,11 @@ class AutoNavMode : public px4_ros2::ModeBase {
   bool _blocked{false};
   bool _blocked_cam{false};
   bool _blocked_lidar{false};
+  // Camera hold retreat release (kCamRetreatRelease).
+  double _cam_retreat_release{kCamRetreatRelease};
+  double _cam_retreat{0.0};
+  rclcpp::Clock _steady{RCL_STEADY_TIME};
+  rclcpp::Time _last_odom_time{0, 0, RCL_STEADY_TIME};
   // Lidar state. Never-received => lidarHealthy() false => fail-safe, same rule as the camera.
   float _lidar_min_x{std::numeric_limits<float>::infinity()};
   int _lidar_beams{0};
