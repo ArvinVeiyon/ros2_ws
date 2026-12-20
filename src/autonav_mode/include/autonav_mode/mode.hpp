@@ -581,6 +581,12 @@ class AutoNavMode : public px4_ros2::ModeBase {
   bool newStamp(const builtin_interfaces::msg::Time& st, rclcpp::Time& last, const char* src)
   {
     const rclcpp::Time t(st, RCL_ROS_TIME);
+    if (t.nanoseconds() == 0) {
+      // Unstamped frames would bypass the progression check entirely; ours are always stamped.
+      RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 2000,
+          "collision-stop: %s frame has a zero stamp -- ignored", src);
+      return false;
+    }
     if (last.nanoseconds() > 0 && t <= last) {
       if ((last - t).seconds() < kStampRebaseline) {
         RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 2000,
@@ -647,6 +653,24 @@ class AutoNavMode : public px4_ros2::ModeBase {
           _scan_valid_fraction * 100.f, _min_valid_fraction * 100.0);
       return _require_scan;
     }
+    // One hysteresis per source; forward is blocked if EITHER holds a block.
+    //
+    // The camera hold is updated BEFORE the lidar gate (2026-12-21, Codex re-review): the gate
+    // returns early, and an obstacle seen close while the lidar was down could otherwise slip
+    // into the camera blind zone with no hold recorded.
+    //
+    // CAMERA: an EMPTY corridor (inf) never releases its block. At the front-edge mount
+    // the depth minimum ends 0.294 m past the bumper, so an obstacle the rover has
+    // stopped (or coasted) close to VANISHES rather than moving away -- see
+    // kCameraMinRange. Release needs a MEASURED clearance > clear_distance, or measured
+    // reverse travel (onOdom, kCamRetreatRelease). Re-seeing it close restarts the retreat.
+    const float cam = frontClearance();
+    if (cam < _stop_distance) {
+      _blocked_cam = true;
+      _cam_retreat = 0.0;
+    } else if (std::isfinite(cam) && cam > _clear_distance) {
+      _blocked_cam = false;
+    }  // between stop and clear, or empty: hold
     // Lidar fail-safe AFTER the camera gates and BEFORE the clearance test, for the same
     // reason as BLIND above: a dead lidar must never reach the release branch.
     // With require_lidar=false a dead lidar falls back to CAMERA-ONLY clearance -- it must
@@ -662,20 +686,6 @@ class AutoNavMode : public px4_ros2::ModeBase {
         return true;
       }
     }
-    // One hysteresis per source; forward is blocked if EITHER holds a block.
-    //
-    // CAMERA: an EMPTY corridor (inf) never releases its block. At the front-edge mount
-    // the depth minimum ends 0.294 m past the bumper, so an obstacle the rover has
-    // stopped (or coasted) close to VANISHES rather than moving away -- see
-    // kCameraMinRange. Release needs a MEASURED clearance > clear_distance, or measured
-    // reverse travel (onOdom, kCamRetreatRelease). Re-seeing it close restarts the retreat.
-    const float cam = frontClearance();
-    if (cam < _stop_distance) {
-      _blocked_cam = true;
-      _cam_retreat = 0.0;
-    } else if (std::isfinite(cam) && cam > _clear_distance) {
-      _blocked_cam = false;
-    }  // between stop and clear, or empty: hold
     // LIDAR: time of flight, so empty really is empty and releases normally.
     // A dead lidar (require_lidar=false) holds no block of its own.
     if (lidar_ok) {
