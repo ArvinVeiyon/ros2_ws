@@ -5,9 +5,11 @@ Runs on ROZ-NAV2 (10.10.10.11), the lidar's USB host.
     ros2 launch ~/ros2_ws/launch/d500_lidar.launch.py
     ros2 launch ~/ros2_ws/launch/d500_lidar.launch.py port:=/dev/ttyUSB1
 
-Topic is /scan_lidar, NOT /scan: /scan belongs to rover-scan (depth -> scan) and
-feeds the live collision reflex. Moving the reflex or Nav2 onto the lidar is a
-separate, deliberate step once /scan_lidar is proven.
+The driver publishes /scan_lidar_raw; tools/scan_self_filter.py blanks the returns that land on
+the rover itself (two mast pillars + GPS antenna behind the lidar) and publishes /scan_lidar.
+Nav2 (nav2_forward_flat.yaml) uses /scan_lidar as a second obstacle source beside the camera.
+NOT /scan: /scan belongs to rover-scan (depth -> scan) and is what the AutoNav collision reflex
+reads. Moving the reflex onto the lidar is a separate, deliberate step.
 
 MOUNT TF (2026-12-20). The lidar sits on top of the Gemini 336L, at its front edge.
   yaw -90 -- lidar 0 deg faces the rover RIGHT; rover front = lidar ~90 deg (CCW). From the camera:
@@ -25,7 +27,7 @@ base_link = ground level, midway between the axles, centreline
 """
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -34,7 +36,7 @@ from launch_ros.actions import Node
 def generate_launch_description():
     args = [
         DeclareLaunchArgument('port', default_value='/dev/ttyUSB0'),
-        DeclareLaunchArgument('topic', default_value='scan_lidar'),
+        DeclareLaunchArgument('topic', default_value='scan_lidar_raw'),
         DeclareLaunchArgument('frame_id', default_value='lidar_link'),
         DeclareLaunchArgument('publish_tf', default_value='true'),
         DeclareLaunchArgument('x', default_value='0.331'),
@@ -76,4 +78,16 @@ def generate_launch_description():
         ],
     )
 
-    return LaunchDescription(args + [lidar, tf])
+    # Same pose values as the static TF above, passed in so the filter needs no TF lookup.
+    self_filter = ExecuteProcess(
+        cmd=['python3', '/home/roz/ros2_ws/tools/scan_self_filter.py', '--ros-args',
+             '-p', ['input:=/', LaunchConfiguration('topic')],
+             '-p', 'output:=/scan_lidar',
+             '-p', ['lidar_x:=', LaunchConfiguration('x')],
+             '-p', ['lidar_y:=', LaunchConfiguration('y')],
+             '-p', ['lidar_yaw:=', LaunchConfiguration('yaw')]],
+        name='scan_self_filter',
+        output='screen',
+    )
+
+    return LaunchDescription(args + [lidar, tf, self_filter])

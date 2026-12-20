@@ -1,9 +1,10 @@
 [Unit]
 Description=LDROBOT D500 (STL-19P) 360 lidar -> /scan_lidar (ROZ-NAV2)
-# Runs on ROZ-NAV2, the lidar's USB host. Publishes /scan_lidar only -- /scan stays
-# rover-scan's and still feeds the collision reflex. Also publishes base_link->lidar_link
+# Runs on ROZ-NAV2, the lidar's USB host. Driver -> /scan_lidar_raw -> tools/scan_self_filter.py
+# (drops the mast pillars + GPS antenna) -> /scan_lidar, plus base_link->lidar_link
 # (x 0.331 y 0.0475 z 0.37 yaw -90 deg, verified vs camera depth 2026-12-20; see the launch file).
-# NOT INSTALLED yet. Nothing consumes /scan_lidar until a deliberate wiring step.
+# Consumer: Nav2 costmaps (nav2_forward_flat.yaml, source "lidar"). /scan stays rover-scan's and
+# is still the ONLY input of the AutoNav collision reflex. Installed + enabled 2026-12-20.
 # Install: sudo cp systemd/rover-lidar.service /etc/systemd/system/ && sudo systemctl daemon-reload
 After=network.target
 

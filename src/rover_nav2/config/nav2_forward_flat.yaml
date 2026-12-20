@@ -279,7 +279,7 @@ local_costmap:
         # FOV the rover cannot re-observe cells beside itself, so without this a
         # spurious reading next to the body would persist and trap it.
         footprint_clearing_enabled: True
-        observation_sources: scan
+        observation_sources: scan lidar
         scan:
           topic: /scan
           sensor_frame: camera_link
@@ -291,6 +291,24 @@ local_costmap:
           obstacle_max_range: 3.5
           obstacle_min_range: 0.0
           raytrace_max_range: 4.0
+          raytrace_min_range: 0.0
+          max_obstacle_height: 2.0
+          min_obstacle_height: 0.0
+          inf_is_valid: False
+        # D500 360 lidar on ROZ-NAV2 (2026-12-20): second, independent source beside the camera.
+        # /scan_lidar is already self-filtered (mast pillars + GPS antenna removed by
+        # tools/scan_self_filter.py, same footprint as below). Mount TF base_link->lidar_link
+        # verified against camera depth (median 0.05 m). Sees a flat slice at ~0.37 m only:
+        # anything lower is the camera's job.
+        lidar:
+          topic: /scan_lidar
+          sensor_frame: lidar_link
+          data_type: "LaserScan"
+          clearing: True
+          marking: True
+          obstacle_max_range: 5.0
+          obstacle_min_range: 0.0
+          raytrace_max_range: 6.0
           raytrace_min_range: 0.0
           max_obstacle_height: 2.0
           min_obstacle_height: 0.0
@@ -379,7 +397,7 @@ global_costmap:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
         footprint_clearing_enabled: True
-        observation_sources: scan
+        observation_sources: scan lidar
         scan:
           topic: /scan
           sensor_frame: camera_link
@@ -389,6 +407,24 @@ global_costmap:
           obstacle_max_range: 3.5
           obstacle_min_range: 0.0
           raytrace_max_range: 4.0
+          raytrace_min_range: 0.0
+          max_obstacle_height: 2.0
+          min_obstacle_height: 0.0
+          inf_is_valid: False
+        # D500 360 lidar on ROZ-NAV2 (2026-12-20): second, independent source beside the camera.
+        # /scan_lidar is already self-filtered (mast pillars + GPS antenna removed by
+        # tools/scan_self_filter.py, same footprint as below). Mount TF base_link->lidar_link
+        # verified against camera depth (median 0.05 m). Sees a flat slice at ~0.37 m only:
+        # anything lower is the camera's job.
+        lidar:
+          topic: /scan_lidar
+          sensor_frame: lidar_link
+          data_type: "LaserScan"
+          clearing: True
+          marking: True
+          obstacle_max_range: 5.0
+          obstacle_min_range: 0.0
+          raytrace_max_range: 6.0
           raytrace_min_range: 0.0
           max_obstacle_height: 2.0
           min_obstacle_height: 0.0
