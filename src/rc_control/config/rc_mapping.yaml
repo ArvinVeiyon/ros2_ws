@@ -55,11 +55,4 @@ nodes:
         front: /dev/video0
         bottom: /dev/video2
 
-  shutdown_reboot_node:
-    ros__parameters:
-      channel_index: 10
-      tolerance: 100
-      hold_time: 2.0
-      rc_map:
-        shutdown: 1514
-        reboot: 2014
+  # shutdown_reboot_node (CH10 shutdown/reboot) REMOVED 2026-12-21 -- operator: not needed.

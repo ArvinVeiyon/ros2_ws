@@ -20,10 +20,6 @@ CAM_MAX_ATTEMPTS = 3
 CAM_RETRY_BASE_S = 0.5
 CAM_TIMEOUT_S    = 10
 
-# Shutdown/reboot hold: a gap longer than this between RC frames restarts the hold, so a
-# dropout cannot count as "held" (input_rc ~95 Hz with RC up, ~7 Hz while lost).
-SYS_MAX_GAP_S    = 0.5
-
 class RCControlNode(Node):
     def __init__(self):
         super().__init__('rc_control_node')
@@ -45,15 +41,6 @@ class RCControlNode(Node):
         self.front_dev  = cams.get('front')
         self.bottom_dev = cams.get('bottom')
 
-        # extract shutdown/reboot parameters
-        sys_cfg        = data['nodes']['shutdown_reboot_node']['ros__parameters']
-        self.sys_ch    = sys_cfg['channel_index'] - 1
-        self.sys_tol   = sys_cfg['tolerance']
-        self.sys_hold  = sys_cfg['hold_time']
-        srm = sys_cfg['rc_map']
-        self.shutdown_pwm = srm.get('shutdown')
-        self.reboot_pwm   = srm.get('reboot')
-
         # state trackers
         # cam_attempted is the selection we most recently STARTED work on. It is
         # latched the instant a change is seen, not when the switch succeeds --
@@ -61,15 +48,6 @@ class RCControlNode(Node):
         self.cam_attempted    = None
         self.cam_applied      = None
         self._cam_lock        = threading.Lock()
-        self.shutdown_start   = None
-        self.reboot_start     = None
-        self.did_shutdown     = False
-        self.did_reboot       = False
-        # EDGE, not level (2026-12-21). The switch must be seen OUT of both action positions
-        # once after this node starts before either can fire. Level-triggered, a switch left
-        # at reboot rebooted the companion on every boot -- 14 times on 08-16.
-        self.sys_seen_safe    = False
-        self.sys_last_sample  = None
 
         # subscribe to RC input
         qos = QoSProfile(
@@ -80,9 +58,10 @@ class RCControlNode(Node):
         self.create_subscription(InputRc, '/fmu/out/input_rc',
                                  self.cb_rc, qos_profile=qos)
 
+        # RC shutdown/reboot (CH10) REMOVED 2026-12-21 (operator: not needed). A switch left in
+        # an action position rebooted the companion on every boot (14 times on 08-16).
         self.get_logger().info(
-            f"[RCControl] cam→CH{self.cam_ch+1}@tol±{self.cam_tol}, "
-            f"sys→CH{self.sys_ch+1}@tol±{self.sys_tol}, hold={self.sys_hold}s"
+            f"[RCControl] cam→CH{self.cam_ch+1}@tol±{self.cam_tol} (no shutdown/reboot)"
         )
 
     def _start_cam_switch(self, target):
@@ -92,8 +71,8 @@ class RCControlNode(Node):
         """Apply a camera selection off the RC callback thread.
 
         This runs in its own thread so that a slow, hung or repeatedly failing
-        vision_config_manager cannot delay the shutdown/reboot stick detection,
-        which shares cb_rc with the camera logic.
+        vision_config_manager cannot stall the RC callback (it once delayed the
+        shutdown/reboot checks that shared cb_rc; those were removed 2026-12-21).
         """
         cmd = ['sudo', VISION_CONFIG_MANAGER, target[0]]
         if target[1]:
@@ -129,9 +108,8 @@ class RCControlNode(Node):
     def cb_rc(self, msg: InputRc):
         vals = [int(v) for v in msg.values]
         n_ch = min(int(msg.channel_count), len(vals))
-        if self.cam_ch >= n_ch or self.sys_ch >= n_ch:
-            self._reset_sys_holds()     # RX reporting fewer channels than mapped
-            return
+        if msg.rc_lost or msg.rc_failsafe or self.cam_ch >= n_ch:
+            return                      # lost link / failsafe frames / too few channels
 
         # ----- camera switching logic -----
         pwm = vals[self.cam_ch]
@@ -149,7 +127,7 @@ class RCControlNode(Node):
         # absent because vision_streaming is deliberately stopped for testing --
         # was retried on every RC message at 95 Hz forever: 2181 failures in ten
         # minutes, ~100% of a core, and because the spawn was blocking it also
-        # delayed the shutdown/reboot checks below. The camera switch's resting
+        # delayed the shutdown/reboot checks (since removed). The camera switch's resting
         # detent requests the front camera, so this was the DEFAULT state during
         # any perception test, not an accident.
         if desired is None:
@@ -161,59 +139,6 @@ class RCControlNode(Node):
             self.cam_attempted = desired
             self._start_cam_switch(desired)
 
-        # ----- shutdown/reboot logic -----
-        pwm2 = vals[self.sys_ch]
-        now  = time.monotonic()         # wall time can step; a step must not complete a hold
-
-        # A lost link, receiver failsafe frames, or a gap in the frames, is not a held switch.
-        rc_bad = msg.rc_lost or msg.rc_failsafe
-        if rc_bad or (self.sys_last_sample is not None
-                           and now - self.sys_last_sample > SYS_MAX_GAP_S):
-            self._reset_sys_holds()
-        self.sys_last_sample = now
-        if rc_bad:
-            return
-
-        in_shutdown = (self.shutdown_pwm is not None
-                       and abs(pwm2 - self.shutdown_pwm) <= self.sys_tol)
-        in_reboot   = (self.reboot_pwm is not None
-                       and abs(pwm2 - self.reboot_pwm) <= self.sys_tol)
-        if not self.sys_seen_safe:
-            if in_shutdown or in_reboot:
-                self.get_logger().warn(
-                    f"CH{self.sys_ch+1} is at {'SHUTDOWN' if in_shutdown else 'REBOOT'} "
-                    f"({pwm2}) since startup -- ignored until the switch is moved to safe",
-                    throttle_duration_sec=30.0)
-                return
-            self.sys_seen_safe = True
-
-        # shutdown
-        if not self.did_shutdown and in_shutdown:
-            if self.shutdown_start is None:
-                self.shutdown_start = now
-                self.get_logger().info("Shutdown armed (hold stick)")
-            elif now - self.shutdown_start >= self.sys_hold:
-                self.get_logger().warn("→ SHUTDOWN triggered")
-                subprocess.Popen(['sudo','shutdown','-h','now'])
-                self.did_shutdown = True
-        else:
-            self.shutdown_start = None
-
-        # reboot
-        if not self.did_reboot and in_reboot:
-            if self.reboot_start is None:
-                self.reboot_start = now
-                self.get_logger().info("Reboot armed (hold stick)")
-            elif now - self.reboot_start >= self.sys_hold:
-                self.get_logger().warn("→ REBOOT triggered")
-                subprocess.Popen(['sudo','reboot'])
-                self.did_reboot = True
-        else:
-            self.reboot_start = None
-
-    def _reset_sys_holds(self):
-        self.shutdown_start = None
-        self.reboot_start   = None
 
 def main(args=None):
     rclpy.init(args=args)

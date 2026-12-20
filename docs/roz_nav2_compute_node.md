@@ -210,7 +210,7 @@ TF/`/odom` latency measurement (§8) · the companion 5 V hold (lifted by the op
    for ping to stop. Companion **reboot ⇒ ROZ-NAV2 stays up**; a manual `systemctl stop` of the
    unit also leaves it up (✅ tested). No sudoers change was needed — ROZ-NAV2 already allows
    NOPASSWD `/sbin/shutdown`. Sources: `codex-work/System_files/`. ⏭ test one real companion
-   power-off (G-Control or RC CH10 1514) with the operator present. Manual fallback:
+   power-off (G-Control; the RC CH10 path was removed 2026-12-21) with the operator present. Manual fallback:
    `ssh roz@10.10.10.11 sudo shutdown -h now`.
 2. ⚠️ `autonav_goal.md` still describes the second Pi as telemetry + WFB only (pointer added there).
 3. ⚠️ Companion `Linger=no` (see §5.1).
