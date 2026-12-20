@@ -20,6 +20,10 @@ CAM_MAX_ATTEMPTS = 3
 CAM_RETRY_BASE_S = 0.5
 CAM_TIMEOUT_S    = 10
 
+# Shutdown/reboot hold: a gap longer than this between RC frames restarts the hold, so a
+# dropout cannot count as "held" (input_rc ~95 Hz with RC up, ~7 Hz while lost).
+SYS_MAX_GAP_S    = 0.5
+
 class RCControlNode(Node):
     def __init__(self):
         super().__init__('rc_control_node')
@@ -61,6 +65,11 @@ class RCControlNode(Node):
         self.reboot_start     = None
         self.did_shutdown     = False
         self.did_reboot       = False
+        # EDGE, not level (2026-12-21). The switch must be seen OUT of both action positions
+        # once after this node starts before either can fire. Level-triggered, a switch left
+        # at reboot rebooted the companion on every boot -- 14 times on 08-16.
+        self.sys_seen_safe    = False
+        self.sys_last_sample  = None
 
         # subscribe to RC input
         qos = QoSProfile(
@@ -121,7 +130,8 @@ class RCControlNode(Node):
         vals = [int(v) for v in msg.values]
         n_ch = min(int(msg.channel_count), len(vals))
         if self.cam_ch >= n_ch or self.sys_ch >= n_ch:
-            return                      # RX reporting fewer channels than mapped
+            self._reset_sys_holds()     # RX reporting fewer channels than mapped
+            return
 
         # ----- camera switching logic -----
         pwm = vals[self.cam_ch]
@@ -153,12 +163,31 @@ class RCControlNode(Node):
 
         # ----- shutdown/reboot logic -----
         pwm2 = vals[self.sys_ch]
-        now  = time.time()
+        now  = time.monotonic()         # wall time can step; a step must not complete a hold
+
+        # A lost link, or a gap in the frames, is not a held switch.
+        if msg.rc_lost or (self.sys_last_sample is not None
+                           and now - self.sys_last_sample > SYS_MAX_GAP_S):
+            self._reset_sys_holds()
+        self.sys_last_sample = now
+        if msg.rc_lost:
+            return
+
+        in_shutdown = (self.shutdown_pwm is not None
+                       and abs(pwm2 - self.shutdown_pwm) <= self.sys_tol)
+        in_reboot   = (self.reboot_pwm is not None
+                       and abs(pwm2 - self.reboot_pwm) <= self.sys_tol)
+        if not self.sys_seen_safe:
+            if in_shutdown or in_reboot:
+                self.get_logger().warn(
+                    f"CH{self.sys_ch+1} is at {'SHUTDOWN' if in_shutdown else 'REBOOT'} "
+                    f"({pwm2}) since startup -- ignored until the switch is moved to safe",
+                    throttle_duration_sec=30.0)
+                return
+            self.sys_seen_safe = True
 
         # shutdown
-        if (self.shutdown_pwm is not None
-            and not self.did_shutdown
-            and abs(pwm2 - self.shutdown_pwm) <= self.sys_tol):
+        if not self.did_shutdown and in_shutdown:
             if self.shutdown_start is None:
                 self.shutdown_start = now
                 self.get_logger().info("Shutdown armed (hold stick)")
@@ -170,9 +199,7 @@ class RCControlNode(Node):
             self.shutdown_start = None
 
         # reboot
-        if (self.reboot_pwm is not None
-            and not self.did_reboot
-            and abs(pwm2 - self.reboot_pwm) <= self.sys_tol):
+        if not self.did_reboot and in_reboot:
             if self.reboot_start is None:
                 self.reboot_start = now
                 self.get_logger().info("Reboot armed (hold stick)")
@@ -182,6 +209,10 @@ class RCControlNode(Node):
                 self.did_reboot = True
         else:
             self.reboot_start = None
+
+    def _reset_sys_holds(self):
+        self.shutdown_start = None
+        self.reboot_start   = None
 
 def main(args=None):
     rclpy.init(args=args)
