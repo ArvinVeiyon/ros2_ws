@@ -359,6 +359,28 @@ Anything that destroys returns — a starved camera, a non-reflective surface, a
 0.308 m depth minimum — drives this **down**, so the gate fails safe. Cost: a genuinely open space
 deeper than `range_max` also reads low and blocks. That is the correct direction to be wrong.
 
+### 8.1 The reflex is two sources since 2026-12-20, hardened 2026-12-21
+
+`autonav_mode/mode.hpp` blocks forward on the **camera** (`/scan`) **or** the **D500 lidar**
+(`/scan_lidar_raw`). The lidar can never release a block the camera holds. Hardened after a Codex
+review on 2026-12-21 (`~/pxlabs_docs/ROVER_REVIEW_2026-12-21.md`, verification
+`CLAUDE_VERIFY_2026-12-21.md`; commits `9275488` `68f51eb` `cdeb139` `0dded76`):
+
+| Rule | Why |
+|---|---|
+| **Camera hold survives a reverse command and re-activation.** It releases only on a *measured* camera clearance > 0.50 m, or after `/odom` has integrated **0.35 m of reverse travel** (`collision.camera_retreat_release`, floor 0.30). | The camera's blind zone ends **0.294 m past the bumper**, inside the 0.35 m stop distance. An obstacle the rover coasts up to *vanishes* (inf). A reverse command proves nothing; 0.10 m of retreat (first value, caught by the Codex re-review) leaves it still invisible. No `/odom` ⇒ no release by retreat (fail closed). |
+| **Camera hold is updated before the lidar gate.** | The lidar gate returns early; an obstacle seen while the lidar was down could otherwise reach the blind zone unrecorded. |
+| **Lidar must see the rover's own masts:** ≥ 5 returns inside the body outline (`collision.lidar_min_self_returns`; measured 14–18 per scan, min 14 over 119 scans). | The driver writes **NaN for "no return" and for a fault alike**, so a full-length all-NaN scan looked like open space. That is why the reflex reads the **raw** topic: the self-filter removes exactly these returns. |
+| **Self-filter has no front margin** (`scan_self_filter.py` `margin_front` 0.0). | A +3 cm front margin blanked the first 30 mm past the bumper. Raw and filtered scans are identical in front of the bumper. |
+| **All freshness deadlines are on a steady clock;** a frame whose header stamp did not advance (or is zero) is ignored; a backward jump > 2 s re-baselines. | A wall-clock step back made upper-bound-only age tests read fresh. Re-baseline prevents a permanent block after a ROZ-NAV2 restart/clock step. |
+| `rover-lidar` launch: any child exiting ends the launch ⇒ systemd restarts it (`4603785`). | A dead driver otherwise left the unit "active" and the reflex blocked until a manual restart. Measured: killed driver → clear again in 7.4 s. |
+
+**Accepted residuals:** a publisher alternating two old frames ≥ 2 s apart passes the replay guard
+(no absolute age test, which would depend on cross-Pi clock sync); a lidar blind only in the forward
+sector while still seeing the masts reads as open space (the camera covers the front).
+**Not yet tested live (disarmed):** a box < 0.35 m ahead holding the camera block, released only after
+~0.35 m pushed back; a physically covered lidar → `BLOCK forward (lidar stale/blind)`.
+
 ---
 
 ## 9. Mapping and localization
