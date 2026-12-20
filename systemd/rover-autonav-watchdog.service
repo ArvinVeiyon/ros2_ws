@@ -1,4 +1,6 @@
 [Unit]
+# ⏸ NOT INSTALLED (disabled 2026-12-21): redundant. px4_ros2 already exits on an FC reboot and
+# systemd restarts it; the real gap was the unit start limit, fixed in rover-autonav-mode.service.
 Description=Re-register the AutoNav external mode after an FC reboot (restarts rover-autonav-mode, disarmed only)
 After=rover-autonav-mode.service microxrce-agent.service
 
