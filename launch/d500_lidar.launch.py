@@ -1,0 +1,79 @@
+"""LDROBOT D500 kit (STL-19P lidar, LD19 protocol) -> LaserScan on /scan_lidar.
+
+Runs on ROZ-NAV2 (10.10.10.11), the lidar's USB host.
+
+    ros2 launch ~/ros2_ws/launch/d500_lidar.launch.py
+    ros2 launch ~/ros2_ws/launch/d500_lidar.launch.py port:=/dev/ttyUSB1
+
+Topic is /scan_lidar, NOT /scan: /scan belongs to rover-scan (depth -> scan) and
+feeds the live collision reflex. Moving the reflex or Nav2 onto the lidar is a
+separate, deliberate step once /scan_lidar is proven.
+
+MOUNT TF (2026-12-20). The lidar sits on top of the Gemini 336L, at its front edge.
+  yaw -90 -- lidar 0 deg faces the rover RIGHT; rover front = lidar ~90 deg (CCW). From the camera:
+             the lidar profile rotated 90 deg matches the depth image at lidar height (0.08 m).
+             The 12-20 book test agrees once read right: the FRONT book went in during the 4 s
+             baseline (never flagged); right/back/left were seen at 355/265/182 deg.
+             (An earlier 'yaw 0' was a misreading of that test.)
+  x, y    -- the camera lens position, live since 2026-12-19 (depth_to_scan.launch.py:
+             0.331, +0.0475); the lidar is mounted on the camera.
+  z 0.37  -- ESTIMATE: camera lens 0.332 + camera body + lidar base to its scan window
+             (~0.04). For a planar scan this only shifts obstacle-height filtering; refine
+             from data later.
+base_link = ground level, midway between the axles, centreline
+(see depth_to_scan.launch.py).
+"""
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def generate_launch_description():
+    args = [
+        DeclareLaunchArgument('port', default_value='/dev/ttyUSB0'),
+        DeclareLaunchArgument('topic', default_value='scan_lidar'),
+        DeclareLaunchArgument('frame_id', default_value='lidar_link'),
+        DeclareLaunchArgument('publish_tf', default_value='true'),
+        DeclareLaunchArgument('x', default_value='0.331'),
+        DeclareLaunchArgument('y', default_value='0.0475'),
+        DeclareLaunchArgument('z', default_value='0.37'),
+        DeclareLaunchArgument('yaw', default_value='-1.5708'),
+    ]
+
+    lidar = Node(
+        package='ldlidar_stl_ros2',
+        executable='ldlidar_stl_ros2_node',
+        name='d500_lidar',
+        output='screen',
+        parameters=[{
+            'product_name': 'LDLiDAR_LD19',   # STL-19P speaks the LD19 protocol
+            'topic_name': LaunchConfiguration('topic'),
+            'frame_id': LaunchConfiguration('frame_id'),
+            'port_name': LaunchConfiguration('port'),
+            'port_baudrate': 230400,
+            'laser_scan_dir': True,           # counter-clockwise = REP-103
+            'enable_angle_crop_func': False,  # set once we know what the mount occludes
+            'angle_crop_min': 135.0,
+            'angle_crop_max': 225.0,
+        }],
+    )
+
+    tf = Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='base_link_to_lidar_link',
+        condition=IfCondition(LaunchConfiguration('publish_tf')),
+        arguments=[
+            '--x', LaunchConfiguration('x'),
+            '--y', LaunchConfiguration('y'),
+            '--z', LaunchConfiguration('z'),
+            '--yaw', LaunchConfiguration('yaw'),
+            '--frame-id', 'base_link',
+            '--child-frame-id', LaunchConfiguration('frame_id'),
+        ],
+    )
+
+    return LaunchDescription(args + [lidar, tf])
