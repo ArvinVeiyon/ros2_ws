@@ -1,0 +1,16 @@
+[Unit]
+Description=Re-register the AutoNav external mode after an FC reboot (restarts rover-autonav-mode, disarmed only)
+After=rover-autonav-mode.service microxrce-agent.service
+
+[Service]
+Type=simple
+User=roz
+Group=roz
+Environment=HOME=/home/roz
+WorkingDirectory=/home/roz/ros2_ws
+ExecStart=/bin/bash -lc 'source /opt/ros/jazzy/setup.bash && source /home/roz/ros2_ws/install/setup.bash && exec python3 /home/roz/ros2_ws/tools/autonav_registration_watchdog.py'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

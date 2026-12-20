@@ -29,8 +29,10 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from px4_msgs.msg import VehicleStatus
 
+# VOLATILE (fixed 2026-12-21): PX4's uXRCE publishers are volatile, and a TRANSIENT_LOCAL
+# subscriber is QoS-incompatible with them -- it would never receive a single message.
 PX4Q = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT,
-                  history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+                  history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
 BACKWARD_JUMP_S  = 5.0     # a drop this large in FC uptime means it rebooted
 RESTART_COOLDOWN = 30.0
 SETTLE_S         = 4.0     # let the FC finish booting before restarting the node
@@ -67,7 +69,8 @@ class Watchdog(Node):
         if time.time() - s.last_restart < RESTART_COOLDOWN:
             return
         s.get_logger().warn('restarting rover-autonav-mode to re-register AutoNav')
-        r = subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'rover-autonav-mode'],
+        # Needs the sudoers drop-in /etc/sudoers.d/autonav-watchdog (exactly this command).
+        r = subprocess.run(['sudo', '-n', '/usr/bin/systemctl', 'restart', 'rover-autonav-mode'],
                            capture_output=True, text=True)
         if r.returncode == 0:
             s.get_logger().info('rover-autonav-mode restarted; registration should be live')
