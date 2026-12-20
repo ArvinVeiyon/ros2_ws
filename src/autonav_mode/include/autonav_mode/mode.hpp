@@ -29,13 +29,17 @@ static constexpr double kCmdVelTimeout = 0.5;  // [s]
 // back off.
 //
 // Distances below are CLEARANCE AT THE FRONT BUMPER, not raw /scan range.
-// /scan originates at camera_link, which sits kFrontOverhang behind the front
-// plate tip, so the raw range is converted before any comparison. Getting this
-// wrong is what put the rover into a wall on 2026-07-28: 0.60 m of raw range
-// was only 0.255 m of actual bumper clearance.
+// Getting this wrong is what put the rover into a wall on 2026-07-28: 0.60 m of
+// raw range was only 0.255 m of actual bumper clearance. Since 2026-12-20 both
+// sources are placed in base_link with their mount pose and the clearance is
+// x - kFootprintFront (the real bumper); see kCameraX and kLidarX.
 static constexpr double kStopDistance = 0.35;    // [m] block forward if bumper closer than this
 static constexpr double kClearDistance = 0.50;   // [m] release only once farther than this (hysteresis)
-static constexpr double kSectorHalfAngle = 0.35; // [rad] +/- forward sector (~20 deg), outer bound only
+// Outer bound only, cheap reject; the CORRIDOR decides what is in the path. Was 0.35
+// (~20 deg). After the 2026-12-19 move of the camera to the front edge that cut the
+// front corners: an obstacle at a corner, 0.35 m ahead, sits ~23 deg off the lens
+// axis and was rejected before the corridor test ever ran. +/-90 deg = "in front".
+static constexpr double kSectorHalfAngle = 1.57; // [rad]
 // Half the width of the corridor the body sweeps. The top plate is 0.450 m wide
 // (the wheels sit INBOARD of it, so the 0.31 m track is the wrong number), giving
 // a half-width of 0.225 m; 0.275 adds ~5 cm of margin per side for heading error.
@@ -72,14 +76,21 @@ static constexpr double kScanTimeout = 0.5;      // [s] /scan older than this ->
 // open space larger than range_max also reads as low-validity and blocks; that
 // is the correct direction to be wrong, and indoors it does not arise.
 static constexpr double kMinValidFraction = 0.35;  // [0-1] of the whole scan
-// MEASURED 2026-07-28, rover parked square against a flat wall with zero gap:
-// the forward-sector min range read 0.337 m over 178 consecutive scans with no
-// spread (min == max == 0.337). That is the scan origin -> bumper distance.
-// Agrees with the 0.345 m base_link -> front-plate-tip figure in
-// docs/rover_autonav_requirements.md to within 8 mm. Re-measure the same way if
-// the camera is ever remounted — this constant is what makes the distances below
-// mean bumper clearance rather than lens clearance.
-static constexpr double kFrontOverhang = 0.337;  // [m] scan origin -> front bumper
+// CAMERA MOUNT in base_link. Replaces kFrontOverhang (0.337, measured 2026-07-28 with
+// the camera at the rotation centre). The 2026-12-19 remount put the lens at the front
+// edge, and the reflex was never updated: it kept subtracting 0.337 (stopping ~0.32 m
+// early) and its sensor-relative footprint reject treated the first ~0.39 m past the
+// bumper as the rover's own body -- a fail-open strip, found 2026-12-20. Same values as
+// depth_to_scan.launch.py (cam_x/cam_y, live since 2026-12-19). Pitch (1.8 deg) ignored
+// as before: it moves a 1 m return by < 1 mm in x. Re-check if the camera is remounted.
+static constexpr double kCameraX = 0.331;        // [m] base_link -> lens, forward
+static constexpr double kCameraY = 0.0475;       // [m] base_link -> lens, left
+// The depth MINIMUM, from the lens. At the front-edge mount it ends only
+// kCameraX + 0.308 - kFootprintFront = 0.294 m past the bumper, just inside the 0.35 m
+// stop: coast a few cm past the stop and the obstacle's pixels go INVALID, the corridor
+// reads empty (inf) and a plain hysteresis would RELEASE -- the 2026-08-10 ratchet again.
+// Hence the camera's own block is never released by an empty corridor; see forwardBlocked().
+static constexpr double kCameraMinRange = 0.308; // [m] (documentation; the scan range_min applies)
 // Vehicle footprint in base_link, used to reject the rover's own bodywork from a
 // height-aware scan. The top plate is 0.730 x 0.450 m with the rotation centre
 // 0.345 m back from the tip => x in [-0.385, +0.345], |y| <= 0.225.
@@ -182,8 +193,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
         readOnly(0.05, 1.00));
     _min_valid_fraction = node.declare_parameter<double>("collision.min_valid_fraction",
         kMinValidFraction, readOnly(0.10, 0.95));
-    _front_overhang = node.declare_parameter<double>("collision.front_overhang", kFrontOverhang,
-        readOnly(0.0, 0.60));
+    _camera_x = node.declare_parameter<double>("collision.camera_x", kCameraX, readOnly(0.0, 0.80));
+    _camera_y = node.declare_parameter<double>("collision.camera_y", kCameraY, readOnly(-0.30, 0.30));
     _footprint_front = node.declare_parameter<double>("collision.footprint_front", kFootprintFront,
         readOnly(0.0, 0.60));
     _footprint_half_width = node.declare_parameter<double>("collision.footprint_half_width",
@@ -285,12 +296,12 @@ class AutoNavMode : public px4_ros2::ModeBase {
     }
 
     RCLCPP_INFO(_node.get_logger(),
-        "AutoNav collision-stop %s on %s: bumper stop<%.2fm clear>%.2fm (overhang %.3fm => forward "
-        "%.2fm/%.2fm) corridor=+/-%.2fm sector<=+/-%.0fdeg scan_timeout=%.2fs require_scan=%s "
+        "AutoNav collision-stop %s on %s: bumper stop<%.2fm clear>%.2fm (camera base_link (%.3f, "
+        "%.4f), bumper x=%.3f; empty corridor never releases a camera block) corridor=+/-%.2fm "
+        "sector<=+/-%.0fdeg scan_timeout=%.2fs require_scan=%s "
         "min_valid=%.0f%% footprint x<%.3f&|y|<%.3f (+%.3f margin) rejected blocked_yaw<=%.2frad/s",
         _collision_enabled ? "ON" : "OFF", _scan_topic.c_str(),
-        _stop_distance, _clear_distance, _front_overhang,
-        _stop_distance + _front_overhang, _clear_distance + _front_overhang,
+        _stop_distance, _clear_distance, _camera_x, _camera_y, _footprint_front,
         _corridor_half_width, _sector_half * 180.0 / M_PI, _scan_timeout,
         _require_scan ? "yes" : "no", _min_valid_fraction * 100.0,
         _footprint_front, _footprint_half_width, _footprint_margin,
@@ -313,6 +324,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
     _yaw_rate = 0.f;
     _last_cmd_time = rclcpp::Time(0, 0, _node.get_clock()->get_clock_type());
     _blocked = false;
+    _blocked_cam = false;
+    _blocked_lidar = false;
     RCLCPP_INFO(_node.get_logger(), "AutoNav activated — holding zero until /cmd_vel arrives");
   }
 
@@ -335,13 +348,20 @@ class AutoNavMode : public px4_ros2::ModeBase {
       yaw_rate = 0.f;
     }
 
+    // Backing off is the one way out of a camera hold on an empty corridor (see
+    // forwardBlocked): reversing brings a too-close obstacle back past the depth minimum,
+    // and the next scans re-block if it is still there.
+    if (speed < 0.f) {
+      _blocked_cam = false;
+    }
+
     // Reflex collision-stop. Evaluated every tick (not only when driving forward) so
     // the hysteresis state tracks reality continuously and yaw can be capped too.
     // Reverse always passes through so the vehicle can back off.
     if (_collision_enabled && forwardBlocked()) {
       if (!(speed <= 0.f)) {  // written so that NaN, too, counts as forward and is zeroed
         RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
-            "collision-stop: forward blocked (bumper camera=%.2fm lidar=%.2fm raw=%.2fm)",
+            "collision-stop: forward blocked (bumper camera=%.2fm lidar=%.2fm cam_x=%.2fm)",
             frontClearance(), lidarClearance(), _front_min_range);
         speed = 0.f;
       }
@@ -401,8 +421,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
   // only if it lies within the corridor. Clearance is then measured along x --
   // the direction of travel -- not along the slant range r. For an off-centre
   // obstacle r > x, so the old test also OVER-reported clearance. Using x is
-  // both correct and conservative, and it leaves the measured front_overhang
-  // calibration valid, since that was taken square-on to a wall where x == r.
+  // both correct and conservative. Since 2026-12-20 x is a base_link x (lens pose
+  // added), so it is compared with the bumper line directly; see kCameraX.
   void onScan(const sensor_msgs::msg::LaserScan& scan)
   {
     float min_x = std::numeric_limits<float>::infinity();
@@ -424,10 +444,11 @@ class AutoNavMode : public px4_ros2::ModeBase {
       if (!valid) {
         continue;  // 0 / inf / nan / out-of-spec are not valid obstacles
       }
-      const float x = r * std::cos(ang);   // forward, along travel
-      const float y = r * std::sin(ang);   // lateral
-      if (x <= 0.f || std::fabs(y) > _corridor_half_width) {
-        continue;  // beside the rover, not in its path
+      // base_link, not lens-relative (2026-12-20): see kCameraX.
+      const float x = static_cast<float>(_camera_x) + r * std::cos(ang);   // forward, along travel
+      const float y = static_cast<float>(_camera_y) + r * std::sin(ang);   // lateral, about the centreline
+      if (x <= static_cast<float>(_footprint_front) || std::fabs(y) > _corridor_half_width) {
+        continue;  // at/behind the bumper line, or beside the rover: not in its path
       }
       // Returns from INSIDE the vehicle footprint are the vehicle. The depth
       // camera sees a 45 mm sliver of the rover's own top plate at 0.300-0.345 m
@@ -511,11 +532,11 @@ class AutoNavMode : public px4_ros2::ModeBase {
     return _scan_valid_fraction >= static_cast<float>(_min_valid_fraction);
   }
 
-  // Clearance at the front BUMPER, which is what the thresholds mean. Infinity
-  // (nothing seen in the sector) stays infinity.
+  // Camera clearance at the front BUMPER, which is what the thresholds mean.
+  // _front_min_range is a base_link x. Infinity (nothing in the corridor) stays infinity.
   float frontClearance() const
   {
-    return _front_min_range - static_cast<float>(_front_overhang);
+    return _front_min_range - static_cast<float>(_footprint_front);
   }
 
   // Hysteretic forward-block decision. Fail-safe when perception is stale.
@@ -550,16 +571,37 @@ class AutoNavMode : public px4_ros2::ModeBase {
         return true;
       }
     }
-    const float clearance = lidar_ok ? combinedClearance() : frontClearance();
-    if (clearance < _stop_distance) {
-      _blocked = true;
-    } else if (clearance > _clear_distance) {
-      _blocked = false;
-    }  // between stop and clear: hold previous state
+    // One hysteresis per source; forward is blocked if EITHER holds a block.
+    //
+    // CAMERA: an EMPTY corridor (inf) never releases its block. At the front-edge mount
+    // the depth minimum ends 0.294 m past the bumper, so an obstacle the rover has
+    // stopped (or coasted) close to VANISHES rather than moving away -- see
+    // kCameraMinRange. Release needs a MEASURED clearance > clear_distance, a reverse
+    // command (updateSetpoint), or re-activation (onActivate).
+    const float cam = frontClearance();
+    if (cam < _stop_distance) {
+      _blocked_cam = true;
+    } else if (std::isfinite(cam) && cam > _clear_distance) {
+      _blocked_cam = false;
+    }  // between stop and clear, or empty: hold
+    // LIDAR: time of flight, so empty really is empty and releases normally.
+    // A dead lidar (require_lidar=false) holds no block of its own.
+    if (lidar_ok) {
+      const float lid = lidarClearance();
+      if (lid < _stop_distance) {
+        _blocked_lidar = true;
+      } else if (lid > _clear_distance) {
+        _blocked_lidar = false;
+      }
+    } else {
+      _blocked_lidar = false;
+    }
+    _blocked = _blocked_cam || _blocked_lidar;
     return _blocked;
   }
 
-  enum class DiagState { Clear, Block, BlockStale, ClearStale, BlockBlind, ClearBlind, BlockLidar };
+  enum class DiagState { Clear, Block, BlockStale, ClearStale, BlockBlind, ClearBlind, BlockLidar,
+                         BlockHold };
 
   static const char* diagLabel(DiagState s)
   {
@@ -570,6 +612,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
       case DiagState::BlockBlind: return "BLOCK forward (BLIND)";
       case DiagState::ClearBlind: return "clear (blind, permitted)";
       case DiagState::BlockLidar: return "BLOCK forward (lidar stale)";
+      case DiagState::BlockHold:  return "BLOCK forward (camera hold: obstacle went inside depth min)";
       case DiagState::Clear:      break;
     }
     return "clear";
@@ -594,11 +637,17 @@ class AutoNavMode : public px4_ros2::ModeBase {
       state = DiagState::BlockLidar;
     } else {
       const float c = (lidarEnabled() && lidarHealthy()) ? combinedClearance() : frontClearance();
-      state = (c < _stop_distance) ? DiagState::Block : DiagState::Clear;
+      if (c < _stop_distance) {
+        state = DiagState::Block;
+      } else if (_blocked_cam && !std::isfinite(frontClearance())) {
+        state = DiagState::BlockHold;   // live state from forwardBlocked(), only while active
+      } else {
+        state = DiagState::Clear;
+      }
     }
     if (!_diag_inited || state != _diag_last) {
       RCLCPP_INFO(_node.get_logger(),
-          "collision-diag: %s  (scan_fresh=%s valid=%.0f%% bumper=%.2fm raw=%.2fm | lidar %s "
+          "collision-diag: %s  (scan_fresh=%s valid=%.0f%% bumper=%.2fm cam_x=%.2fm | lidar %s "
           "bumper=%.2fm beams=%d)",
           diagLabel(state), scan_fresh ? "yes" : "no", _scan_valid_fraction * 100.f,
           frontClearance(), _front_min_range,
@@ -631,7 +680,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
   double _footprint_margin{kFootprintMargin};
   double _scan_timeout{kScanTimeout};
   double _min_valid_fraction{kMinValidFraction};
-  double _front_overhang{kFrontOverhang};
+  double _camera_x{kCameraX};
+  double _camera_y{kCameraY};
   double _blocked_yaw_rate{kBlockedYawRate};
   double _min_turn_radius{kMinTurnRadius};
   std::string _lidar_topic{"/scan_lidar"};
@@ -649,6 +699,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
   float _scan_valid_fraction{0.f};
   rclcpp::Time _last_scan_time{0, 0, RCL_ROS_TIME};
   bool _blocked{false};
+  bool _blocked_cam{false};
+  bool _blocked_lidar{false};
   // Lidar state. Never-received => lidarHealthy() false => fail-safe, same rule as the camera.
   float _lidar_min_x{std::numeric_limits<float>::infinity()};
   int _lidar_beams{0};
