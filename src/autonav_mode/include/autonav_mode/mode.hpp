@@ -159,9 +159,13 @@ static constexpr int kLidarMinBeams = 300;
 // rover moved, and an obstacle inside the camera's depth minimum is invisible, so the hold
 // is the only memory of it. Now the hold releases only on a MEASURED camera clearance
 // > clear_distance, or once /odom (wheel ERPM) has integrated this much reverse travel since
-// the hold was last (re)asserted. Wheel odom under-reads at crawl speed, so the real retreat
-// is >= this. No /odom => no release by retreat (fail closed).
-static constexpr double kCamRetreatRelease = 0.10;  // [m]
+// the hold was last (re)asserted. It must exceed the camera blind zone past the bumper
+// (kCameraX + kCameraMinRange - kFootprintFront = 0.294 m): a smaller retreat (0.10 m, as first
+// written -- caught by the Codex re-review) leaves an obstacle that was at the bumper still
+// invisible, and forward would be released into it. 0.35 m = the stop distance: whatever is
+// there is back in view and re-blocks normally; the margin also absorbs reverse wheel slip.
+// No /odom => no release by retreat (fail closed).
+static constexpr double kCamRetreatRelease = 0.35;  // [m]
 static constexpr double kOdomMaxGap = 0.25;         // [s] longer gaps are not integrated
 
 class AutoNavMode : public px4_ros2::ModeBase {
@@ -230,7 +234,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
     // true = a stale/short lidar blocks forward exactly like a stale camera does.
     _require_lidar = node.declare_parameter<bool>("collision.require_lidar", true, readOnly());
     _cam_retreat_release = node.declare_parameter<double>("collision.camera_retreat_release",
-        kCamRetreatRelease, readOnly(0.05, 0.50));
+        kCamRetreatRelease, readOnly(0.30, 1.00));  // floor: never inside the blind zone
 
     // Cross-parameter checks a per-value range cannot express.
     if (!(_stop_distance < _clear_distance)) {
