@@ -8,7 +8,7 @@ node only gathers samples, maps PX4 time to ROS time, and publishes. Commands no
        /fmu/out/vehicle_local_position_v1    (heading, heading_var, xy/heading reset counters,
                                               ref_timestamp, dead_reckoning)
        /fmu/out/vehicle_attitude             (quat_reset_counter)
-       /fmu/out/timesync_status              (PX4 -> ROS clock offset)
+       /fmu/out/timesync_status              (only for px4_time_mode 'offset'; see __init__)
        TF odom -> base_link                  (wheel odometry, at the SAMPLE time)
   out: /preview/alignment  std_msgs/String JSON, reliable + transient_local (latched)
        TF map -> odom, 10 Hz, ONLY in state ALIGNED
@@ -62,6 +62,14 @@ class ProjectionNode(Node):
         self.max_skew = mk if math.isfinite(mk) and mk > 0 else None
         self.fc_in_base = tuple(p('fc_in_base', [0.0, 0.0]))
         self.rate_hz = p('update_hz', 5.0)
+        # MEASURED 2026-12-21 on the live link (read-only, 939 samples): the uXRCE bridge
+        # already stamps PX4 messages in COMPANION/ROS time (rx - timestamp = 8.9 ms median,
+        # p95 15.6). timesync_status.estimated_offset = PX4 boot clock - companion clock
+        # (~ -1.8e15 us): informational only. 'synced' (default) uses timestamps as-is;
+        # 'offset' is for a bridge that sends raw PX4 time: companion = px4 - offset.
+        self.time_mode = p('px4_time_mode', 'synced')
+        if self.time_mode not in ('synced', 'offset'):
+            raise ValueError("px4_time_mode must be 'synced' or 'offset'")
 
         self.fatal = None
         if self.heading_source == 'fixture' and not (
@@ -91,6 +99,7 @@ class ProjectionNode(Node):
         self.tfb = TransformBroadcaster(self)
         self.pub = self.create_publisher(String, '/preview/alignment', LATCHED)
         self.last_status = None
+        self.clock_warned = False
         self.last_emit = None
         self.last_own_tf = None
         self.ts_rx = None
@@ -107,14 +116,23 @@ class ProjectionNode(Node):
         self.ts_rx = self.get_clock().now()
 
     def px4_to_ros(self, px4_us):
-        """PX4 us-since-boot -> ROS Time, via timesync estimated_offset (companion - PX4).
-        ⚠️ Offset sign/units to be VERIFIED on the live link before any live use."""
-        if self.ts is None or self.ts_rx is None:
+        """PX4 message timestamp [us] -> ROS Time (see px4_time_mode above). A result more
+        than 5 s from now is a clock fault, not a sample: None (=> SENSOR_STALE)."""
+        if self.time_mode == 'synced':
+            us = int(px4_us)
+        else:
+            if self.ts is None or self.ts_rx is None or \
+                    (self.get_clock().now() - self.ts_rx).nanoseconds > 2e9:
+                return None
+            us = int(px4_us) - int(self.ts.estimated_offset)
+        t = Time(nanoseconds=us * 1000, clock_type=self.get_clock().clock_type)
+        if abs((self.get_clock().now() - t).nanoseconds) > 5e9:
+            if not self.clock_warned:
+                self.get_logger().error(f'PX4 timestamps are {(self.get_clock().now() - t).nanoseconds * 1e-9:.0f} s '
+                                        f'from ROS time (px4_time_mode={self.time_mode}): refusing them')
+                self.clock_warned = True
             return None
-        if (self.get_clock().now() - self.ts_rx).nanoseconds > 2e9:
-            return None
-        return Time(nanoseconds=int((px4_us + self.ts.estimated_offset) * 1000),
-                    clock_type=self.get_clock().clock_type)
+        return t
 
     # -- main loop ---------------------------------------------------------------
     def tick(self):
@@ -142,8 +160,12 @@ class ProjectionNode(Node):
                 self.get_logger().error('another node already publishes map -> odom: refusing to align')
                 return self._tick()
         g, l, a = self.glob, self.loc, self.att
-        if g is None or l is None or a is None:
-            return self.emit(dict(self.align.status(), state=self.align.state, reason='WAITING_FOR_PX4'))
+        if l is None or a is None:
+            return self.emit(dict(self.align.status(), reason='WAITING_FOR_PX4'))
+        if g is None:
+            # PX4 does not publish vehicle_global_position at all without a GPS fix
+            # (measured indoors 2026-12-21: 0 msgs in 20 s while local position flowed).
+            return self.emit(dict(self.align.status(), reason='GPS_DEGRADED'))
         s = dict(lat=g.lat, lon=g.lon, lat_lon_valid=bool(g.lat_lon_valid), xy_valid=bool(l.xy_valid),
                  dead_reckoning=bool(g.dead_reckoning or l.dead_reckoning), eph=float(g.eph),
                  heading=float(l.heading), heading_valid=bool(l.heading_good_for_control),

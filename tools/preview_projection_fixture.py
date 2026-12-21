@@ -17,6 +17,8 @@ Each scenario starts a FRESH node (own process group, killed after, leftovers ch
                                               cached transform)
      eph 5 m                               -> INVALIDATED/GPS_DEGRADED epoch 4
      PX4 sample time frozen                -> stays INVALIDATED (SENSOR_STALE latched, no epoch bump)
+  N5 raw unsynced PX4 timestamps (57-year gap) -> SENSOR_STALE, never ALIGNED
+  N6 no vehicle_global_position at all (indoors)  -> UNALIGNED/GPS_DEGRADED
   N4 another node already publishes map->odom -> COMPETING_TF, never ALIGNED, never publishes
   Z2 the node's own log has no traceback / INTERNAL_ERROR (a crash used to be silent)
 """
@@ -41,7 +43,10 @@ from tf2_ros import Buffer, StaticTransformBroadcaster, TransformBroadcaster, Tr
 ORIGIN = (12.90045, 80.2012, -80.0)
 NORTH_10M = ORIGIN[0] + 10.0 / 110575.0          # ~10 m north at this latitude
 ODOM = (2.0, 1.0, 0.0)                           # base_link in odom
-OFFSET_US = 1_000_000_000_000                    # fake PX4 clock = ROS clock - this
+# Like the REAL bridge (measured 2026-12-21): message timestamps are already in ROS time;
+# estimated_offset = PX4 boot clock - companion clock (large, negative). RAW_HRT mimics a
+# bridge that would send raw PX4 boot time instead (scenario N5).
+BOOT_US = 1_800_000_000                          # fake FC up for 30 min
 PX4_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE,
                      history=HistoryPolicy.KEEP_LAST, depth=1)
 LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -69,7 +74,8 @@ class FakePX4(Node):
         self.create_timer(0.05, self.publish)
 
     def px4_now(self):
-        return int(self.get_clock().now().nanoseconds // 1000) - OFFSET_US
+        ros_us = int(self.get_clock().now().nanoseconds // 1000)
+        return BOOT_US if self.st.get('raw_hrt') else ros_us
 
     def publish(self):
         now = self.get_clock().now()
@@ -82,8 +88,11 @@ class FakePX4(Node):
                                  heading_reset_counter=self.st['heading_reset'], ref_timestamp=12345,
                                  dead_reckoning=False)
         a = VehicleAttitude(timestamp=t, timestamp_sample=t, q=[1.0, 0.0, 0.0, 0.0])
-        ts = TimesyncStatus(timestamp=t, estimated_offset=OFFSET_US, round_trip_time=1000)
+        ros_us = int(now.nanoseconds // 1000)
+        ts = TimesyncStatus(timestamp=t, estimated_offset=BOOT_US - ros_us, round_trip_time=5000)
         for p, m in ((self.g_pub, g), (self.l_pub, l), (self.a_pub, a), (self.t_pub, ts)):
+            if p is self.g_pub and self.st.get('no_global'):
+                continue        # real PX4 indoors: no global position at all
             p.publish(m)
         tr = TransformStamped()
         tr.header.stamp = now.to_msg()
@@ -171,12 +180,18 @@ def main():
         results.append(ok)
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}", flush=True)
 
+    def no_fresh_tf():
+        # The fixture's TF cache keeps an EARLIER scenario's map->odom for 10 s: the
+        # requirement is "nothing fresh", not "nothing ever".
+        age = f.map_odom_age()
+        return age is None or age > 2.0
+
     def fmt(s):
         return 'none' if s is None else f"{s['state']}/{s['reason']} epoch {s['epoch']}"
 
     def scenario(extra, body):
         f.status.clear()
-        f.st.update(lat=NORTH_10M, heading=math.pi / 2, eph=0.3, heading_reset=0, freeze=None)
+        f.st.update(lat=NORTH_10M, heading=math.pi / 2, eph=0.3, heading_reset=0, freeze=None, raw_hrt=False)
         p = start_node(extra)
         try:
             body()
@@ -240,6 +255,24 @@ def main():
         check('N3e PX4 time frozen -> stale, latched', s and s['reason'] == 'SENSOR_STALE'
               and last['epoch'] == s['epoch'] and last['state'] == 'INVALIDATED', f'{fmt(s)} -> {fmt(last)}')
     scenario(LIMITS + ['-p', 'heading_source:=fixture'], n3)
+
+    def n5():
+        f.st['raw_hrt'] = True
+        s = f.wait_status(lambda s: s['reason'] == 'SENSOR_STALE', 10)
+        f.spin_for(3.0)
+        check('N5 raw (unsynced) PX4 timestamps -> never aligns', s and s['reason'] == 'SENSOR_STALE'
+              and not any(x['state'] == 'ALIGNED' for x in f.status) and no_fresh_tf(),
+              f"{fmt(s)}; ever aligned {any(x['state'] == 'ALIGNED' for x in f.status)}")
+    scenario(LIMITS + ['-p', 'heading_source:=fixture'], n5)
+
+    def n6():
+        f.st['no_global'] = True
+        s = f.wait_status(lambda s: s['reason'] == 'GPS_DEGRADED', 10)
+        f.spin_for(2.0)
+        check('N6 no vehicle_global_position (indoors) -> GPS_DEGRADED', s and s['state'] == 'UNALIGNED'
+              and s['reason'] == 'GPS_DEGRADED' and no_fresh_tf(), fmt(s))
+        f.st['no_global'] = False
+    scenario(LIMITS + ['-p', 'heading_source:=fixture'], n6)
 
     def n4():
         tr = TransformStamped()
