@@ -21,6 +21,7 @@ setup(
     entry_points={
         'console_scripts': [
             'projection_node = rover_preview.projection_node:main',
+            'preview_request = rover_preview.preview_request:main',
         ],
     },
 )

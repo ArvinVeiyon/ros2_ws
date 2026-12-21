@@ -36,6 +36,7 @@ the service will import. No terrain layer exists, so nothing can be READY.
 """
 
 import math
+import random
 import os
 import sys
 import time
@@ -100,7 +101,9 @@ class Fixture(Node):
         s = LaserScan()
         s.header.frame_id = 'lidar_link'
         s.header.stamp = self.get_clock().now().to_msg()
-        s.angle_min, s.angle_increment = -math.pi, 2 * math.pi / n
+        # Start angle drifts scan to scan like a real D500 (2026-12-22): a fixed start
+        # angle repeated identical rays and overstated unobserved holes 5-10x.
+        s.angle_min, s.angle_increment = -math.pi + random.uniform(0, 2 * math.pi / n), 2 * math.pi / n
         s.angle_max = s.angle_min + (n - 1) * s.angle_increment
         s.range_min, s.range_max = 0.05, 12.0
         ranges = []

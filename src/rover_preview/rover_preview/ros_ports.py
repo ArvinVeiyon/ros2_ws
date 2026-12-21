@@ -1,0 +1,181 @@
+"""ROS implementation of the PreviewService ports (service.py docstring). Runs on Terra.
+
+  alignment()  <- /preview/alignment            (projection_node, latched JSON, 1 Hz)
+  base_map()   <- TF map -> base_link           (map->odom: projection_node on Terra;
+                                                 odom->base_link: rover-odometry on Terra)
+  set_mask()   -> /preview/exclusion_mask       (latched OccupancyGrid, -1/100 only) and
+                  WAITS until /preview/global_costmap/costmap (ROZ-NAV2) shows the probe
+                  cells as 100 in a costmap NEWER than the mask
+  snapshot()   <- the latest costmap received AFTER the mask was applied
+  plan()       -> action /preview/compute_path_to_pose on ROZ-NAV2, explicit planner_id,
+                  use_start, hard DEADLINE (then cancel)
+All calls spin the given node; nothing here publishes anything a vehicle could act on.
+"""
+
+import json
+import math
+import time
+
+import rclpy
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import ComputePathToPose
+from nav_msgs.msg import OccupancyGrid
+from rclpy.action import ActionClient
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformListener
+
+from . import core, mask
+
+LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                     history=HistoryPolicy.KEEP_LAST, depth=1)
+MASK_HALF_M = 13.0            # costmap window is 24 m; mask covers it with margin
+MASK_RES = 0.10               # == nav2_preview.yaml global_costmap resolution
+
+
+def _yaw(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+class RosPorts:
+    def __init__(self, node, plan_deadline_s=8.0, mask_timeout_s=8.0):
+        self.n = node
+        self.plan_deadline_s, self.mask_timeout_s = plan_deadline_s, mask_timeout_s
+        self._align = None
+        self._grid_msg = None
+        self._grid_rx = None
+        node.create_subscription(String, '/preview/alignment', self._on_align, LATCHED)
+        node.create_subscription(OccupancyGrid, '/preview/global_costmap/costmap', self._on_grid, LATCHED)
+        self.mask_pub = node.create_publisher(OccupancyGrid, '/preview/exclusion_mask', LATCHED)
+        self.tf = Buffer()
+        self.tfl = TransformListener(self.tf, node, spin_thread=False)
+        self.client = ActionClient(node, ComputePathToPose, '/preview/compute_path_to_pose')
+        self.mask_applied_after = None
+        self.last_pose_error = None
+
+    # -- callbacks ------------------------------------------------------------------
+    def _on_align(self, m):
+        try:
+            self._align = json.loads(m.data)
+        except ValueError:
+            self._align = None
+
+    def _on_grid(self, m):
+        self._grid_msg, self._grid_rx = m, time.monotonic()
+
+    def spin_for(self, s):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < s:
+            rclpy.spin_once(self.n, timeout_sec=0.02)
+
+    def spin_until(self, pred, timeout):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            rclpy.spin_once(self.n, timeout_sec=0.02)
+            if pred():
+                return True
+        return False
+
+    # -- ports ----------------------------------------------------------------------
+    def now_utc(self):
+        return time.time()
+
+    def alignment(self):
+        self.spin_for(0.05)
+        return self._align
+
+    def base_map(self):
+        """Rover pose in map from a FRESH (< 1 s) TF, waiting up to 1 s for one. On failure
+        self.last_pose_error says why (the e2e fixture once got a single 50 ms window)."""
+        res = {}
+
+        def fresh():
+            try:
+                tr = self.tf.lookup_transform('map', 'base_link', Time())
+            except Exception as e:  # noqa: BLE001
+                res['err'] = f'{type(e).__name__}: {e}'
+                return False
+            age = (self.n.get_clock().now() - Time.from_msg(tr.header.stamp)).nanoseconds * 1e-9
+            if age > 1.0:
+                res['err'] = f'map->base_link {age:.1f} s old'
+                return False
+            res['pose'] = (tr.transform.translation.x, tr.transform.translation.y, _yaw(tr.transform.rotation))
+            return True
+        self.spin_until(fresh, 1.0)
+        self.last_pose_error = res.get('err') if 'pose' not in res else None
+        return res.get('pose')
+
+    def set_mask(self, boundary, exclusions):
+        pose = self.base_map()
+        if pose is None:
+            return False
+        ox, oy, w, h = mask.window_around(pose[0], pose[1], MASK_HALF_M, MASK_RES)
+        data = mask.rasterize(boundary, exclusions, ox, oy, MASK_RES, w, h)
+        m = OccupancyGrid()
+        m.header.frame_id = 'map'
+        m.header.stamp = self.n.get_clock().now().to_msg()
+        m.info.resolution, m.info.width, m.info.height = MASK_RES, w, h
+        m.info.origin.position.x, m.info.origin.position.y = ox, oy
+        m.info.origin.orientation.w = 1.0
+        m.data = data
+        t_pub = time.monotonic()
+        self.mask_pub.publish(m)
+        # Probe cells INSIDE EACH EXCLUSION as well as the boundary ring. 2026-12-22: probes
+        # spread over the whole mask were almost all in the outside-boundary ring, which is
+        # identical in every request's mask -- the check passed on the PREVIOUS mask, so the
+        # planner and the snapshot ran without the new exclusion (caught downstream by the
+        # continuous polygon check, but misread as a Smac step-size problem).
+        big = [(ox - 1, oy - 1), (ox + w * MASK_RES + 1, oy - 1),
+               (ox + w * MASK_RES + 1, oy + h * MASK_RES + 1), (ox - 1, oy + h * MASK_RES + 1)]
+        probes = mask.probe_cells(data, ox, oy, MASK_RES, w, max_n=10)
+        for ex in exclusions:
+            only = mask.rasterize(big, [ex], ox, oy, MASK_RES, w, h, pad=0.0)
+            probes += mask.probe_cells(only, ox, oy, MASK_RES, w, max_n=10)
+        seen = {'n': 0, 'rx': None}
+
+        def applied():
+            if self._grid_msg is None or self._grid_rx <= t_pub or self._grid_rx == seen['rx']:
+                return False
+            seen['rx'] = self._grid_rx
+            g = core.Grid.from_msg(self._grid_msg)
+            vals = [g.value_at(x, y) for x, y in probes]
+            inside = [v for v in vals if v is not None]       # probes outside the window don't count
+            seen['n'] = seen['n'] + 1 if all(v == 100 for v in inside) else 0
+            return seen['n'] >= 2                             # two consecutive costmaps agree
+        ok = self.spin_until(applied, self.mask_timeout_s)
+        self.mask_applied_after = t_pub if ok else None
+        return ok
+
+    def snapshot(self):
+        self.spin_for(0.05)
+        if self._grid_msg is None or self.mask_applied_after is None or self._grid_rx <= self.mask_applied_after:
+            return None
+        return core.Grid.from_msg(self._grid_msg)
+
+    def plan(self, planner_id, start, goal):
+        if not self.client.wait_for_server(timeout_sec=2.0):
+            return None, 'ACTION_REJECTED'
+        g = ComputePathToPose.Goal()
+        for ps, (x, y, a) in ((g.start, start), (g.goal, goal)):
+            ps.header.frame_id = 'map'
+            ps.header.stamp = self.n.get_clock().now().to_msg()
+            ps.pose.position.x, ps.pose.position.y = float(x), float(y)
+            ps.pose.orientation.z, ps.pose.orientation.w = math.sin(a / 2), math.cos(a / 2)
+        g.planner_id, g.use_start = planner_id, True
+        t0 = time.monotonic()
+        fut = self.client.send_goal_async(g)
+        if not self.spin_until(fut.done, self.plan_deadline_s) or not fut.result() or not fut.result().accepted:
+            return None, 'ACTION_REJECTED'
+        gh = fut.result()
+        rf = gh.get_result_async()
+        if not self.spin_until(rf.done, max(0.1, self.plan_deadline_s - (time.monotonic() - t0))):
+            gh.cancel_goal_async()
+            self.spin_for(0.2)
+            return None, 'DEADLINE'
+        r = rf.result().result
+        if r.error_code != 0:
+            return None, int(r.error_code)
+        if r.path.header.frame_id not in ('map', ''):
+            return None, 202
+        return [(p.pose.position.x, p.pose.position.y, _yaw(p.pose.orientation)) for p in r.path.poses], 0

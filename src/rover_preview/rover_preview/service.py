@@ -71,11 +71,12 @@ class PreviewService:
             for t in range(n + (1 if k + 1 == len(path) else 0)):
                 f = t / n
                 fp = core.footprint_polygon(x0 + f * (x1 - x0), y0 + f * (y1 - y0), a0 + f * da)
+                px, py = x0 + f * (x1 - x0), y0 + f * (y1 - y0)
                 if not polygons.ring_inside(fp, boundary):
-                    return k, 'boundary'
+                    return k, f'boundary at ({px:.2f}, {py:.2f})'
                 for j, ex in enumerate(exclusions):
                     if polygons.rings_intersect(fp, ex):
-                        return k, f'exclusion {j}'
+                        return k, f'exclusion {j} at ({px:.2f}, {py:.2f})'
         return None, None
 
     # ------------------------------------------------------------------ main
@@ -109,7 +110,8 @@ class PreviewService:
             return
         start = self.ports.base_map()
         if start is None:
-            yield self._ev(ctx, 'REJECTED', 'POSE_INVALID', detail='no rover pose in map')
+            yield self._ev(ctx, 'REJECTED', 'POSE_INVALID',
+                           detail=f"no rover pose in map ({getattr(self.ports, 'last_pose_error', None)})")
             return
         ctx['pose'] = {'valid': True, 'age_ms': None, 'horizontal_error_m': a.get('eph'),
                        'yaw_error_rad': None}
