@@ -1,30 +1,40 @@
 #!/usr/bin/env python3
-"""Offline fixture check for the MOTION-FREE preview planner (nav2_preview.yaml).
+"""Offline fixture check for the MOTION-FREE preview planner, v2 (nav2_preview.yaml).
 
-Safety class: read-only / host. Moves nothing. Run it ISOLATED:
+Safety class: read-only / host. Moves nothing. Run it through the runner, which
+enforces isolation and starts/stops the planner:
 
-    export ROS_DOMAIN_ID=42 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
-    ros2 launch <ros2_ws>/src/rover_nav2/launch/nav2_preview.launch.py \
-        params_file:=<ros2_ws>/src/rover_nav2/config/nav2_preview.yaml fixture_map_tf:=true &
-    python3 tools/preview_fixture_check.py
+    tools/preview_fixture_run.sh            # the config as shipped (smoother off)
+    tools/preview_fixture_run.sh --smooth   # same tests, Smac smoother on
 
-What it fakes: rover at the odom origin facing +x, a 360 lidar that sees a wall
-at x = 3 m (|y| <= 1 m) and open ground out to 5.9 m everywhere else. Nothing
-beyond ~6 m is ever observed, so it must stay UNKNOWN.
+This script itself REFUSES to start unless ROS_DOMAIN_ID=42 and
+ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST: it publishes fake TF, a fake
+/scan_lidar and a keepout mask that live costmaps would otherwise consume.
 
-What it checks (contract section 4 items 2, 3, 5, 7 -- terrain and GPS faults
-need nodes that do not exist yet):
-  A  goal behind the wall (lidar shadow)          -> route around the wall, tail PROVISIONAL
-  A2 goal beside the wall, fully observed         -> LIDAR_OBSERVED (zero unknown cells;
-                                                     NOT terrain-verified -- no terrain layer)
-  B  goal at 10 m, beyond anything seen          -> route exists, tail PROVISIONAL
-  C  goal inside the wall                         -> REJECTED as GOAL_OCCUPIED (206), not
-                                                     any failure (207 = TIMEOUT is a FAIL)
-  D  goal 2 m to the left                         -> no pivot: min radius >= 0.30 m
-  Z  nobody publishes /cmd_vel                    -> zero publishers
+What it fakes: rover at the map/odom origin facing +x, a 360 lidar that sees a
+wall at x = 3 m (|y| <= 1 m) and open ground out to 5.9 m elsewhere. Behind the
+wall (its SHADOW) and beyond ~6 m nothing is ever observed.
+
+The request logic below is the SERVICE's, emulated: goal pre-check on a frozen
+grid copy -> strict pass -> permissive pass -> kinematic validation -> swept
+footprint on the same copy. All checks come from rover_preview.core, the code
+the service will import. No terrain layer exists, so nothing can be READY.
+
+  A  goal in the wall's shadow        -> permissive only, PARTIAL/UNKNOWN_COVERAGE
+  A2 goal beside the wall, observed   -> PreviewStrict, PARTIAL/TERRAIN_UNASSESSED (3.4 m out:
+                                         D500 0.72 deg rays leave unobserved holes from ~4 m)
+  B  goal 10 m out, never seen        -> permissive only, PARTIAL/UNKNOWN_COVERAGE
+  C  goal inside the wall             -> REJECTED GOAL_OCCUPIED 206 (PRECHECK), 0 planner calls
+  D  goal 2 m to the side             -> kinematics pass: both radius rulers >= 0.30 m, endpoint
+  E  keepout strip across the A2 line -> strict still succeeds, swept path never enters it
+  E2 goal inside the keepout          -> REJECTED GOAL_OCCUPIED 206 (PRECHECK), 0 planner calls
+  U  after the mask loads, never-seen cells are STILL unknown (-1), not free
+  Z  isolation                        -> no /cmd_vel or /fmu/in/* publishers, no execution
+                                         action servers, checked at start AND end
 """
 
 import math
+import os
 import sys
 import time
 
@@ -38,9 +48,24 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
 from tf2_ros import StaticTransformBroadcaster
 
+try:
+    from rover_preview import core
+except ImportError:  # not built yet: use the source tree
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src', 'rover_preview'))
+    from rover_preview import core
+
 WALL_X, WALL_HALF = 3.0, 1.0
 FREE_RANGE = 5.9            # > obstacle_max_range 5.0 => never marked; < raytrace 6.0 => cleared
-MIN_RADIUS = 0.30
+KEEPOUT = (1.2, 0.5, 1.8, 2.8)   # x0, y0, x1, y1 [m] -- observed ground, across the A2 line
+A2_GOAL = (2.8, 2.0)             # beside the wall end, 3.4 m out: inside D500 full coverage
+START = (0.0, 0.0, 0.0)
+EXEC_ACTIONS = ('navigate_to_pose', 'follow_path', 'navigate_through_poses',
+                'spin', 'backup', 'drive_on_heading')
+
+
+def latched():
+    return QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
 def tf(parent, child, x=0.0, z=0.0):
@@ -54,23 +79,22 @@ def tf(parent, child, x=0.0, z=0.0):
 class Fixture(Node):
     def __init__(self):
         super().__init__('preview_fixture_check')
-        self.static = StaticTransformBroadcaster(self)
-        self.static.sendTransform([
+        StaticTransformBroadcaster(self).sendTransform([
             tf('odom', 'base_link'),
             tf('base_link', 'lidar_link', z=0.37),
             tf('base_link', 'camera_link', x=0.30, z=0.30),
         ])
         self.scan_pub = self.create_publisher(LaserScan, '/scan_lidar', 10)
         self.create_timer(0.1, self.publish_scan)
+        self.mask_pub = self.create_publisher(OccupancyGrid, '/preview/exclusion_mask', latched())
         self.grid = None
-        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(OccupancyGrid, '/preview/global_costmap/costmap',
-                                 self.on_grid, qos)
+                                 self.on_grid, latched())
         self.client = ActionClient(self, ComputePathToPose, '/preview/compute_path_to_pose')
+        self.planner_calls = 0
 
     def publish_scan(self):
-        n = 720
+        n = 500   # D500: 502 pts/scan, 0.72 deg -- holes in a 0.05 m grid start at ~4 m
         s = LaserScan()
         s.header.frame_id = 'lidar_link'
         s.header.stamp = self.get_clock().now().to_msg()
@@ -89,72 +113,121 @@ class Fixture(Node):
         s.ranges = ranges
         self.scan_pub.publish(s)
 
+    def publish_keepout(self, rect):
+        """Mask in map: 100 inside rect (cell centres), -1 (NO_INFORMATION) elsewhere.
+
+        NOT 0 elsewhere: found 2026-12-21 (then with KeepoutFilter) -- a mask 0 written
+        over UNKNOWN costmap cells turned never-seen ground into 'free' and the strict
+        planner went through it. -1 = the exclusion layer skips the cell."""
+        res, w, h, ox, oy = 0.05, 480, 480, -12.0, -12.0
+        m = OccupancyGrid()
+        m.header.frame_id = 'map'
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.info.resolution, m.info.width, m.info.height = res, w, h
+        m.info.origin.position.x, m.info.origin.position.y = ox, oy
+        m.info.origin.orientation.w = 1.0
+        data = [-1] * (w * h)
+        if rect:
+            x0, y0, x1, y1 = rect
+            for j in range(h):
+                cy = oy + (j + 0.5) * res
+                if not y0 <= cy <= y1:
+                    continue
+                for i in range(w):
+                    cx = ox + (i + 0.5) * res
+                    if x0 <= cx <= x1:
+                        data[j * w + i] = 100
+        m.data = data
+        self.mask_pub.publish(m)
+
     def on_grid(self, msg):
         self.grid = msg
 
-    def cell(self, x, y):
-        g = self.grid
-        i = int((x - g.info.origin.position.x) / g.info.resolution)
-        j = int((y - g.info.origin.position.y) / g.info.resolution)
-        if not (0 <= i < g.info.width and 0 <= j < g.info.height):
-            return None
-        return g.data[j * g.info.width + i]
+    def snapshot(self):
+        return core.Grid.from_msg(self.grid)
 
-    def plan(self, x, y, yaw=None):
+    def call(self, planner_id, x, y, yaw):
+        self.planner_calls += 1
         goal = ComputePathToPose.Goal()
-        goal.goal = PoseStamped()
-        goal.goal.header.frame_id = 'map'
-        goal.goal.pose.position.x, goal.goal.pose.position.y = x, y
-        yaw = math.atan2(y, x) if yaw is None else yaw   # QGC gives no heading: face the goal
-        goal.goal.pose.orientation.z, goal.goal.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
-        goal.use_start = False
+        for ps, (px, py, pa) in ((goal.start, START), (goal.goal, (x, y, yaw))):
+            ps.header.frame_id = 'map'
+            ps.pose.position.x, ps.pose.position.y = px, py
+            ps.pose.orientation.z, ps.pose.orientation.w = math.sin(pa / 2), math.cos(pa / 2)
+        goal.planner_id, goal.use_start = planner_id, True
         fut = self.client.send_goal_async(goal)
         rclpy.spin_until_future_complete(self, fut, timeout_sec=10)
         gh = fut.result()
         if gh is None or not gh.accepted:
-            return None, 'goal not accepted'
+            return None, 'ACTION_REJECTED'
         rf = gh.get_result_async()
         rclpy.spin_until_future_complete(self, rf, timeout_sec=15)
         res = rf.result()
         if res is None:
-            return None, 'timeout'
-        poses = res.result.path.poses
-        if not poses:
-            return None, res.result.error_code
-        return [(p.pose.position.x, p.pose.position.y) for p in poses], 'ok'
+            return None, 'TIMEOUT'
+        r = res.result
+        if r.error_code != 0 or not r.path.poses:
+            return None, r.error_code
+        return [(p.pose.position.x, p.pose.position.y,
+                 2 * math.atan2(p.pose.orientation.z, p.pose.orientation.w)) for p in r.path.poses], 0
 
-    def classify(self, pts):
-        unknown = lethal = 0
-        for x, y in pts:
-            c = self.cell(x, y)
-            if c is None or c < 0:
-                unknown += 1
-            elif c >= 99:
-                lethal += 1
-        return unknown, lethal
+    def preview(self, x, y):
+        """Emulates the service. Returns a result dict."""
+        yaw = core.terminal_yaw(START[:2], (x, y))
+        if yaw is None:
+            return {'status': 'REJECTED', 'reason': 'ALREADY_AT_GOAL', 'calls': 0}
+        calls0 = self.planner_calls
+        snap = self.snapshot()
+        reason, code = core.goal_precheck(snap, x, y, yaw)
+        out = {'snapshot_id': snap.snapshot_id, 'precheck': reason}
+        if reason == 'GOAL_OCCUPIED':
+            return dict(out, status='REJECTED', reason=reason, nav2_code=code, source='PRECHECK',
+                        calls=self.planner_calls - calls0)
+        if reason == 'GOAL_OUTSIDE_MAP':
+            return dict(out, status='PARTIAL', reason=reason, nav2_code=code, source='PRECHECK',
+                        calls=self.planner_calls - calls0)
+        passes = []
+        path = None
+        if reason == 'OK':
+            path, code = self.call('PreviewStrict', x, y, yaw)
+            passes.append(('PreviewStrict', code))
+        if path is None and (reason == 'GOAL_UNKNOWN' or code == 208):
+            path, code = self.call('PreviewPermissive', x, y, yaw)
+            passes.append(('PreviewPermissive', code))
+        out.update(passes=passes, calls=self.planner_calls - calls0)
+        if path is None:
+            if code == 208:
+                return dict(out, status='BLOCKED', reason='NO_VALID_PATH', nav2_code=208, source='NAV2')
+            return dict(out, status='INVALIDATED', reason=f'NAV2_{code}', nav2_code=code, source='NAV2')
+        fails, stats = core.validate_path(path, (x, y), yaw)
+        sw = core.sweep(snap, path)
+        out.update(path=path, fails=fails, stats=stats, sweep=sw, planner=passes[-1][0])
+        if fails:
+            return dict(out, status='INVALIDATED', reason=fails[0][0])
+        if sw['conflict'] is not None:
+            return dict(out, status='BLOCKED', reason='FOOTPRINT_CONFLICT')
+        if sw['first_unknown'] is not None:
+            return dict(out, status='PARTIAL', reason='UNKNOWN_COVERAGE')
+        return dict(out, status='PARTIAL', reason='TERRAIN_UNASSESSED')   # never READY: no terrain layer
 
-    @staticmethod
-    def min_radius(pts, window=0.20):
-        # heading change over ~window of arc length, endpoints included
-        best = math.inf
-        acc = [0.0]
-        for a, b in zip(pts, pts[1:]):
-            acc.append(acc[-1] + math.dist(a, b))
-        j = 0
-        for i in range(len(pts) - 2):
-            while j < len(pts) - 1 and acc[j] - acc[i] < window:
-                j += 1
-            if acc[j] - acc[i] < window * 0.5:
-                break
-            h0 = math.atan2(pts[i + 1][1] - pts[i][1], pts[i + 1][0] - pts[i][0])
-            h1 = math.atan2(pts[j][1] - pts[j - 1][1], pts[j][0] - pts[j - 1][0])
-            dh = abs((h1 - h0 + math.pi) % (2 * math.pi) - math.pi)
-            if dh > 1e-3:
-                best = min(best, (acc[j] - acc[i]) / dh)
-        return best
+    def isolation(self):
+        """(ok, detail): nothing on this graph could move a vehicle."""
+        bad = []
+        for name, types in self.get_topic_names_and_types():
+            if name == '/cmd_vel' or name.startswith('/fmu/in/') or name.endswith('/cmd_vel'):
+                n = len(self.get_publishers_info_by_topic(name))
+                if n:
+                    bad.append(f'{name}:{n} pub')
+            if any(name.endswith(f'/{a}/_action/status') for a in EXEC_ACTIONS):
+                bad.append(name)
+        return not bad, ', '.join(bad) or 'clean'
 
 
 def main():
+    if os.environ.get('ROS_DOMAIN_ID') != '42' or \
+            os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST':
+        print('REFUSED: needs ROS_DOMAIN_ID=42 and ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST '
+              '(this publishes fake TF, /scan_lidar and a keepout mask)')
+        return 3
     rclpy.init()
     n = Fixture()
     results = []
@@ -163,67 +236,83 @@ def main():
         results.append(ok)
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {detail}", flush=True)
 
+    def spin_until(cond, timeout):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            rclpy.spin_once(n, timeout_sec=0.2)
+            if cond():
+                return True
+        return False
+
+    def grid_val(x, y):
+        return None if n.grid is None else n.snapshot().value_at(x, y)
+
+    n.publish_keepout(None)
     print('waiting for planner + a costmap that has seen the fixture (<= 40 s) ...', flush=True)
-    t0 = time.time()
-    while time.time() - t0 < 40:
-        rclpy.spin_once(n, timeout_sec=0.2)
-        if n.grid is not None and n.client.server_is_ready() and n.cell(WALL_X + 0.02, 0.0) == 100:
-            break
-    if n.grid is None or not n.client.server_is_ready() or n.cell(WALL_X + 0.02, 0.0) != 100:
-        print('FAIL  setup: no costmap, no planner, or the fixture wall never appeared'); return 2
-    print(f'setup: grid {n.grid.info.width}x{n.grid.info.height} @ {n.grid.info.resolution} m, '
-          f'wall cell = {n.cell(WALL_X + 0.02, 0.0)}, (2,0) = {n.cell(2.0, 0.0)}, '
-          f'(9,0) = {n.cell(9.0, 0.0)}', flush=True)
+    if not spin_until(lambda: n.client.server_is_ready() and grid_val(WALL_X + 0.02, 0.0) == 100, 40):
+        print('FAIL  setup: no costmap, no planner, or the fixture wall never appeared')
+        return 2
+    print(f'setup: grid {n.grid.info.width}x{n.grid.info.height} @ {n.grid.info.resolution:.2f} m, '
+          f'wall {grid_val(WALL_X + 0.02, 0.0)}, (2,0) {grid_val(2.0, 0.0)}, (9,0) {grid_val(9.0, 0.0)}',
+          flush=True)
+    ok, det = n.isolation()
+    check('Z0 isolation at start', ok, det)
 
-    # Behind the wall is the lidar's SHADOW (|y| < x/3 past x = 3): never observed,
-    # so the route must go round the wall AND its tail must come back PROVISIONAL.
-    pts, why = n.plan(4.5, 0.0)
-    if pts:
-        u, l = n.classify(pts)
-        maxy = max(abs(y) for _, y in pts)
-        check('A behind wall', u > 0 and l == 0 and maxy > WALL_HALF,
-              f'{len(pts)} poses, unknown {u} (shadow => PROVISIONAL), lethal {l}, '
-              f'max|y| {maxy:.2f} m, min radius {n.min_radius(pts):.2f} m')
-    else:
-        check('A behind wall', False, why)
+    def summary(r):
+        s = f"{r['status']}/{r['reason']}, calls {r['calls']}"
+        if 'passes' in r:
+            s += f", passes {r['passes']}"
+        if 'stats' in r:
+            st = r['stats']
+            s += (f", radius 3pt {st.get('min_circle_radius', math.inf):.2f} / start arc "
+                  f"{st.get('start_arc', math.inf):.2f} / end arc {st.get('end_arc', math.inf):.2f} m, "
+                  f"arrival {st.get('end_dev_deg', 0):+.1f} deg")
+        if r.get('fails'):
+            s += f", fails {r['fails']}"
+        return s
 
-    # Beside the wall, every cell observed free => VERIFIED end to end.
-    pts, why = n.plan(4.0, 2.2)
-    if pts:
-        u, l = n.classify(pts)
-        check('A2 seen goal', u == 0 and l == 0,
-              f'{len(pts)} poses, unknown {u}, lethal {l} (=> LIDAR_OBSERVED, terrain not assessed)')
-    else:
-        check('A2 seen goal', False, why)
+    r = n.preview(4.5, 0.0)
+    maxy = max((abs(p[1]) for p in r.get('path', [])), default=0)
+    check('A  shadow goal', r['status'] == 'PARTIAL' and r['reason'] == 'UNKNOWN_COVERAGE'
+          and r.get('planner') == 'PreviewPermissive' and maxy > WALL_HALF,
+          summary(r) + f', max|y| {maxy:.2f}')
 
-    pts, why = n.plan(10.0, 4.0)
-    if pts:
-        u, l = n.classify(pts)
-        check('B beyond seen', u > 0 and l == 0,
-              f'{len(pts)} poses, unknown {u} (=> PROVISIONAL tail), lethal {l}')
-    else:
-        check('B beyond seen', False, why)
+    r = n.preview(*A2_GOAL)
+    check('A2 observed goal', r['status'] == 'PARTIAL' and r['reason'] == 'TERRAIN_UNASSESSED'
+          and r.get('planner') == 'PreviewStrict', summary(r))
 
-    # Nav2 1.3.12 Smac does NOT pre-check the goal cell: it searches until the
-    # iteration/time budget and returns TIMEOUT (207). The preview service must
-    # reject an occupied goal BEFORE planning; until it exists this stays a FAIL.
-    pts, why = n.plan(WALL_X + 0.02, 0.0)
-    check('C goal in wall', pts is None and why == ComputePathToPose.Result.GOAL_OCCUPIED,
-          f'error_code {why} (want {ComputePathToPose.Result.GOAL_OCCUPIED} GOAL_OCCUPIED)'
-          if pts is None else f'got a {len(pts)}-pose path')
+    r = n.preview(10.0, 4.0)
+    check('B  beyond seen', r['status'] == 'PARTIAL' and r['reason'] == 'UNKNOWN_COVERAGE'
+          and r.get('planner') == 'PreviewPermissive', summary(r))
 
-    pts, why = n.plan(0.0, 2.0)
-    if pts:
-        r = n.min_radius(pts)
-        check('D lateral goal', r >= MIN_RADIUS,
-              f'{len(pts)} poses, min radius {r:.2f} m (guard {MIN_RADIUS})')
-    else:
-        check('D lateral goal', False, why)
+    r = n.preview(WALL_X + 0.02, 0.0)
+    check('C  goal in wall', r['status'] == 'REJECTED' and r.get('nav2_code') == 206
+          and r.get('source') == 'PRECHECK' and r['calls'] == 0, summary(r))
 
-    pubs = n.get_publishers_info_by_topic('/cmd_vel')
-    check('Z no /cmd_vel', len(pubs) == 0, f'{len(pubs)} publishers')
+    r = n.preview(0.0, 2.0)
+    check('D  lateral goal', r['status'] == 'PARTIAL' and not r.get('fails'), summary(r))
 
-    print(f'{sum(results)}/{len(results)} passed', flush=True)
+    n.publish_keepout(KEEPOUT)
+    kx, ky = (KEEPOUT[0] + KEEPOUT[2]) / 2, (KEEPOUT[1] + KEEPOUT[3]) / 2
+    applied = spin_until(lambda: grid_val(kx, ky) == 100, 20)
+    print(f'keepout applied: {applied} (cell ({kx:.2f},{ky:.2f}) = {grid_val(kx, ky)})', flush=True)
+    check('U  unknown survives the mask', grid_val(9.0, 0.0) == -1 and grid_val(4.5, 0.0) == -1,
+          f'(9,0) = {grid_val(9.0, 0.0)}, shadow (4.5,0) = {grid_val(4.5, 0.0)} (must stay -1)')
+    r = n.preview(*A2_GOAL)
+    inside = [p for p in r.get('path', []) if KEEPOUT[0] <= p[0] <= KEEPOUT[2]
+              and KEEPOUT[1] <= p[1] <= KEEPOUT[3]]
+    check('E  keepout detour', applied and r['status'] == 'PARTIAL' and r.get('planner') == 'PreviewStrict'
+          and r.get('sweep', {}).get('conflict') is None and not inside,
+          summary(r) + f', poses inside keepout {len(inside)}')
+
+    r = n.preview(kx, ky)
+    check('E2 goal in keepout', r['status'] == 'REJECTED' and r.get('nav2_code') == 206
+          and r['calls'] == 0, summary(r))
+
+    ok, det = n.isolation()
+    check('Z  isolation at end', ok, det)
+
+    print(f'{sum(results)}/{len(results)} passed, {n.planner_calls} planner calls', flush=True)
     n.destroy_node()
     rclpy.shutdown()
     return 0 if all(results) else 1

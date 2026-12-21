@@ -13,8 +13,9 @@
 #      when the reflex and a live camera stand behind every metre driven; wrong
 #      when the output is a line on a map that someone will trust. Here unknown
 #      stays NO_INFORMATION (255) in the costmap, so the preview node can tell a
-#      VERIFIED segment (every cell observed free) from a PROVISIONAL one
+#      LIDAR_OBSERVED segment (every cell observed free) from a PROVISIONAL one
 #      (crosses unknown) and draw them differently. Missing depth is never free.
+#      (v1 said VERIFIED; renamed 2026-12-21 -- lidar is not terrain coverage.)
 #   2. global_frame odom. A GPS goal has to live in a frame that does not drift
 #      with the wheels: `map` = ENU about a fixed geographic origin, published by
 #      the GPS->ENU projection node (not built yet -- see the handoff doc).
@@ -34,29 +35,33 @@ preview:
   planner_server:
     ros__parameters:
       expected_planner_frequency: 0.0   # on-demand only; a preview is one request
-      planner_plugins: ["GridBased"]
-      GridBased:
-        # Smac Hybrid-A* with DUBIN = forward-only arcs, never a pivot, never
-        # reverse. This is the planner-side twin of the no-pivot guard in
-        # autonav_mode (mode.hpp kMinTurnRadius = 0.30 m, |yaw| <= |v| / 0.30):
-        # a route this planner draws is one the guard would let through.
-        # NavFn (the flat config's planner) has no turning model at all.
+      # v2 (2026-12-21, agreed with Codex, reply 2026-12-22 sec. 3): TWO planners,
+      # same Smac Hybrid-A* DUBIN search, differing ONLY in allow_unknown. The
+      # preview service asks for them by planner_id:
+      #   1. PreviewStrict     -- unknown cells are forbidden. A path here crosses
+      #                           only lidar/camera-observed ground (LIDAR_OBSERVED).
+      #   2. PreviewPermissive -- only if strict fails with 208 or the goal itself
+      #                           is unknown. Unknown is allowed => PROVISIONAL.
+      # Why not one planner with a penalty: v1 had allow_unknown true and relied on
+      # Smac scoring NO_INFORMATION above free (~2.0/cell vs 0, Codex verified in
+      # the 1.3.12 binary). A FINITE penalty does not guarantee the observed detour
+      # beats an unknown shortcut; a strict pass does.
+      #
+      # DUBIN = forward-only arcs, never a pivot, never reverse -- the planner-side
+      # twin of the no-pivot guard in autonav_mode (mode.hpp kMinTurnRadius = 0.30
+      # m, |yaw| <= |v| / 0.30). NOT equivalent (Codex): the smoother can still
+      # tighten a curve, so the service re-validates every path's radius.
+      #
+      # Smac 1.3.12 does NOT pre-check the goal cell: an occupied goal burns the
+      # whole budget and returns TIMEOUT (207). The service rejects it first
+      # (GOAL_OCCUPIED 206, source PRECHECK) and never calls either planner.
+      # Nothing here may be called VERIFIED until a terrain layer exists.
+      planner_plugins: ["PreviewStrict", "PreviewPermissive"]
+      PreviewStrict:
         plugin: "nav2_smac_planner::SmacPlannerHybrid"
         downsample_costmap: false
         tolerance: 0.30
-        # True so a goal beyond what the sensors have seen still gets a route.
-        # Unknown cells cost MORE than observed-free ones (Smac scores
-        # NO_INFORMATION 255 / 252 x cost_penalty ~= 2.0 per cell, free 0 --
-        # Codex verified in the 1.3.12 binary), but a FINITE penalty does NOT
-        # guarantee the observed detour is chosen. Planned fix (Codex review
-        # 2026-12-21): the preview service plans TWICE -- strict pass with
-        # allow_unknown false => READY; else this permissive pass => PARTIAL.
-        # Nothing here may be called VERIFIED until a terrain layer exists:
-        # lidar clearing is LIDAR_OBSERVED, not terrain coverage.
-        # Smac 1.3.12 does NOT pre-check the goal cell: an occupied goal burns
-        # the whole budget and returns TIMEOUT (207). The service must reject it
-        # first (GOAL_OCCUPIED, 206).
-        allow_unknown: true
+        allow_unknown: false            # <- the only difference
         max_iterations: 1000000
         max_on_approach_iterations: 1000
         max_planning_time: 5.0          # Pi 5, shared CPU; preview can afford it
@@ -78,7 +83,49 @@ preview:
         allow_primitive_interpolation: false
         use_quadratic_cost_penalty: false
         debug_visualizations: false
-        smooth_path: true
+        # OFF (fixture 2026-12-21, on vs off, same tests): the smoother re-shapes
+        # the path AFTER Smac's footprint and curvature checks -- one path arrived
+        # 26 deg off its requested yaw through a 0.08 m end arc, another clipped a
+        # keepout corner by ~3 cm. Raw DUBIN primitives held every arc >= 0.30 m.
+        smooth_path: false
+        smoother:
+          max_iterations: 1000
+          w_smooth: 0.3
+          w_data: 0.2
+          tolerance: 1.0e-10
+          do_refinement: true
+          refinement_num: 2
+      PreviewPermissive:
+        plugin: "nav2_smac_planner::SmacPlannerHybrid"
+        downsample_costmap: false
+        tolerance: 0.30
+        allow_unknown: true             # <- the only difference
+        max_iterations: 1000000
+        max_on_approach_iterations: 1000
+        max_planning_time: 5.0          # Pi 5, shared CPU; preview can afford it
+        motion_model_for_search: "DUBIN"
+        minimum_turning_radius: 0.30    # == mode.hpp kMinTurnRadius. MOVE TOGETHER.
+        angle_quantization_bins: 72
+        analytic_expansion_ratio: 3.5
+        analytic_expansion_max_length: 3.0
+        analytic_expansion_max_cost: 200.0
+        analytic_expansion_max_cost_override: false
+        reverse_penalty: 2.0            # unused under DUBIN; kept explicit
+        change_penalty: 0.0
+        non_straight_penalty: 1.2
+        cost_penalty: 2.0
+        retrospective_penalty: 0.015
+        lookup_table_size: 20.0
+        cache_obstacle_heuristic: false
+        downsample_obstacle_heuristic: true
+        allow_primitive_interpolation: false
+        use_quadratic_cost_penalty: false
+        debug_visualizations: false
+        # OFF (fixture 2026-12-21, on vs off, same tests): the smoother re-shapes
+        # the path AFTER Smac's footprint and curvature checks -- one path arrived
+        # 26 deg off its requested yaw through a 0.08 m end arc, another clipped a
+        # keepout corner by ~3 cm. Raw DUBIN primitives held every arc >= 0.30 m.
+        smooth_path: false
         smoother:
           max_iterations: 1000
           w_smooth: 0.3
@@ -92,22 +139,49 @@ preview:
       ros__parameters:
         global_frame: map             # ENU about the fixed geographic origin
         robot_base_frame: base_link
-        # Rolling: outdoors there is no static map yet. 24 m x 24 m at 0.05 m is
-        # 230k cells -- well past the lidar's ~6 m raytrace, so a far goal is
+        # Rolling: outdoors there is no static map yet. 24 m x 24 m is well past
+        # the lidar's ~6 m raytrace, so a far goal is
         # mostly unknown and comes back PROVISIONAL, which is the honest answer.
         # A goal outside the window cannot be planned to; the preview node must
         # report PARTIAL, never clamp silently.
         rolling_window: true
         width: 24
         height: 24
-        resolution: 0.05
+        # 0.10, not 0.05 (fixture 2026-12-21): with the D500's 0.72 deg rays and
+        # the rover standing still (a preview is planned at rest), rays drift
+        # further apart than a 5 cm cell -- unobserved holes were 2 % at 2-3 m,
+        # 15 % at 3-4 m, 27 % at 4-5 m, so the strict pass failed on goals ~3.5 m
+        # out. At 10 cm rays stay denser than cells to ~8 m. 240x240 = 57k cells
+        # (4x cheaper). Fixture repeats identical angles every scan = worst case;
+        # re-measure on a real D500 bag.
+        resolution: 0.10
         update_frequency: 1.0
         publish_frequency: 1.0
         transform_tolerance: 0.5
         # Same body as every other config: 0.730 x 0.450 m about base_link.
         footprint: "[[0.345, 0.225], [0.345, -0.225], [-0.385, -0.225], [-0.385, 0.225]]"
         track_unknown_space: true     # <- the point of this file, see header (1)
-        plugins: ["obstacle_layer", "inflation_layer"]
+        plugins: ["exclusion_layer", "obstacle_layer", "inflation_layer"]
+        # Boundary + exclusion polygons from QGC => HARD obstacles, INFLATED like
+        # walls. The preview service rasterises them into a mask (OccupancyGrid,
+        # frame map, latched on /preview/exclusion_mask): 100 = keep out,
+        # -1 = no opinion. Loaded BEFORE inflation so exclusions get the same
+        # 0.55 m cost gradient as a wall and the planner keeps its distance.
+        # v2 first used nav2 KeepoutFilter: filters run AFTER inflation, so the
+        # planner grazed the edge within one cell and the swept-footprint check
+        # rejected the route (fixture E, 2026-12-21).
+        # use_maximum: true => max-combine and SKIP -1 cells. ⛔ The mask must
+        # never be 0 outside the exclusions: a 0 written over unknown turns
+        # never-seen ground into "free" (seen with KeepoutFilter, 2026-12-21).
+        exclusion_layer:
+          plugin: "nav2_costmap_2d::StaticLayer"
+          enabled: True
+          map_topic: "/preview/exclusion_mask"
+          map_subscribe_transient_local: True
+          subscribe_to_updates: False
+          use_maximum: True
+          trinary_costmap: True
+          lethal_cost_threshold: 100
 
         obstacle_layer:
           plugin: "nav2_costmap_2d::ObstacleLayer"
