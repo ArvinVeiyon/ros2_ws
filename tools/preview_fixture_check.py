@@ -29,6 +29,8 @@ the service will import. No terrain layer exists, so nothing can be READY.
   E  keepout strip across the A2 line -> strict still succeeds, swept path never enters it
   E2 goal inside the keepout          -> REJECTED GOAL_OCCUPIED 206 (PRECHECK), 0 planner calls
   U  after the mask loads, never-seen cells are STILL unknown (-1), not free
+  S  exclusion over the rover itself   -> REJECTED START_OCCUPIED 205 (PRECHECK), 0 planner calls
+     (per-Nav2-error-code mapping is tested against the real service, step 3 -- not here)
   Z  isolation                        -> no /cmd_vel or /fmu/in/* publishers, no execution
                                          action servers, checked at start AND end
 """
@@ -177,6 +179,11 @@ class Fixture(Node):
             return {'status': 'REJECTED', 'reason': 'ALREADY_AT_GOAL', 'calls': 0}
         calls0 = self.planner_calls
         snap = self.snapshot()
+        sreason, scode = core.start_precheck(snap, *START)
+        if sreason != 'OK':
+            return {'snapshot_id': snap.snapshot_id, 'precheck': sreason, 'status': 'REJECTED',
+                    'reason': sreason, 'nav2_code': scode, 'source': 'PRECHECK',
+                    'calls': self.planner_calls - calls0}
         reason, code = core.goal_precheck(snap, x, y, yaw)
         out = {'snapshot_id': snap.snapshot_id, 'precheck': reason}
         if reason == 'GOAL_OCCUPIED':
@@ -308,6 +315,14 @@ def main():
     r = n.preview(kx, ky)
     check('E2 goal in keepout', r['status'] == 'REJECTED' and r.get('nav2_code') == 206
           and r['calls'] == 0, summary(r))
+
+    # S: an exclusion drawn over the rover itself -> START_OCCUPIED 205 before any planner call
+    n.publish_keepout((-0.2, -0.1, 0.2, 0.1))
+    applied = spin_until(lambda: grid_val(0.0, 0.0) == 100, 20)
+    r = n.preview(*A2_GOAL)
+    check('S  start inside an exclusion', applied and r['status'] == 'REJECTED'
+          and r.get('nav2_code') == 205 and r.get('source') == 'PRECHECK' and r['calls'] == 0,
+          f'mask applied {applied}; ' + summary(r))
 
     ok, det = n.isolation()
     check('Z  isolation at end', ok, det)
