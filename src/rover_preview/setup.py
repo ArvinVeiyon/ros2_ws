@@ -18,4 +18,9 @@ setup(
     description='Motion-free AutoNav route preview (core checks)',
     license='MIT',
     tests_require=['pytest'],
+    entry_points={
+        'console_scripts': [
+            'projection_node = rover_preview.projection_node:main',
+        ],
+    },
 )
