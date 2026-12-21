@@ -79,6 +79,7 @@ criteria: `docs/autonav_reference.md` §12, `docs/autonomy_plan.md`.
 |---|---|
 | `map_review.py` | Renders an RTAB-Map `.db` cloud for the operator to recognise the room (strips the rover's own body). `python3 tools/map_review.py ~/rover_data/maps/house_map_v4.db` |
 | `grid_review.py` | Assembles and inspects the 2D occupancy grid in the same `.db` — what the planner consumes |
+| `preview_fixture_check.py` | Offline acceptance fixture for the **motion-free route preview** planner (`rover_nav2` `nav2_preview.yaml` + `nav2_preview.launch.py fixture_map_tf:=true`). Fakes a 360 lidar with a wall and checks route-round-wall, LIDAR_OBSERVED vs PROVISIONAL (unknown cells), occupied-goal rejection (must be 206, not 207 TIMEOUT), min turn radius ≥ 0.30 m, zero `/cmd_vel` publishers. ⛔ **Publishes fake TF + `/scan_lidar` — ONLY on `ROS_DOMAIN_ID=42` + `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, never beside live nav.** 5/6 on 12-21 (C fails until the preview service pre-checks the goal). Handoff: `~/pxlabs_docs/codex/PREVIEW_NAV2_HANDOFF_2026-12-21.md` |
 
 ## 7. Library and units
 
