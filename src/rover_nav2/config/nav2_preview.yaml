@@ -154,6 +154,10 @@ preview:
         # out. At 10 cm rays stay denser than cells to ~8 m. 240x240 = 57k cells
         # (4x cheaper). Fixture repeats identical angles every scan = worst case;
         # re-measure on a real D500 bag.
+        # REAL D500, 2026-12-21 (parked in a small hall, 124 s bag): 0.10 beats
+        # 0.05 by only ~2-3 points of unknown at 1-4 m -- the fixture overstated
+        # the holes (real angles drift between scans). 0.10 STAYS, now mainly for
+        # the 4x lower CPU. Open-field check beyond 3 m still pending.
         resolution: 0.10
         update_frequency: 1.0
         publish_frequency: 1.0
