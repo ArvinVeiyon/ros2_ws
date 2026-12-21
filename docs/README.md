@@ -1,6 +1,7 @@
 # Vind-Roz documentation — start here
 
 🎯 **[`autonav_goal.md`](autonav_goal.md) — the operator's AutoNav goal, 2026-11-10 (authoritative).** What AutoNav is and is not, the architecture decisions, and the order of work. Where another document disagrees, that one wins.
+> 🔄 **Order revisited since:** 12-12 (operator) testing is **outdoor**, safety first — the order table is at the top of `todos.md`; 12-21 the first AutoNav milestone is the **motion-free GPS/QGC/Nav2 route preview** (GPS-first, terrain-aware, saved-map navigation later) — contract `~/pxlabs_docs/codex/REVIEW_CLOSEOUT_2026-12-21.md` §4, status in the preview row below. The goal text itself is unchanged.
 
 **Two entry points cover most questions. Go deeper only when they point you there.**
 
