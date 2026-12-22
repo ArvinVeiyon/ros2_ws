@@ -34,7 +34,7 @@ def main(argv=None):
     node = rclpy.create_node('preview_request')
     try:
         ports = RosPorts(node, plan_deadline_s=args.plan_deadline)
-        ports.spin_for(1.5)                    # latched alignment + costmap + TF arrive
+        ports.wait_ready(5.0)                  # latched alignment + costmap + TF arrive (bounded)
         svc = PreviewService(LocalCartesian(args.origin_lat, args.origin_lon, args.origin_h, args.origin_id),
                              ports)
         for ev in svc.run(line):

@@ -16,9 +16,13 @@ node only gathers samples, maps PX4 time to ROS time, and publishes. Commands no
 Defaults are SAFE: heading_source 'none' (FC fused yaw is untrusted -- reply sec. 2) and
 every limit unset => it never aligns. 'fc' uses vehicle_local_position.heading. 'fixture'
 is the same source but REFUSED unless ROS_DOMAIN_ID=42 + LOCALHOST (offline tests).
-It refuses to publish at all if another node already provides map -> odom (COMPETING_TF).
+COMPETING_TF: any map -> odom on /tf or /tf_static that we did not send -- before OR after
+alignment -- is fatal. Every fatal error first INVALIDATES the active epoch (TF stops at
+once), then reports. Status JSON is strict (no NaN/Infinity: non-finite -> null) and carries
+`stamp` (heartbeat, when published) separately from `sample_stamp` (the GPS sample it used).
 """
 
+import collections
 import json
 import math
 import os
@@ -30,6 +34,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, HistoryPolicy
 from rclpy.time import Time
 from std_msgs.msg import String
+from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
 from px4_msgs.msg import TimesyncStatus, VehicleAttitude, VehicleGlobalPosition, VehicleLocalPosition
@@ -41,6 +46,25 @@ PX4_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, durability=Durab
                      history=HistoryPolicy.KEEP_LAST, depth=1)
 LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      history=HistoryPolicy.KEEP_LAST, depth=1)
+
+
+TF_STATIC_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                           history=HistoryPolicy.KEEP_LAST, depth=100)
+
+
+def strict_json(v):
+    """Non-finite floats -> None, recursively, so json.dumps(allow_nan=False) never fails."""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, dict):
+        return {k: strict_json(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [strict_json(x) for x in v]
+    return v
+
+
+def is_map_odom(tr):
+    return tr.header.frame_id.lstrip('/') == 'map' and tr.child_frame_id.lstrip('/') == 'odom'
 
 
 def yaw_of(q):
@@ -97,11 +121,13 @@ class ProjectionNode(Node):
         self.tfbuf = Buffer(cache_time=Duration(seconds=10))
         self.tfl = TransformListener(self.tfbuf, self)
         self.tfb = TransformBroadcaster(self)
+        self.own_stamps = collections.deque(maxlen=200)     # our own map->odom stamps (20 s)
+        self.create_subscription(TFMessage, '/tf', lambda m: self.on_tf(m, False), 100)
+        self.create_subscription(TFMessage, '/tf_static', lambda m: self.on_tf(m, True), TF_STATIC_QOS)
         self.pub = self.create_publisher(String, '/preview/alignment', LATCHED)
         self.last_status = None
         self.clock_warned = False
         self.last_emit = None
-        self.last_own_tf = None
         self.ts_rx = None
         self.started = self.get_clock().now()
         self.create_timer(1.0 / self.rate_hz, self.tick)
@@ -109,6 +135,16 @@ class ProjectionNode(Node):
         self.get_logger().info(f'preview projection: origin {self.origin_id or "(none)"} '
                                f'heading_source {self.heading_source}, '
                                f'limits {"SET" if all(v is not None for v in limits.values()) else "MISSING -> fail closed"}')
+
+    def on_tf(self, msg, static):
+        """A map->odom we did not send = a second authority, aligned or not: fatal now."""
+        for tr in msg.transforms:
+            if is_map_odom(tr) and (static or (tr.header.stamp.sec, tr.header.stamp.nanosec)
+                                    not in self.own_stamps) and self.fatal != 'COMPETING_TF':
+                self.get_logger().error(f'another node publishes map -> odom'
+                                        f'{" (static)" if static else ""}: invalidating, refusing to align')
+                self.fatal = 'COMPETING_TF'
+                self.tick()
 
     # -- time --------------------------------------------------------------------
     def on_ts(self, m):
@@ -134,6 +170,22 @@ class ProjectionNode(Node):
             return None
         return t
 
+    def input_time(self, m):
+        """(sample Time, age_s) for one PX4 input, or None. timestamp and timestamp_sample are
+        checked SEPARATELY: both must map to ROS time, the sample may not be later than the
+        publish time, and neither may be in the future by more than max_skew. A small
+        negative age within max_skew is transport jitter and counts as 0."""
+        if self.max_skew is None:
+            return None
+        t_pub, t_smp = self.px4_to_ros(m.timestamp), self.px4_to_ros(m.timestamp_sample)
+        if t_pub is None or t_smp is None or (t_smp - t_pub).nanoseconds * 1e-9 > self.max_skew:
+            return None
+        now = self.get_clock().now()
+        age = (now - t_smp).nanoseconds * 1e-9
+        if (now - t_pub).nanoseconds * 1e-9 < -self.max_skew or age < -self.max_skew:
+            return None
+        return t_smp, max(age, 0.0)
+
     # -- main loop ---------------------------------------------------------------
     def tick(self):
         # Any unexpected error => permanent INTERNAL_ERROR: TF stops, status says so.
@@ -148,17 +200,11 @@ class ProjectionNode(Node):
 
     def _tick(self):
         if self.fatal:
+            if self.align is not None:      # epoch moves (if ALIGNED) BEFORE we report
+                self.align.invalidate(self.fatal)
+                return self.emit(dict(self.align.status(), sample_stamp=None))
             return self.emit({'state': 'UNALIGNED', 'reason': self.fatal, 'epoch': 0,
                               'session_id': None, 'origin_id': self.origin_id or None, 'map_odom': None})
-        # COMPETING_TF: map->odom from someone else. Our OWN last transform stays in the TF
-        # cache after an invalidation, so only count it as foreign if we never published,
-        # or if it is newer than our own last publish.
-        if self.align.state != 'ALIGNED' and self.tfbuf.can_transform('map', 'odom', Time()):
-            stamp = Time.from_msg(self.tfbuf.lookup_transform('map', 'odom', Time()).header.stamp)
-            if self.last_own_tf is None or stamp.nanoseconds > self.last_own_tf.nanoseconds + 150_000_000:
-                self.fatal = 'COMPETING_TF'
-                self.get_logger().error('another node already publishes map -> odom: refusing to align')
-                return self._tick()
         g, l, a = self.glob, self.loc, self.att
         if l is None or a is None:
             return self.emit(dict(self.align.status(), reason='WAITING_FOR_PX4'))
@@ -169,11 +215,15 @@ class ProjectionNode(Node):
         s = dict(lat=g.lat, lon=g.lon, lat_lon_valid=bool(g.lat_lon_valid), xy_valid=bool(l.xy_valid),
                  dead_reckoning=bool(g.dead_reckoning or l.dead_reckoning), eph=float(g.eph),
                  heading=float(l.heading), heading_valid=bool(l.heading_good_for_control),
-                 heading_err=math.sqrt(max(float(l.heading_var), 0.0)),
+                 # NaN / inf / negative variance => NaN error => HEADING_UNTRUSTED (never 0)
+                 heading_err=(math.sqrt(float(l.heading_var)) if math.isfinite(float(l.heading_var))
+                              and float(l.heading_var) >= 0.0 else math.nan),
+                 sample_us=int(g.timestamp_sample),
                  xy_reset=l.xy_reset_counter, heading_reset=l.heading_reset_counter,
                  lat_lon_reset=g.lat_lon_reset_counter, quat_reset=a.quat_reset_counter,
                  ref_timestamp=l.ref_timestamp)
-        t_sample = self.px4_to_ros(g.timestamp_sample)
+        times = [self.input_time(m) for m in (g, l, a)]    # attitude too: a frozen stream hides quat resets
+        t_sample = times[0][0] if all(times) else None
         skew_ok = self.max_skew is not None and \
             abs(int(g.timestamp_sample) - int(l.timestamp_sample)) * 1e-6 <= self.max_skew
         odom = None
@@ -195,13 +245,14 @@ class ProjectionNode(Node):
             if tr is not None:
                 odom = (tr.transform.translation.x, tr.transform.translation.y, yaw_of(tr.transform.rotation))
         s['timestamp_ok'] = t_sample is not None and skew_ok and odom is not None
-        s['age_s'] = ((self.get_clock().now() - t_sample).nanoseconds * 1e-9) if t_sample is not None else math.inf
+        s['age_s'] = max(x[1] for x in times) if all(times) else math.inf
         self.align.update(s, odom if odom is not None else (0.0, 0.0, 0.0))
         st = self.align.status()
         if st['state'] == 'ALIGNED' and odom is not None:
             mb = self.align.map_base(odom)
             st['base_map'] = {'x': mb[0], 'y': mb[1], 'yaw': mb[2]}
         st['eph'] = s['eph']
+        st['sample_stamp'] = t_sample.nanoseconds * 1e-9 if t_sample is not None else None
         self.emit(st)
 
     def emit(self, st):
@@ -215,8 +266,9 @@ class ProjectionNode(Node):
         changed = key != self.last_status
         self.last_status, self.last_emit = key, now
         st = dict(st)
+        st.setdefault('sample_stamp', None)
         st['stamp'] = self.get_clock().now().nanoseconds * 1e-9
-        self.pub.publish(String(data=json.dumps(st)))
+        self.pub.publish(String(data=json.dumps(strict_json(st), allow_nan=False)))
         if changed:   # two call sites: rclpy refuses one call site changing severity
             msg = f"alignment {st['state']} / {st['reason']} epoch {st['epoch']}"
             if st['state'] == 'ALIGNED':
@@ -229,9 +281,8 @@ class ProjectionNode(Node):
             return
         x, y, t = self.align.map_odom
         m = TransformStamped()
-        now = self.get_clock().now()
-        m.header.stamp = now.to_msg()
-        self.last_own_tf = now
+        m.header.stamp = self.get_clock().now().to_msg()
+        self.own_stamps.append((m.header.stamp.sec, m.header.stamp.nanosec))
         m.header.frame_id, m.child_frame_id = 'map', 'odom'
         m.transform.translation.x, m.transform.translation.y = x, y
         m.transform.rotation.z, m.transform.rotation.w = math.sin(t / 2), math.cos(t / 2)

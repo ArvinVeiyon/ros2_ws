@@ -1,5 +1,6 @@
 """geo + alignment unit tests -- no ROS.  pytest -q"""
 
+import itertools
 import math
 import random
 
@@ -66,14 +67,16 @@ def test_heading_and_ned():
 
 # ---------------------------------------------------------------- alignment
 LIM = {'max_eph_m': 1.0, 'max_heading_err_rad': math.radians(5), 'max_age_s': 0.5,
-       'max_jump_m': 1.0, 'stable_samples': 3}
+       'max_jump_m': 1.0, 'max_yaw_resid_rad': math.radians(10), 'stable_samples': 3}
 ORIGIN = (12.90045, 80.2012, -80.0)
+_SAMPLE = itertools.count(1_000_000, 200_000)      # PX4 timestamp_sample [us], 5 Hz
 
 
 def good(lat=ORIGIN[0], lon=ORIGIN[1], heading=0.0, **kw):
     s = dict(lat=lat, lon=lon, lat_lon_valid=True, xy_valid=True, dead_reckoning=False, eph=0.3,
              heading=heading, heading_valid=True, heading_err=0.01, timestamp_ok=True, age_s=0.05,
-             xy_reset=0, heading_reset=0, lat_lon_reset=0, quat_reset=0, ref_timestamp=100)
+             xy_reset=0, heading_reset=0, lat_lon_reset=0, quat_reset=0, ref_timestamp=100,
+             sample_us=next(_SAMPLE))
     s.update(kw)
     return s
 
@@ -83,9 +86,10 @@ def mk(src='fixture', limits=LIM):
 
 
 def feed(a, s, odom=(0.0, 0.0, 0.0), n=1):
+    """n DISTINCT samples (fresh sample_us each), otherwise identical to s."""
     ev = None
     for _ in range(n):
-        ev = a.update(s, odom) or ev
+        ev = a.update(dict(s, sample_us=next(_SAMPLE)), odom) or ev
     return ev
 
 
@@ -162,3 +166,101 @@ def test_fault_before_alignment_does_not_bump_epoch():
     feed(a, good(eph=9.0), n=5)
     feed(a, good(xy_reset=3), n=1)
     assert a.state == 'UNALIGNED' and a.epoch == 0
+
+
+# ---------------------------------------------------------------- Codex projection review 12-22
+def test_stationary_yaw_jump_is_caught():
+    """Item 1: a 90 deg yaw disagreement with ZERO position error used to stay ALIGNED."""
+    a = mk()
+    feed(a, good(), n=3)
+    ev = a.update(good(heading=math.pi / 2), (0.0, 0.0, 0.0))
+    assert ev and ev['reason'] == 'ALIGNMENT_JUMP' and ev['epoch'] == 2
+
+
+@pytest.mark.parametrize('h0', [math.pi - 0.02, -math.pi + 0.02])
+def test_yaw_residual_wraps_at_pi(h0):
+    """Item 1: +179 deg vs -179 deg is 2 deg apart, not 358."""
+    a = mk()
+    feed(a, good(heading=h0), n=3)
+    assert a.update(good(heading=-h0), (0.0, 0.0, 0.0)) is None and a.state == 'ALIGNED'
+
+
+@pytest.mark.parametrize('kw,reason', [
+    ({'heading_err': math.nan}, 'HEADING_UNTRUSTED'), ({'heading_err': -0.01}, 'HEADING_UNTRUSTED'),
+    ({'heading_err': math.inf}, 'HEADING_UNTRUSTED'), ({'heading_err': None}, 'HEADING_UNTRUSTED'),
+    ({'eph': math.nan}, 'GPS_DEGRADED'), ({'eph': -0.1}, 'GPS_DEGRADED'),
+    ({'age_s': math.nan}, 'SENSOR_STALE'), ({'age_s': -0.2}, 'SENSOR_STALE'),
+    ({'sample_us': None}, 'SENSOR_STALE'), ({'sample_us': 1.5}, 'SENSOR_STALE'),
+])
+def test_nonfinite_or_negative_inputs_never_align(kw, reason):
+    """Item 2: NaN > limit is False -- every such value must FAIL, before and after alignment."""
+    a = mk()
+    for _ in range(10):        # not feed(): it would overwrite a bad sample_us
+        a.update(dict(good(), **kw), (0.0, 0.0, 0.0))
+    assert a.state == 'UNALIGNED' and a.reason == reason and a.epoch == 0
+    b = mk()
+    feed(b, good(), n=3)
+    ev = b.update(good(**kw), (0.0, 0.0, 0.0))
+    assert ev and ev['state'] == 'INVALIDATED' and ev['reason'] == reason
+
+
+@pytest.mark.parametrize('odom', [(math.nan, 0.0, 0.0), (0.0, math.inf, 0.0), (0.0, 0.0, math.nan)])
+def test_invalid_odometry_rejected(odom):
+    a = mk()
+    feed(a, good(), odom, n=10)
+    assert a.state == 'UNALIGNED' and a.reason == 'SENSOR_STALE'
+
+
+@pytest.mark.parametrize('key,bad', [
+    ('max_eph_m', math.nan), ('max_eph_m', -1.0), ('max_age_s', 0.0), ('max_jump_m', math.inf),
+    ('max_yaw_resid_rad', None), ('stable_samples', 0), ('stable_samples', 2.5), ('stable_samples', True),
+])
+def test_invalid_limits_fail_closed(key, bad):
+    a = mk(limits=dict(LIM, **{key: bad}))
+    feed(a, good(), n=10)
+    assert a.state == 'UNALIGNED' and a.reason == 'LIMITS_MISSING'
+
+
+def test_repeated_sample_does_not_count_toward_alignment():
+    """Item 2: timer ticks re-reading ONE sample must never reach stable_samples."""
+    a = mk()
+    s = good()
+    for _ in range(20):
+        a.update(s, (0.0, 0.0, 0.0))
+    assert a.state == 'UNALIGNED'
+    feed(a, good(), n=2)                    # 1 (the repeated one) + 2 new = 3 distinct
+    assert a.state == 'ALIGNED'
+
+
+def test_repeated_sample_still_checked_for_staleness():
+    """Item 2: the same sample re-read later must still go stale on every tick."""
+    a = mk()
+    feed(a, good(), n=3)
+    s = good()
+    assert a.update(s, (0.0, 0.0, 0.0)) is None
+    ev = a.update(dict(s, age_s=2.0), (0.0, 0.0, 0.0))
+    assert ev and ev['reason'] == 'SENSOR_STALE'
+
+
+def test_time_going_backwards_faults_then_requalifies():
+    a = mk()
+    feed(a, good(), n=3)
+    ev = a.update(good(sample_us=5), (0.0, 0.0, 0.0))
+    assert ev and ev['reason'] == 'SENSOR_STALE' and ev['epoch'] == 2
+    for k in (6, 7):
+        a.update(good(sample_us=k), (0.0, 0.0, 0.0))
+    assert a.state == 'INVALIDATED'          # 6 and 7 = 2 good, the backwards one did not count
+    a.update(good(sample_us=8), (0.0, 0.0, 0.0))
+    assert (a.state, a.epoch) == ('ALIGNED', 3)
+
+
+def test_invalidate_moves_epoch_once():
+    """Item 3: a node fatal error must invalidate the epoch BEFORE reporting unavailable."""
+    a = mk()
+    feed(a, good(), n=3)
+    ev = a.invalidate('COMPETING_TF')
+    assert ev == a.status() and ev['state'] == 'INVALIDATED' and ev['epoch'] == 2 and a.map_odom is None
+    assert a.invalidate('COMPETING_TF') is None and a.epoch == 2
+    b = mk()
+    b.invalidate('INTERNAL_ERROR')
+    assert (b.state, b.epoch, b.reason) == ('UNALIGNED', 0, 'INTERNAL_ERROR')

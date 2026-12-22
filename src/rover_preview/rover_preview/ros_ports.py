@@ -30,8 +30,13 @@ from . import core, mask
 
 LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      history=HistoryPolicy.KEEP_LAST, depth=1)
+ALIGNMENT_RX_MAX_S = 2.0      # == service.ALIGNMENT_MAX_AGE_S; projection heartbeat is 1 Hz
 MASK_HALF_M = 13.0            # costmap window is 24 m; mask covers it with margin
 MASK_RES = 0.10               # == nav2_preview.yaml global_costmap resolution
+
+
+def _reject_constant(name):
+    raise ValueError(f'non-finite JSON constant {name}')
 
 
 def _yaw(q):
@@ -43,6 +48,7 @@ class RosPorts:
         self.n = node
         self.plan_deadline_s, self.mask_timeout_s = plan_deadline_s, mask_timeout_s
         self._align = None
+        self._align_rx = None
         self._grid_msg = None
         self._grid_rx = None
         node.create_subscription(String, '/preview/alignment', self._on_align, LATCHED)
@@ -56,10 +62,13 @@ class RosPorts:
 
     # -- callbacks ------------------------------------------------------------------
     def _on_align(self, m):
+        # Strict: NaN / Infinity in the JSON = a broken publisher, not a status.
         try:
-            self._align = json.loads(m.data)
+            a = json.loads(m.data, parse_constant=_reject_constant)
         except ValueError:
-            self._align = None
+            a = None
+        self._align = a if isinstance(a, dict) else None
+        self._align_rx = time.monotonic()
 
     def _on_grid(self, m):
         self._grid_msg, self._grid_rx = m, time.monotonic()
@@ -77,12 +86,24 @@ class RosPorts:
                 return True
         return False
 
+    def wait_ready(self, timeout=5.0):
+        """Startup: spin until the latched alignment, the costmap and map->base_link have all
+        ARRIVED (DDS discovery of a fresh process can exceed a fixed 1.5 s on a loaded Pi --
+        e2e fixture 12-22: once no alignment status, once no base_link TF). Bounded; a missing
+        input is then rejected by the service with its own detail. Returns True if all came."""
+        return self.spin_until(lambda: self._align is not None and self._grid_msg is not None
+                               and self.tf.can_transform('map', 'base_link', Time()), timeout)
+
     # -- ports ----------------------------------------------------------------------
     def now_utc(self):
         return time.time()
 
     def alignment(self):
+        """Latest status, or None if it was not RECEIVED within the heartbeat limit (monotonic
+        clock: immune to wall-clock steps; the service also checks the status's own stamp)."""
         self.spin_for(0.05)
+        if self._align_rx is None or time.monotonic() - self._align_rx > ALIGNMENT_RX_MAX_S:
+            return None
         return self._align
 
     def base_map(self):

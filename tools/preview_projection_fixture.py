@@ -19,7 +19,11 @@ Each scenario starts a FRESH node (own process group, killed after, leftovers ch
      PX4 sample time frozen                -> stays INVALIDATED (SENSOR_STALE latched, no epoch bump)
   N5 raw unsynced PX4 timestamps (57-year gap) -> SENSOR_STALE, never ALIGNED
   N6 no vehicle_global_position at all (indoors)  -> UNALIGNED/GPS_DEGRADED
+  N7 ALIGNED, then a foreign map->odom on /tf  -> INVALIDATED/COMPETING_TF, epoch BUMPED, TF stops
+  N8 heading_var NaN                           -> HEADING_UNTRUSTED, never ALIGNED
+  N9 ALIGNED, then attitude stream frozen      -> INVALIDATED/SENSOR_STALE (GPS + local still fresh)
   N4 another node already publishes map->odom -> COMPETING_TF, never ALIGNED, never publishes
+  Z3 every status message is strict JSON (no NaN / Infinity) and carries stamp + sample_stamp
   Z2 the node's own log has no traceback / INTERNAL_ERROR (a crash used to be silent)
 """
 
@@ -52,7 +56,8 @@ PX4_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, durability=Durab
 LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      history=HistoryPolicy.KEEP_LAST, depth=1)
 LIMITS = ['-p', 'max_eph_m:=1.0', '-p', 'max_heading_err_rad:=0.0873', '-p', 'max_age_s:=0.5',
-          '-p', 'max_jump_m:=1.0', '-p', 'stable_samples:=3', '-p', 'max_skew_s:=0.1']
+          '-p', 'max_jump_m:=1.0', '-p', 'max_yaw_resid_rad:=0.1745', '-p', 'stable_samples:=3',
+          '-p', 'max_skew_s:=0.1']
 ORIGIN_P = ['-p', f'origin_lat:={ORIGIN[0]}', '-p', f'origin_lon:={ORIGIN[1]}',
             '-p', f'origin_h_ellipsoid:={ORIGIN[2]}', '-p', 'origin_id:=fixture_field']
 
@@ -67,11 +72,16 @@ class FakePX4(Node):
         self.tfb = TransformBroadcaster(self)
         self.static = StaticTransformBroadcaster(self)
         self.status = []
-        self.create_subscription(String, '/preview/alignment', lambda m: self.status.append(json.loads(m.data)), LATCHED)
+        self.raw = []          # every message as sent, for the strict-JSON check (Z3)
+        self.create_subscription(String, '/preview/alignment', self.on_status, LATCHED)
         self.buf = Buffer()
         TransformListener(self.buf, self)
         self.st = dict(lat=NORTH_10M, lon=ORIGIN[1], heading=math.pi / 2, eph=0.3, heading_reset=0, freeze=None)
         self.create_timer(0.05, self.publish)
+
+    def on_status(self, m):
+        self.raw.append(m.data)
+        self.status.append(json.loads(m.data))
 
     def px4_now(self):
         ros_us = int(self.get_clock().now().nanoseconds // 1000)
@@ -84,10 +94,11 @@ class FakePX4(Node):
                                   alt_ellipsoid=ORIGIN[2], lat_lon_valid=True, alt_valid=True,
                                   eph=self.st['eph'], dead_reckoning=False)
         l = VehicleLocalPosition(timestamp=t, timestamp_sample=t, xy_valid=True, heading=self.st['heading'],
-                                 heading_var=1e-4, heading_good_for_control=True,
+                                 heading_var=self.st.get('heading_var', 1e-4), heading_good_for_control=True,
                                  heading_reset_counter=self.st['heading_reset'], ref_timestamp=12345,
                                  dead_reckoning=False)
-        a = VehicleAttitude(timestamp=t, timestamp_sample=t, q=[1.0, 0.0, 0.0, 0.0])
+        ta = self.st['att_freeze'] if self.st.get('att_freeze') is not None else t
+        a = VehicleAttitude(timestamp=ta, timestamp_sample=ta, q=[1.0, 0.0, 0.0, 0.0])
         ros_us = int(now.nanoseconds // 1000)
         ts = TimesyncStatus(timestamp=t, estimated_offset=BOOT_US - ros_us, round_trip_time=5000)
         for p, m in ((self.g_pub, g), (self.l_pub, l), (self.a_pub, a), (self.t_pub, ts)):
@@ -99,7 +110,14 @@ class FakePX4(Node):
         tr.header.frame_id, tr.child_frame_id = 'odom', 'base_link'
         tr.transform.translation.x, tr.transform.translation.y = ODOM[0], ODOM[1]
         tr.transform.rotation.w = 1.0
-        self.tfb.sendTransform(tr)
+        trs = [tr]
+        if self.st.get('foreign_tf'):        # a second map->odom authority (N7)
+            fo = TransformStamped()
+            fo.header.stamp = now.to_msg()
+            fo.header.frame_id, fo.child_frame_id = 'map', 'odom'
+            fo.transform.rotation.w = 1.0
+            trs.append(fo)
+        self.tfb.sendTransform(trs)
 
     def spin_for(self, s):
         t0 = time.time()
@@ -191,7 +209,8 @@ def main():
 
     def scenario(extra, body):
         f.status.clear()
-        f.st.update(lat=NORTH_10M, heading=math.pi / 2, eph=0.3, heading_reset=0, freeze=None, raw_hrt=False)
+        f.st.update(lat=NORTH_10M, heading=math.pi / 2, eph=0.3, heading_reset=0, freeze=None, raw_hrt=False,
+                    heading_var=1e-4, att_freeze=None, foreign_tf=False)
         p = start_node(extra)
         try:
             body()
@@ -223,6 +242,9 @@ def main():
             err = math.hypot(x - 0.0, y - 10.0)
             det = f'{fmt(s)}; map->base_link ({x:.3f}, {y:.3f}, {math.degrees(t):.1f} deg) vs truth (0, 10, 0): {err*100:.1f} cm'
             ok = ok and err < 0.05 and abs(t) < 0.01
+            ss = f.status[-1].get('sample_stamp')
+            ok = ok and isinstance(ss, float) and 0.0 <= f.status[-1]['stamp'] - ss < 1.0
+            det += f"; sample_stamp {f.status[-1]['stamp'] - ss if isinstance(ss, float) else ss} s before stamp"
         except Exception as e:
             ok, det = False, f'{fmt(s)}; no map->base_link: {e}'
         check('N3a aligns to GPS truth', ok, det)
@@ -274,6 +296,34 @@ def main():
         f.st['no_global'] = False
     scenario(LIMITS + ['-p', 'heading_source:=fixture'], n6)
 
+    def n7():
+        s = f.wait_status(lambda s: s['state'] == 'ALIGNED', 15)
+        e0 = s and s['epoch']
+        f.st['foreign_tf'] = True
+        s = f.wait_status(lambda s: s['reason'] == 'COMPETING_TF', 5)
+        f.st['foreign_tf'] = False
+        f.spin_for(3.0)
+        own = f.map_odom_age()     # the foreign one stopped too: anything fresh = OURS still publishing
+        check('N7 competing map->odom AFTER alignment -> invalidate', s and s['state'] == 'INVALIDATED'
+              and s['epoch'] == (e0 or 0) + 1 and f.status[-1]['reason'] == 'COMPETING_TF'
+              and (own is None or own > 2.0), f'{fmt(s)} (aligned epoch {e0}); newest map->odom {own} s')
+    scenario(LIMITS + ['-p', 'heading_source:=fixture'], n7)
+
+    def n8():
+        f.st['heading_var'] = math.nan
+        s = f.wait_status(lambda s: s['reason'] == 'HEADING_UNTRUSTED', 10)
+        f.spin_for(3.0)
+        check('N8 heading_var NaN -> HEADING_UNTRUSTED', s and s['reason'] == 'HEADING_UNTRUSTED'
+              and not any(x['state'] == 'ALIGNED' for x in f.status) and no_fresh_tf(), fmt(s))
+    scenario(LIMITS + ['-p', 'heading_source:=fixture'], n8)
+
+    def n9():
+        s = f.wait_status(lambda s: s['state'] == 'ALIGNED', 15)
+        f.st['att_freeze'] = f.px4_now()
+        s = f.wait_status(lambda s: s['state'] == 'INVALIDATED', 5)
+        check('N9 attitude frozen -> SENSOR_STALE', s and s['reason'] == 'SENSOR_STALE', fmt(s))
+    scenario(LIMITS + ['-p', 'heading_source:=fixture'], n9)
+
     def n4():
         tr = TransformStamped()
         tr.header.frame_id, tr.child_frame_id = 'map', 'odom'
@@ -294,6 +344,10 @@ def main():
 
     left = node_pids()
     check('Z  no node left running', not left, left or 'clean')
+    bad = [r for r in f.raw if 'NaN' in r or 'Infinity' in r]
+    nostamp = [r for r in map(json.loads, f.raw) if 'stamp' not in r or 'sample_stamp' not in r]
+    check('Z3 strict JSON, stamp + sample_stamp in every status', f.raw and not bad and not nostamp,
+          f'{len(f.raw)} msgs, {len(bad)} with NaN/Infinity, {len(nostamp)} missing a stamp field')
     errs = [l.strip() for l in open(NODE_LOG) if 'Traceback' in l or 'INTERNAL_ERROR' in l]
     check('Z2 node never crashed / never INTERNAL_ERROR', not errs, f'{len(errs)} in {NODE_LOG}')
     print(f'{sum(results)}/{len(results)} passed', flush=True)

@@ -130,6 +130,10 @@ def test_duplicate_id():
     ({'state': 'INVALIDATED', 'reason': 'GPS_DEGRADED'}, 'GPS_DEGRADED'),
     ({'state': 'UNALIGNED', 'reason': 'LIMITS_MISSING'}, 'POSE_INVALID'),
     ({'stamp': NOW - 5}, 'POSE_INVALID'),                 # stale heartbeat
+    ({'stamp': NOW + 5}, 'POSE_INVALID'),                 # future heartbeat (clock step)
+    ({'stamp': math.nan}, 'POSE_INVALID'),
+    ({'stamp': None}, 'POSE_INVALID'),
+    ({'state': 'UNALIGNED', 'reason': 'COMPETING_TF'}, 'POSE_INVALID'),
     ({'origin_id': 'other'}, 'POSE_INVALID'),
 ])
 def test_alignment_gates(align, reason):
@@ -261,6 +265,31 @@ def test_alignment_epoch_change_during_planning():
     p = Ports()
     p.align_after_plan = dict(p.align, epoch=4, state='INVALIDATED', reason='ESTIMATOR_RESET')
     assert last(run(p, req())) == ('INVALIDATED', 'ESTIMATOR_RESET')
+
+
+@pytest.mark.parametrize('after', [
+    {'session_id': 's2'},          # projection node restarted: new session, SAME epoch number
+    {'origin_id': 'other'},
+    {'stamp': NOW - 5},            # status went stale while planning
+])
+def test_alignment_session_or_freshness_change_during_planning(after):
+    """Codex projection review item 3/5: same epoch is not enough."""
+    p = Ports()
+    p.align_after_plan = dict(p.align, **after)
+    assert last(run(p, req()))[0] == 'INVALIDATED'
+
+
+def test_reentry_after_reset_carries_new_epoch_and_session():
+    """Item 5: after an invalidation the next request is judged ONLY on the new status."""
+    p = Ports()
+    svc = PreviewService(ORIGIN, p)
+    first = run(p, req(rid='a'), svc)
+    assert first[-1]['status'] == 'PARTIAL' and first[-1]['epoch'] == '3'      # wire: epoch is a string
+    p.align = dict(p.align, state='INVALIDATED', reason='ESTIMATOR_RESET', epoch=4)
+    assert last(run(p, req(rid='b'), svc)) == ('REJECTED', 'POSE_INVALID')
+    p.align = dict(p.align, state='ALIGNED', reason='OK', epoch=0, session_id='s2')   # node restarted
+    ev = run(p, req(rid='c'), svc)[-1]
+    assert ev['status'] == 'PARTIAL' and (ev['epoch'], ev['session_id']) == ('0', 's2')
 
 
 def test_envelope_identical_and_seq_increasing():

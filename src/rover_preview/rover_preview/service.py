@@ -30,7 +30,7 @@ import math
 
 from . import core, polygons, wire
 
-ALIGNMENT_MAX_AGE_S = 2.0       # projection node heartbeat is 1 Hz
+ALIGNMENT_MAX_AGE_S = 2.0       # projection node heartbeat is 1 Hz; also the max FUTURE skew
 TTL_MS = 2000
 ALIGN_TO_PREFLIGHT = {'HEADING_UNTRUSTED': 'HEADING_UNTRUSTED', 'GPS_DEGRADED': 'GPS_DEGRADED',
                       'SENSOR_STALE': 'SENSOR_STALE'}
@@ -42,6 +42,14 @@ class PreviewService:
         self.seen = seen_ids if seen_ids is not None else set()
 
     # ------------------------------------------------------------------ helpers
+    def _align_fresh(self, a):
+        """The status's own heartbeat stamp is within ALIGNMENT_MAX_AGE_S of now, in EITHER
+        direction: an old latched message and a stamp from a stepped clock both fail. (The
+        ROS port also drops anything not RECEIVED within that time on a monotonic clock.)"""
+        st = a.get('stamp') if isinstance(a, dict) else None
+        return isinstance(st, (int, float)) and not isinstance(st, bool) and math.isfinite(st) \
+            and abs(self.ports.now_utc() - st) <= ALIGNMENT_MAX_AGE_S
+
     def _ev(self, ctx, status, reason, **kw):
         ctx['seq'] += 1
         a = ctx.get('align') or {}
@@ -97,8 +105,11 @@ class PreviewService:
 
         # -- alignment -------------------------------------------------------
         a = self.ports.alignment()
-        if a is None or self.ports.now_utc() - a.get('stamp', -math.inf) > ALIGNMENT_MAX_AGE_S:
-            yield self._ev(ctx, 'REJECTED', 'POSE_INVALID', detail='no fresh alignment status')
+        if not self._align_fresh(a):
+            st = a.get('stamp') if isinstance(a, dict) else None
+            why = 'none received within 2 s' if a is None else \
+                f'stamp {st!r}' if not isinstance(st, (int, float)) else f'stamp age {self.ports.now_utc() - st:+.2f} s'
+            yield self._ev(ctx, 'REJECTED', 'POSE_INVALID', detail=f'no fresh alignment status ({why})')
             return
         ctx['align'] = a
         if a.get('origin_id') != self.origin.origin_id:
@@ -217,7 +228,10 @@ class PreviewService:
             yield self._ev(ctx, 'INVALIDATED', 'MAP_CHANGED')
             return
         a2 = self.ports.alignment()
-        if a2 is None or a2.get('epoch') != a['epoch'] or a2.get('state') != 'ALIGNED':
+        # Same epoch is not enough: a restarted projection node starts a NEW session whose
+        # epoch counts from 0 again and can land on the same number.
+        if not self._align_fresh(a2) or a2.get('state') != 'ALIGNED' or \
+                any(a2.get(k) != a.get(k) for k in ('epoch', 'session_id', 'origin_id')):
             ctx['align'] = a2 or a
             yield self._ev(ctx, 'INVALIDATED', (a2 or {}).get('reason') if (a2 or {}).get('reason') in
                            wire.REVOKE_REASONS else 'ESTIMATOR_RESET', detail='alignment changed during planning')
