@@ -35,6 +35,7 @@ the service will import. No terrain layer exists, so nothing can be READY.
                                          action servers, checked at start AND end
 """
 
+import json
 import math
 import random
 import os
@@ -64,6 +65,9 @@ A2_GOAL = (2.8, 2.0)             # beside the wall end, 3.4 m out: inside D500 f
 START = (0.0, 0.0, 0.0)
 EXEC_ACTIONS = ('navigate_to_pose', 'follow_path', 'navigate_through_poses',
                 'spin', 'backup', 'drive_on_heading')
+
+
+PATH_DUMP = os.path.join(os.environ.get('TMPDIR', '/tmp'), 'preview_fixture_paths.ndjson')
 
 
 def latched():
@@ -208,7 +212,11 @@ class Fixture(Node):
             if code == 208:
                 return dict(out, status='BLOCKED', reason='NO_VALID_PATH', nav2_code=208, source='NAV2')
             return dict(out, status='INVALIDATED', reason=f'NAV2_{code}', nav2_code=code, source='NAV2')
-        fails, stats = core.validate_path(path, (x, y), yaw)
+        # Every planned path, for offline replay of validate_path (appended per run).
+        with open(PATH_DUMP, 'a') as fh:
+            fh.write(json.dumps({'goal': [x, y, yaw], 'start': list(START), 'planner': passes[-1][0],
+                                 'path': [list(q) for q in path]}) + '\n')
+        fails, stats = core.validate_path(path, (x, y), yaw, start_pose=START)
         sw = core.sweep(snap, path)
         out.update(path=path, fails=fails, stats=stats, sweep=sw, planner=passes[-1][0])
         if fails:

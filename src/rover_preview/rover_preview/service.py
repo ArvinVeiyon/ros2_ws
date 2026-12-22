@@ -67,24 +67,16 @@ class PreviewService:
         return out
 
     def _footprint_vs_polygons(self, path, boundary, exclusions, grid_res):
-        """Continuous check: every sampled footprint (sampling as core.sweep) must lie
+        """Continuous check, independent of the costmap: every footprint from core.samples(),
+        grown by its motion bound so the samples cover the whole interval, must lie
         strictly inside the boundary and touch no exclusion."""
-        corner = max(math.hypot(abs(fx), abs(fy)) for fx, fy in core.FOOTPRINT)
-        step = grid_res / 2.0
-        for k in range(len(path)):
-            x0, y0, a0 = path[k]
-            x1, y1, a1 = path[k + 1] if k + 1 < len(path) else path[k]
-            da = core.wrap(a1 - a0)
-            n = max(1, math.ceil((math.hypot(x1 - x0, y1 - y0) + corner * abs(da)) / step))
-            for t in range(n + (1 if k + 1 == len(path) else 0)):
-                f = t / n
-                fp = core.footprint_polygon(x0 + f * (x1 - x0), y0 + f * (y1 - y0), a0 + f * da)
-                px, py = x0 + f * (x1 - x0), y0 + f * (y1 - y0)
-                if not polygons.ring_inside(fp, boundary):
-                    return k, f'boundary at ({px:.2f}, {py:.2f})'
-                for j, ex in enumerate(exclusions):
-                    if polygons.rings_intersect(fp, ex):
-                        return k, f'exclusion {j} at ({px:.2f}, {py:.2f})'
+        for k, px, py, a, grow in core.samples(path, grid_res / 2.0):
+            fp = core.footprint_polygon(px, py, a, grow)
+            if not polygons.ring_inside(fp, boundary):
+                return k, f'boundary at ({px:.2f}, {py:.2f})'
+            for j, ex in enumerate(exclusions):
+                if polygons.rings_intersect(fp, ex):
+                    return k, f'exclusion {j} at ({px:.2f}, {py:.2f})'
         return None, None
 
     # ------------------------------------------------------------------ main
@@ -208,11 +200,11 @@ class PreviewService:
             return
 
         # -- validation -----------------------------------------------------------
-        fails, _ = core.validate_path(path, (gx, gy), yaw)
+        fails, _ = core.validate_path(path, (gx, gy), yaw, start_pose=start)
         if fails:
             yield self._ev(ctx, 'INVALIDATED', fails[0][0], source='VALIDATION', detail=fails[0][1])
             return
-        sw = core.sweep(snap, path)
+        sw = core.sweep(snap, path)      # grows each segment by its primitive error (core.samples)
         if sw['conflict'] is not None:
             yield self._ev(ctx, 'BLOCKED', 'FOOTPRINT_CONFLICT', source='VALIDATION',
                            detail=f"pose {sw['conflict']}: {sw['reason']}")

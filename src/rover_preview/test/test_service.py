@@ -244,9 +244,17 @@ def test_every_nav2_code(strict, permissive, expect):
 
 
 def test_bad_kinematics_invalidated():
+    # Dense, yaw-consistent, but turns on a 0.20 m radius (< 0.30): KINEMATIC_LIMIT.
+    tight = [(0.2 * math.sin(t), 0.2 * (1 - math.cos(t)), t) for t in (k * math.pi / 40 for k in range(21))]
+    tight += [(tight[-1][0], tight[-1][1] + 0.1 * k, math.pi / 2) for k in range(1, 50)]
+    p = Ports(path=tight)
+    assert last(run(p, req(goal=(0.2, 5.0)))) == ('INVALIDATED', 'KINEMATIC_LIMIT')
+
+
+def test_zigzag_with_gap_invalid_result():
     zig = [(0, 0, 0), (0.1, 0.0, 0), (0.15, 0.08, 0), (5, 0, 0)]
     p = Ports(path=zig)
-    assert last(run(p, req())) == ('INVALIDATED', 'KINEMATIC_LIMIT')
+    assert last(run(p, req())) == ('INVALIDATED', 'INVALID_RESULT')
 
 
 def test_path_through_exclusion_blocked_even_if_grid_is_clear():
@@ -256,9 +264,15 @@ def test_path_through_exclusion_blocked_even_if_grid_is_clear():
     assert last(evs) == ('BLOCKED', 'FOOTPRINT_CONFLICT') and 'exclusion' in evs[-1]['detail']
 
 
-def test_grid_obstacle_between_poses_blocked():
-    p = Ports(grid(lethal=[(2.45, -0.05, 2.55, 0.05)]), path=[(0, 0, 0), (5, 0, 0)])
+def test_grid_obstacle_on_route_blocked():
+    p = Ports(grid(lethal=[(2.45, -0.05, 2.55, 0.05)]))
     assert last(run(p, req())) == ('BLOCKED', 'FOOTPRINT_CONFLICT')
+
+
+def test_sparse_path_rejected_before_sweep():
+    """A 5 m gap between two poses: no motion bound holds -- INVALID_RESULT, not swept."""
+    p = Ports(path=[(0, 0, 0), (5, 0, 0)])
+    assert last(run(p, req())) == ('INVALIDATED', 'INVALID_RESULT')
 
 
 def test_alignment_epoch_change_during_planning():
