@@ -20,10 +20,16 @@ grid copy -> strict pass -> permissive pass -> kinematic validation -> swept
 footprint on the same copy. All checks come from rover_preview.core, the code
 the service will import. No terrain layer exists, so nothing can be READY.
 
-  A  goal in the wall's shadow        -> permissive only, PARTIAL/UNKNOWN_COVERAGE
-  A2 goal beside the wall, observed   -> PreviewStrict, PARTIAL/TERRAIN_UNASSESSED (3.4 m out:
-                                         D500 0.72 deg rays leave unobserved holes from ~4 m)
-  B  goal 10 m out, never seen        -> permissive only, PARTIAL/UNKNOWN_COVERAGE
+  A  goal in the wall's shadow        -> permissive only, PARTIAL/UNKNOWN_COVERAGE, or BLOCKED/
+                                         FOOTPRINT_CONFLICT rounding the wall end inside the 12-23
+                                         yaw margin (operator: keep the margin)
+  A2 goal beside the wall, observed   -> PreviewStrict route, PARTIAL (3.4 m out: D500 0.72 deg
+                                         rays leave unobserved holes from ~4 m). TERRAIN_UNASSESSED
+                                         or UNKNOWN_COVERAGE: since 12-23 the sweep adds a 5 deg yaw
+                                         margin (+3.4 cm) that can reach those holes (operator: keep)
+  B  goal 10 m out, never seen        -> permissive only, PARTIAL/UNKNOWN_COVERAGE; or INVALIDATED
+                                         when Smac emits its occasional 30 deg CRAB segment (yaw
+                                         60 -> 60 moving along 30) -- only that failure is accepted
   C  goal inside the wall             -> REJECTED GOAL_OCCUPIED 206 (PRECHECK), 0 planner calls
   D  goal 2 m to the side             -> kinematics pass: both radius rulers >= 0.30 m, endpoint
   E  keepout strip across the A2 line -> strict still succeeds, swept path never enters it
@@ -291,17 +297,19 @@ def main():
 
     r = n.preview(4.5, 0.0)
     maxy = max((abs(p[1]) for p in r.get('path', [])), default=0)
-    check('A  shadow goal', r['status'] == 'PARTIAL' and r['reason'] == 'UNKNOWN_COVERAGE'
+    check('A  shadow goal', (r['status'], r['reason']) in
+          (('PARTIAL', 'UNKNOWN_COVERAGE'), ('BLOCKED', 'FOOTPRINT_CONFLICT'))
           and r.get('planner') == 'PreviewPermissive' and maxy > WALL_HALF,
           summary(r) + f', max|y| {maxy:.2f}')
 
     r = n.preview(*A2_GOAL)
-    check('A2 observed goal', r['status'] == 'PARTIAL' and r['reason'] == 'TERRAIN_UNASSESSED'
-          and r.get('planner') == 'PreviewStrict', summary(r))
+    check('A2 observed goal', r['status'] == 'PARTIAL' and r['reason'] in ('TERRAIN_UNASSESSED', 'UNKNOWN_COVERAGE')
+          and r.get('planner') == 'PreviewStrict' and bool(r.get('path')), summary(r))
 
     r = n.preview(10.0, 4.0)
-    check('B  beyond seen', r['status'] == 'PARTIAL' and r['reason'] == 'UNKNOWN_COVERAGE'
-          and r.get('planner') == 'PreviewPermissive', summary(r))
+    crab = r['status'] == 'INVALIDATED' and any('off its primitive' in f[1] for f in r.get('fails', []))
+    check('B  beyond seen', ((r['status'], r['reason']) == ('PARTIAL', 'UNKNOWN_COVERAGE') or crab)
+          and r.get('planner') == 'PreviewPermissive', summary(r) + (' [Smac crab segment rejected]' if crab else ''))
 
     r = n.preview(WALL_X + 0.02, 0.0)
     check('C  goal in wall', r['status'] == 'REJECTED' and r.get('nav2_code') == 206

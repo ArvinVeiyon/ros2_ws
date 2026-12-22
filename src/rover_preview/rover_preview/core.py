@@ -43,6 +43,12 @@ YAW_TOLERANCE = math.radians(10.0)
 # 30 = crabbing). The review's 0/80/0 deg straight line is 40 deg. Replaces "cos <= 0"
 # (90 deg, no sideways margin at all). Up for Codex review.
 PRIMITIVE_TOL = math.radians(10.0)
+# Smac 1.3.12 yaw encoding (source read 2026-12-23, nav2_preview.yaml 72 bins = 5 deg):
+# lattice-primitive poses carry EXACT integer bins; analytic-expansion poses are normalised to
+# [0, 2pi) then FLOORED (getAngleFromBin takes unsigned int), so their published yaw is 0..5
+# deg BELOW the true one; start/goal are rounded (+-2.5). Hence a segment's published yaw
+# CHANGE is off the true one by < one bin, and a published yaw is within one bin of the true.
+YAW_BIN = math.radians(5.0)      # == 2 pi / angle_quantization_bins. MOVE TOGETHER.
 # Longest gap between consecutive poses we accept: the arc bound in sweep() and the
 # 3-point radius both assume dense poses (Smac publishes one per ~0.10 m cell).
 MAX_SEGMENT_M = 0.25
@@ -192,12 +198,14 @@ def samples(poses, step, pad=0.0, footprint=FOOTPRINT, min_radius=MIN_TURN_RADIU
     instants (Codex review 12-22, item 3): grow the footprint by it and test only samples.
       * substep/2: no body point moves more than one substep between two samples, so
         every point of the motion is within substep/2 of one of them;
-      * L^2 / (8 R_min): the rover drives an ARC between published poses, not their
-        chord; on any arc of radius >= R_min (enforced by validate_path) the body
-        leaves the chord by at most this sagitta;
-      * corner * e: the published yaws may be off the primitive by e (its chord vs
-        the mean of its end yaws, <= PRIMITIVE_TOL after validate_path); rotating the
-        body by e moves no point more than corner * e.
+      * R - sqrt(R^2 - L^2/4), R = R_min: the rover drives an ARC between published
+        poses, not their chord; on a minor arc of radius >= R_min (validate_path) the
+        body leaves the chord by at most this sagitta (Codex 12-23: L^2/(8R) is BELOW it);
+      * corner * max(e, YAW_BIN): published yaws are within one bin of the true ones
+        (Smac encoding, above) -- an endpoint bound INDEPENDENT of the mean error e (the
+        chord vs the mean of the end yaws, <= PRIMITIVE_TOL after validate_path); e
+        covers a segment off by more than rounding. Rotating the body by an angle moves
+        no point more than corner * angle.
     The final pose is sampled on its own.
     """
     corner = max(math.hypot(abs(fx) + pad, abs(fy) + pad) for fx, fy in footprint)
@@ -211,7 +219,9 @@ def samples(poses, step, pad=0.0, footprint=FOOTPRINT, min_radius=MIN_TURN_RADIU
         e = abs(primitive_error(poses[k], (x1, y1, a1))) if L > 1e-6 else 0.0
         travel = L + corner * abs(da)
         n = max(1, math.ceil(travel / step))
-        grow = pad + travel / n / 2.0 + L * L / (8.0 * min_radius) + corner * min(e, math.pi / 2)
+        sag = min_radius - math.sqrt(max(min_radius ** 2 - L * L / 4.0, 0.0)) if L < 2 * min_radius \
+            else min_radius + L / 2.0           # no minor arc: validate_path rejects it anyway
+        grow = pad + travel / n / 2.0 + sag + corner * min(max(e, YAW_BIN), math.pi / 2)
         for t in range(n + (1 if k + 1 == len(poses) else 0)):
             f = t / n
             yield k, x0 + f * (x1 - x0), y0 + f * (y1 - y0), a0 + f * da, grow
@@ -275,6 +285,13 @@ def validate_path(poses, pin, pin_yaw, min_radius=MIN_TURN_RADIUS,
                        ⚠️ A circle fit through POSITIONS is NOT a substitute: Smac emits
                        30 deg S-wiggles (yaw 30 -> 60 -> 30, chords 45/45) that look straight.
       gaps          -- no segment longer than MAX_SEGMENT_M.
+      segment arc   -- bin-aware NECESSARY radius check per segment (Codex 12-23): a forward
+                       circular primitive of chord L and yaw change d has radius
+                       L / (2 sin(|d|/2)); with the published d off by < YAW_BIN, a segment
+                       is a DEFINITE violation if L < 2 (R_min - eps) sin(max(0, |d| - YAW_BIN)/2).
+                       Catches an interior S-turn of two 0.10 m / 30 deg arcs (0.193 m) between
+                       straights, which every other ruler passed. Passing it does NOT
+                       certify the radius (ambiguous within one bin).
       circle_radius -- three-point circumradius over every position triple (radius
                        ruler: yaws are rounded to 5 deg bins in the analytic-expansion end,
                        which makes a per-primitive radius read 0.27 on a 0.30 m Dubins arc).
@@ -317,6 +334,7 @@ def validate_path(poses, pin, pin_yaw, min_radius=MIN_TURN_RADIUS,
 
     segs = []
     worst_prim, prim_at = 0.0, None
+    seg_r_fail = None
     for k in range(len(poses) - 1):
         (x0, y0, a0), (x1, y1, a1) = poses[k], poses[k + 1]
         L = math.hypot(x1 - x0, y1 - y0)
@@ -324,10 +342,19 @@ def validate_path(poses, pin, pin_yaw, min_radius=MIN_TURN_RADIUS,
         e = abs(primitive_error(poses[k], poses[k + 1], start_yaw if k == 0 else None))
         if e > worst_prim:
             worst_prim, prim_at = e, k
+        d = abs(wrap(a1 - (start_yaw if k == 0 else a0)))
+        if seg_r_fail is None and \
+                L < 2.0 * (min_radius - RADIUS_EPS) * math.sin(max(0.0, d - YAW_BIN) / 2.0):
+            seg_r_fail = (k, L, d)
         if L > MAX_SEGMENT_M:
             fails.append(('INVALID_RESULT', f'gap {L:.2f} m between poses {k} and {k + 1} '
                           f'(> {MAX_SEGMENT_M})'))
         segs.append((k, L, h))
+    if seg_r_fail is not None:
+        k, L, d = seg_r_fail
+        fails.append(('KINEMATIC_LIMIT', f'segment {k}: {L:.3f} m chord turning {math.degrees(d):.0f} deg '
+                      f'= radius {L / (2 * math.sin(d / 2)):.3f} m < {min_radius} m (even allowing one '
+                      f'{math.degrees(YAW_BIN):.0f} deg yaw bin)'))
     if worst_prim > PRIMITIVE_TOL:
         a0 = start_yaw if prim_at == 0 else poses[prim_at][2]
         fails.append(('KINEMATIC_LIMIT', f'reverse/sideways motion at pose {prim_at}: chord '

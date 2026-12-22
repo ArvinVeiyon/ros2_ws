@@ -18,7 +18,9 @@ the REAL projection node -- nav2_preview.launch.py runs WITHOUT fixture_map_tf.
   E2 goal inside the wall           -> REJECTED GOAL_OCCUPIED 206 PRECHECK
   E3 exclusion across the E1 route  -> mask reaches the costmap; PARTIAL; no route point inside it
   E3b same goal, exclusion removed  -> PARTIAL, route crosses the old exclusion again (A -> empty)
-  E4 goal in the wall's shadow      -> PARTIAL/UNKNOWN_COVERAGE
+  E4 goal in the wall's shadow      -> PARTIAL/UNKNOWN_COVERAGE, or BLOCKED/FOOTPRINT_CONFLICT when
+                                       the route rounds the wall end inside the 12-23 yaw margin --
+                                       never TERRAIN_UNASSESSED (the goal was never seen)
   E5 goal outside the boundary      -> REJECTED OUTSIDE_BOUNDARY
   E6 projection node stopped        -> REJECTED POSE_INVALID (no fresh alignment)
   Z  no /cmd_vel or /fmu/in/* publisher, no execution action server; no child left running
@@ -218,7 +220,8 @@ def main():
               fmt(evs) + f', {len(back)} route points inside the OLD exclusion (must be > 0)')
 
         evs = ask('e4', (4.5, 0.0))
-        check('E4 shadow goal', evs[-1]['status'] == 'PARTIAL' and evs[-1]['reason'] == 'UNKNOWN_COVERAGE', fmt(evs))
+        check('E4 shadow goal', (evs[-1]['status'], evs[-1]['reason']) in
+              (('PARTIAL', 'UNKNOWN_COVERAGE'), ('BLOCKED', 'FOOTPRINT_CONFLICT')), fmt(evs))
 
         evs = ask('e5', (12.0, 0.0))
         check('E5 outside boundary', evs[-1]['status'] == 'REJECTED' and evs[-1]['reason'] == 'OUTSIDE_BOUNDARY',

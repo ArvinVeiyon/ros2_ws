@@ -156,3 +156,17 @@ def test_unknown_inside_stays_unknown_and_no_interior_means_no_marker():
     big = [(-50, -50), (50, -50), (50, 50), (-50, 50)]       # boundary beyond the window
     d2, holes2, _ = marked(big, [], 'g2')
     assert holes2 == [] and d2 == mask.rasterize(big, [], g[0], g[1], 0.1, g[2], g[3], pad=0.0)
+
+
+def test_known_limit_obstacles_can_fake_a_marker():
+    """Codex 12-23 counterexample, kept as a documented LIMIT (not a guarantee): in an old OPEN
+    area, obstacles on every new keep-out cell except one hole (and its ring) make a stale
+    costmap pass mask.applied. The marker is evidence; generation stays UNVERIFIED until the
+    costmap producer reports it."""
+    ox, oy, w, h = window()
+    old = [mask.NO_OPINION] * (w * h)                              # old mask: nothing kept out
+    db, hb, _ = marked(SQ, [], 'gB', before=costmap_of(old, w, h, ox, oy))
+    assert hb
+    keep = {(k % w, k // w) for k, v in enumerate(db) if v == mask.KEEP_OUT}
+    stale = costmap_of(old, w, h, ox, oy, obstacles=keep)          # obstacles only ADD lethal
+    assert mask.applied(stale, ox, oy, 0.1, w, db, hb) is True     # fooled: hence UNVERIFIED

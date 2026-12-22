@@ -2,6 +2,8 @@
 
 import math
 
+import pytest
+
 from rover_preview import core
 
 R = 0.05
@@ -102,12 +104,13 @@ def test_validate_pivot_reverse_endpoint():
     assert any('arrival heading' in f[1] for f in fails)
 
 
-def test_published_yaw_noise_is_not_a_radius_failure():
-    # Exact 0.30 m arc positions, yaws jittered +-6 deg (what the Smac smoother publishes).
-    p = arc(0.30, math.pi / 2)
-    noisy = [(x, y, a + math.radians(6 if k % 2 else -6)) for k, (x, y, a) in enumerate(p)]
-    noisy[0] = p[0]
-    fails, _ = core.validate_path(noisy, p[-1][:2], p[-1][2])
+def test_floored_yaws_on_a_minimum_radius_arc_pass():
+    """Smac 1.3.12 analytic expansion publishes yaws FLOORED to 5 deg bins (source, 12-23):
+    an exact 0.30 m arc with such yaws is a real path and must pass every check."""
+    p = arc(0.30, math.pi / 2, n=12)
+    fl = [(x, y, math.floor(a / core.YAW_BIN + 1e-9) * core.YAW_BIN) for x, y, a in p]
+    fl[0] = p[0]
+    fails, st = core.validate_path(fl, p[-1][:2], p[-1][2])
     assert fails == [], fails
 
 
@@ -231,15 +234,91 @@ def test_arrival_single_chord_and_straight_to_arc():
     assert abs(st['arrival_err_deg']) < 1e-6
 
 
-def test_sweep_grows_by_primitive_error():
-    """A segment whose published yaws are e off its primitive is swept grown by corner * e,
-    so the body as it really points is covered."""
-    exact = [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0)]
-    off = [(0.0, 0.0, math.radians(5)), (0.1, 0.0, math.radians(5))]
-    g0 = [s[4] for s in core.samples(exact, 0.05)]
-    g5 = [s[4] for s in core.samples(off, 0.05)]
+def test_sweep_grows_by_yaw_uncertainty_and_primitive_error():
+    """Codex 12-23: published yaws are within one bin of the true ones -- an INDEPENDENT bound,
+    applied even to an exact segment; a segment off by more than a bin grows by its error."""
     corner = max(math.hypot(abs(fx), abs(fy)) for fx, fy in core.FOOTPRINT)
-    assert abs((g5[0] - g0[0]) - corner * math.radians(5)) < 1e-9
+    L = 0.1
+    sag = 0.30 - math.sqrt(0.09 - L * L / 4)
+    exact = [(0.0, 0.0, 0.0), (L, 0.0, 0.0)]
+    g = next(core.samples(exact, 0.05))[4]
+    n = math.ceil(L / 0.05)
+    assert abs(g - (L / n / 2 + sag + corner * core.YAW_BIN)) < 1e-12
+    off = [(0.0, 0.0, math.radians(8)), (L, 0.0, math.radians(8))]
+    g8 = next(core.samples(off, 0.05))[4]
+    assert abs((g8 - g) - corner * (math.radians(8) - core.YAW_BIN)) < 1e-9
+
+
+def test_exact_sagitta_not_the_approximation():
+    """Codex 12-23: L^2/(8R) underestimates a circular sagitta."""
+    L, R = 0.25, core.MIN_TURN_RADIUS
+    g = next(core.samples([(0.0, 0.0, 0.0), (L, 0.0, 0.0)], 1.0))[4]
+    corner = max(math.hypot(abs(fx), abs(fy)) for fx, fy in core.FOOTPRINT)
+    exact = R - math.sqrt(R * R - L * L / 4)
+    assert exact > L * L / (8 * R)
+    assert abs(g - (L / 2 + exact + corner * core.YAW_BIN)) < 1e-12
+
+
+# ---------------------------------------------------------------- Codex reply 12-23
+def _s_turn(mid_yaw_deg=30):
+    """Codex counterexample: chords 0.20, 0.10, 0.10, 0.20 m, bearings 0, 15, 15, 0 deg,
+    yaws 0, 0, 30, 0, 0 -- two 0.10 m / 30 deg arcs = radius 0.193 m between straights."""
+    p = [(0.0, 0.0, 0.0)]
+    for L, b, yaw in ((0.20, 0, 0), (0.10, 15, mid_yaw_deg), (0.10, 15, 0), (0.20, 0, 0)):
+        x, y, _ = p[-1]
+        p.append((x + L * math.cos(math.radians(b)), y + L * math.sin(math.radians(b)), math.radians(yaw)))
+    return p
+
+
+def test_interior_s_turn_below_min_radius_rejected():
+    p = _s_turn()
+    fails, st = core.validate_path(p, p[-1][:2], 0.0, start_pose=p[0])
+    assert st['max_primitive_err_deg'] < 1e-9 and st['min_circle_radius'] > 0.5   # every old ruler passed
+    assert any(f[0] == 'KINEMATIC_LIMIT' and 'segment' in f[1] and '0.193' in f[1] for f in fails), fails
+
+
+def test_segment_radius_allowance_is_one_bin():
+    """0.155 m chord turning 30 deg (a real Smac lattice primitive at R = 0.30) passes only
+    because of the one-bin allowance; 0.10 m turning 30 deg fails even with it."""
+    ok = [(0.0, 0.0, 0.0), (0.2, 0.0, 0.0)]
+    x, y, _ = ok[-1]
+    ok += [(x + 0.155 * math.cos(math.radians(15)), y + 0.155 * math.sin(math.radians(15)), math.radians(30))]
+    fails, _ = core.validate_path(ok, ok[-1][:2], math.radians(30))
+    assert not any('segment' in f[1] for f in fails), fails
+
+
+@pytest.mark.parametrize('err_deg,ok', [(9.99, True), (10.01, False), (-9.99, True), (-10.01, False)])
+def test_primitive_tol_edges(err_deg, ok):
+    p = [(x / 10.0, 0.0, 0.0) for x in range(6)]
+    a = math.radians(err_deg)
+    p[3] = (p[3][0], p[3][1], 2 * a)          # chord 0, mean of (0, 2a) = a: error exactly -a
+    p[4] = (p[4][0], p[4][1], 0.0)
+    fails, st = core.validate_path(p, p[-1][:2], 0.0)
+    assert any('sideways' in f[1] for f in fails) != ok, (err_deg, fails, st['max_primitive_err_deg'])
+
+
+def test_primitive_error_wraps_and_opposite_endpoint_errors():
+    # heading west across +-pi: yaws +179 and -179, chord 180 -> error 0, not 358
+    assert abs(core.primitive_error((0, 0, math.radians(179)), (-0.1, 0, math.radians(-179)))) < 1e-9
+    # opposite endpoint errors cancel in the mean (+4 / -4 on a straight chord) -- the yaw
+    # bound in samples() must not rely on that: it grows by YAW_BIN regardless
+    assert abs(core.primitive_error((0, 0, math.radians(4)), (0.1, 0, math.radians(-4)))) < 1e-9
+    g = next(core.samples([(0, 0, math.radians(4)), (0.1, 0, math.radians(-4))], 0.05))[4]
+    corner = max(math.hypot(abs(fx), abs(fy)) for fx, fy in core.FOOTPRINT)
+    assert g >= corner * core.YAW_BIN
+
+
+def test_short_segment_and_start_offset():
+    # 1 cm segment turning 20 deg: radius 0.029 m -- definite violation
+    p = [(0.0, 0.0, 0.0), (0.2, 0.0, 0.0), (0.21, 0.0017, math.radians(20)), (0.4, 0.07, math.radians(20))]
+    fails, _ = core.validate_path(p, p[-1][:2], math.radians(20))
+    assert any(f[0] == 'KINEMATIC_LIMIT' for f in fails)
+    # start 5 cm off the rover (inside START_TOL) with the rover yawed 3 deg: accepted, and the
+    # first segment's primitive is judged from the REAL rover yaw
+    line = [(x / 10.0, 0.0, 0.0) for x in range(11)]
+    fails, st = core.validate_path(line, (1.0, 0.0), 0.0, start_pose=(0.0, 0.05, math.radians(3)))
+    assert fails == [] and abs(st['max_primitive_err_deg'] - 1.5) < 1e-6
+
 
 
 def test_sweep_catches_arc_bulge_between_poses():

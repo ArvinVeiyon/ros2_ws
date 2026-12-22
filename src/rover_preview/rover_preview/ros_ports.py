@@ -174,7 +174,7 @@ class RosPorts:
             return seen['n'] >= 2                             # two consecutive costmaps agree
         ok = self.spin_until(applied, self.mask_timeout_s)
         self.n.get_logger().info(f'mask {gen}: marker {len(holes)} holes '
-                                 f'({"generation-proof" if holes else "NO marker: keep-out check only"}), '
+                                 f'({"marker evidence" if holes else "NO marker: keep-out check only"}; generation UNVERIFIED), '
                                  f'{"applied" if ok else "NOT applied"} after {time.monotonic() - t_pub:.1f} s')
         self.mask_applied_after = t_pub if ok else None
         self.mask_gen = gen if ok else None

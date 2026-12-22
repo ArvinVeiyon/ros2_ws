@@ -17,16 +17,17 @@ GENERATION MARKER (Codex planner review 12-22, item 2): a probe that a mask's ke
 cells read lethal cannot tell THIS mask from an older, stricter one (A -> B with B inside
 A, or A -> empty: every new keep-out cell is already lethal). Each mask therefore punches
 MARKER_N single-cell HOLES (-1), chosen from its generation ID, deep inside keep-out (all
-8 neighbours keep-out, so no footprint can pass). The costmap has applied THIS mask when
-every keep-out cell reads lethal AND at least one hole does not. Why one is enough: a
-stale costmap = an older mask + obstacles, and obstacles only ADD lethal cells. A
-non-lethal cell whose 8 neighbours read lethal there can only be one of the OLDER mask's
-holes -- and holes are never placed where the costmap shows such a pattern now. So a
-stale costmap shows every new hole lethal. Real obstacles (a wall outside the boundary)
-can cover up to MARKER_N - 1 holes; all of them covered => never confirmed => the
-request fails closed (PLANNER_UNAVAILABLE), never a wrong preview. No keep-out interior in view => no
-marker: the keep-out check alone, whose only failure is OVER-restriction (a false
-BLOCKED); the service's polygon check covers the other direction.
+8 neighbours keep-out, so no footprint can pass). The mask counts as applied when every
+keep-out cell in view reads lethal AND at least one hole does not.
+⚠️ EVIDENCE, NOT PROOF (Codex 12-23, counterexample in test_mask): I argued a stale costmap
+can show a non-lethal cell inside a lethal ring only at an OLD hole. False: in an old OPEN
+area, obstacles alone can build that ring (and fill every other new keep-out cell) while
+the old mask is still active. Rare, but the receiver cannot rule it out. Real proof needs
+the layer producing the final grid to report the generation it applied, bound to the same
+update (open item, a costmap-side change). Until then the generation is UNVERIFIED; the
+service's independent continuous polygon + footprint checks stay the guard against a route
+through an exclusion. Fewer than MARKER_N usable holes or no keep-out interior in view =
+no marker at all.
 """
 
 PAD_M = 0.15
