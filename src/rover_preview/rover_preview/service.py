@@ -19,8 +19,10 @@ ports must provide:
   alignment()      -> status dict from projection_node (state, reason, epoch, session_id,
                       origin_id, eph, stamp[utc s]) or None
   base_map()       -> (x, y, yaw) of the rover in map NOW, or None
-  set_mask(boundary_map, exclusions_map) -> True once the costmap has applied it
-  snapshot()       -> core.Grid (frozen copy of /preview/global_costmap/costmap)
+  set_mask(boundary_map, exclusions_map, (request_id, epoch, session_id))
+                   -> generation ID once the costmap has applied THAT mask, else None
+  snapshot(gen)    -> core.Grid (frozen copy of /preview/global_costmap/costmap) received
+                      after generation `gen` was applied, with a fresh stamp; else None
   plan(planner_id, start_xyyaw, goal_xyyaw) -> (poses | None, code)   code int or
                       'ACTION_REJECTED' | 'DEADLINE'
   now_utc()        -> float seconds
@@ -155,14 +157,17 @@ class PreviewService:
             return
 
         # -- costmap ------------------------------------------------------------
-        if not self.ports.set_mask(boundary, exclusions):
+        gen = self.ports.set_mask(boundary, exclusions, (rid, a['epoch'], a.get('session_id')))
+        if gen is None:
             yield self._ev(ctx, 'REJECTED', 'PLANNER_UNAVAILABLE', detail='exclusion mask not applied')
             return
-        snap = self.ports.snapshot()
+        snap = self.ports.snapshot(gen)
         if snap is None:
-            yield self._ev(ctx, 'REJECTED', 'PLANNER_UNAVAILABLE', detail='no costmap')
+            yield self._ev(ctx, 'REJECTED', 'PLANNER_UNAVAILABLE',
+                           detail=f"no fresh costmap ({getattr(self.ports, 'last_snapshot_error', None)})")
             return
-        ctx['snapshot_id'] = snap.snapshot_id
+        # cells (Grid.snapshot_id) AND the mask generation (request, epoch, polygons)
+        ctx['snapshot_id'] = f'{snap.snapshot_id}-{gen[:8]}'
         sr, sc = core.start_precheck(snap, *start)
         if sr != 'OK':
             yield self._ev(ctx, 'REJECTED', sr, nav2_code=sc, source='PRECHECK')
@@ -214,7 +219,7 @@ class PreviewService:
             yield self._ev(ctx, 'BLOCKED', 'FOOTPRINT_CONFLICT', source='VALIDATION',
                            detail=f'pose {k}: footprint touches {where}')
             return
-        fresh = self.ports.snapshot()
+        fresh = self.ports.snapshot(gen)
         if fresh is None or (fresh.origin_x, fresh.origin_y, fresh.resolution) != \
                 (snap.origin_x, snap.origin_y, snap.resolution) or core.sweep(fresh, path)['conflict'] is not None:
             yield self._ev(ctx, 'INVALIDATED', 'MAP_CHANGED')

@@ -60,12 +60,12 @@ class Ports:
     def base_map(self):
         return self.pose
 
-    def set_mask(self, b, e):
-        self.mask = (b, e)
-        return True
+    def set_mask(self, b, e, key):
+        self.mask, self.mask_key = (b, e), key
+        return 'gen-' + str(key[0])
 
-    def snapshot(self):
-        return self.g
+    def snapshot(self, gen):
+        return self.g if gen == 'gen-' + str(self.mask_key[0]) else None
 
     def plan(self, pid, start, goal):
         self.calls.append(pid)
@@ -324,3 +324,19 @@ def test_polygons_unit():
     assert polygons.ring_inside([(0.2, 0.2), (0.8, 0.2), (0.8, 0.8)], sq)
     assert not polygons.ring_inside([(0, 0.2), (0.8, 0.2), (0.8, 0.8)], sq)     # touches
     assert polygons.rings_intersect(sq, [(1, 1), (2, 1), (2, 2)])                # corner touch
+
+
+def test_mask_bound_to_request_epoch_and_session():
+    """Planner review item 2: the mask generation carries request + epoch + session, and the
+    snapshot is only taken for THAT generation; the snapshot_id names both."""
+    p = Ports()
+    ev = run(p, req(rid='m1'))[-1]
+    assert p.mask_key == ('m1', 3, 's1')
+    cells, gen = ev['snapshot_id'].split('-', 1)
+    assert cells == p.g.snapshot_id and gen == 'gen-m1'[:8]
+
+
+def test_no_snapshot_for_the_generation_rejects():
+    p = Ports()
+    p.snapshot = lambda gen: None
+    assert last(run(p, req())) == ('REJECTED', 'PLANNER_UNAVAILABLE')

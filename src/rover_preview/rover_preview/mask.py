@@ -12,10 +12,28 @@ cells, and only AT path poses, while the service's exact check (polygons, contin
 between poses) uses the TRUE polygons -- the pad keeps the two from disagreeing at the
 edge. (12-22: an exclusion clip in the e2e fixture was first blamed on a missing pad; the
 real cause was a stale-mask check in ros_ports.py. With that fixed, 0.15 passes.)
+
+GENERATION MARKER (Codex planner review 12-22, item 2): a probe that a mask's keep-out
+cells read lethal cannot tell THIS mask from an older, stricter one (A -> B with B inside
+A, or A -> empty: every new keep-out cell is already lethal). Each mask therefore punches
+MARKER_N single-cell HOLES (-1), chosen from its generation ID, deep inside keep-out (all
+8 neighbours keep-out, so no footprint can pass). The costmap has applied THIS mask when
+every keep-out cell reads lethal AND at least one hole does not. Why one is enough: a
+stale costmap = an older mask + obstacles, and obstacles only ADD lethal cells. A
+non-lethal cell whose 8 neighbours read lethal there can only be one of the OLDER mask's
+holes -- and holes are never placed where the costmap shows such a pattern now. So a
+stale costmap shows every new hole lethal. Real obstacles (a wall outside the boundary)
+can cover up to MARKER_N - 1 holes; all of them covered => never confirmed => the
+request fails closed (PLANNER_UNAVAILABLE), never a wrong preview. No keep-out interior in view => no
+marker: the keep-out check alone, whose only failure is OVER-restriction (a false
+BLOCKED); the service's polygon check covers the other direction.
 """
 
 PAD_M = 0.15
+MARKER_N = 6
 
+import hashlib
+import json
 import math
 
 from . import polygons
@@ -75,3 +93,62 @@ def probe_cells(data, origin_x, origin_y, resolution, width, max_n=20):
     step = max(1, len(idx) // max_n)
     return [(origin_x + (k % width + 0.5) * resolution, origin_y + (k // width + 0.5) * resolution)
             for k in idx[::step][:max_n]]
+
+
+def generation_id(request_id, epoch, session_id, boundary, exclusions):
+    """Stable ID of one mask: request + alignment epoch/session + the polygons themselves."""
+    blob = json.dumps([request_id, epoch, session_id,
+                       [[round(c, 4) for c in p] for p in boundary],
+                       [[[round(c, 4) for c in p] for p in r] for r in exclusions]])
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def add_marker(data, width, height, gen_id, usable=lambda i, j: True, n=MARKER_N):
+    """-> (new data, holes [(i, j)]). Holes are keep-out cells whose 8 neighbours are all
+    keep-out, at least 3 cells apart, picked in an order fixed by gen_id; usable(i, j)
+    can veto a cell (outside the costmap, or lethal there already). ([], unchanged data)
+    if fewer than n qualify: then there is no marker."""
+    def ko(i, j):
+        return 0 <= i < width and 0 <= j < height and data[j * width + i] == KEEP_OUT
+    cand = [(i, j) for j in range(1, height - 1) for i in range(1, width - 1)
+            if ko(i, j) and all(ko(i + di, j + dj) for di in (-1, 0, 1) for dj in (-1, 0, 1))]
+    cand.sort(key=lambda c: hashlib.sha256(f'{gen_id}:{c[0]}:{c[1]}'.encode()).digest())
+    holes = []
+    for i, j in cand:
+        if all(max(abs(i - a), abs(j - b)) >= 3 for a, b in holes) and usable(i, j):
+            holes.append((i, j))
+            if len(holes) == n:
+                break
+    if len(holes) < n:
+        return list(data), []
+    out = list(data)
+    for i, j in holes:
+        out[j * width + i] = NO_OPINION
+    return out, holes
+
+
+def looks_like_hole(grid, x, y):
+    """Is the cell at (x, y) non-lethal with all 8 neighbours lethal in `grid` -- possibly an
+    older mask's marker hole? Such a cell must never become a new hole (see above)."""
+    r = grid.resolution
+    v = grid.value_at(x, y)
+    if v is None or v == 100:
+        return False
+    return all(grid.value_at(x + di * r, y + dj * r) == 100
+               for di in (-1, 0, 1) for dj in (-1, 0, 1) if di or dj)
+
+
+def applied(grid, origin_x, origin_y, resolution, width, data, holes):
+    """Has `grid` (core.Grid, the costmap) applied THIS mask? Every keep-out cell inside the
+    costmap reads 100 and, if there is a marker, at least one hole reads something else."""
+    for k, v in enumerate(data):
+        if v != KEEP_OUT:
+            continue
+        val = grid.value_at(origin_x + (k % width + 0.5) * resolution,
+                            origin_y + (k // width + 0.5) * resolution)
+        if val is not None and val != 100:
+            return False
+    if not holes:
+        return True
+    return any(grid.value_at(origin_x + (i + 0.5) * resolution, origin_y + (j + 0.5) * resolution)
+               not in (None, 100) for i, j in holes)

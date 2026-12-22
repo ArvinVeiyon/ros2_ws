@@ -17,6 +17,7 @@ the REAL projection node -- nav2_preview.launch.py runs WITHOUT fixture_map_tf.
                                        route ends within 0.30 m of the pin, verified = []
   E2 goal inside the wall           -> REJECTED GOAL_OCCUPIED 206 PRECHECK
   E3 exclusion across the E1 route  -> mask reaches the costmap; PARTIAL; no route point inside it
+  E3b same goal, exclusion removed  -> PARTIAL, route crosses the old exclusion again (A -> empty)
   E4 goal in the wall's shadow      -> PARTIAL/UNKNOWN_COVERAGE
   E5 goal outside the boundary      -> REJECTED OUTSIDE_BOUNDARY
   E6 projection node stopped        -> REJECTED POSE_INVALID (no fresh alignment)
@@ -207,6 +208,14 @@ def main():
         inside = [p for p in pts if x0 <= p[0] <= x1 and y0 <= p[1] <= y1]
         check('E3 exclusion detour', evs[-1]['status'] == 'PARTIAL' and pts and not inside,
               fmt(evs) + f', {len(pts)} route points, {len(inside)} inside the exclusion')
+
+        # A -> empty (planner review item 2): same goal, exclusion REMOVED. The route must
+        # cross the old exclusion again -- the old mask must be replaced, not just "confirmed".
+        evs = ask('e3b', (2.8, 2.0))
+        pts = route_xy(evs[-1])
+        back = [p for p in pts if x0 <= p[0] <= x1 and y0 <= p[1] <= y1]
+        check('E3b exclusion removed (A -> empty)', evs[-1]['status'] == 'PARTIAL' and back,
+              fmt(evs) + f', {len(back)} route points inside the OLD exclusion (must be > 0)')
 
         evs = ask('e4', (4.5, 0.0))
         check('E4 shadow goal', evs[-1]['status'] == 'PARTIAL' and evs[-1]['reason'] == 'UNKNOWN_COVERAGE', fmt(evs))

@@ -31,6 +31,7 @@ from . import core, mask
 LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      history=HistoryPolicy.KEEP_LAST, depth=1)
 ALIGNMENT_RX_MAX_S = 2.0      # == service.ALIGNMENT_MAX_AGE_S; projection heartbeat is 1 Hz
+COSTMAP_MAX_AGE_S = 2.0       # costmap header stamp vs now (observation freshness)
 MASK_HALF_M = 13.0            # costmap window is 24 m; mask covers it with margin
 MASK_RES = 0.10               # == nav2_preview.yaml global_costmap resolution
 
@@ -58,6 +59,9 @@ class RosPorts:
         self.tfl = TransformListener(self.tf, node, spin_thread=False)
         self.client = ActionClient(node, ComputePathToPose, '/preview/compute_path_to_pose')
         self.mask_applied_after = None
+        self.mask_gen = None
+        self.last_mask_marker = None
+        self.last_snapshot_error = None
         self.last_pose_error = None
 
     # -- callbacks ------------------------------------------------------------------
@@ -127,12 +131,25 @@ class RosPorts:
         self.last_pose_error = res.get('err') if 'pose' not in res else None
         return res.get('pose')
 
-    def set_mask(self, boundary, exclusions):
+    def set_mask(self, boundary, exclusions, key):
+        """Publish the mask for `key` = (request_id, epoch, session_id) and wait until the
+        costmap has applied THIS generation (mask.py: GENERATION MARKER). -> generation ID,
+        or None (not applied in time / no pose)."""
         pose = self.base_map()
         if pose is None:
-            return False
+            return None
+        gen = mask.generation_id(*key, boundary, exclusions)
         ox, oy, w, h = mask.window_around(pose[0], pose[1], MASK_HALF_M, MASK_RES)
         data = mask.rasterize(boundary, exclusions, ox, oy, MASK_RES, w, h)
+        before = core.Grid.from_msg(self._grid_msg) if self._grid_msg is not None else None
+
+        def usable(i, j):
+            # inside the costmap, and not where an OLDER mask's hole may show (mask.py)
+            if before is None:
+                return False
+            x, y = ox + (i + 0.5) * MASK_RES, oy + (j + 0.5) * MASK_RES
+            return before.value_at(x, y) is not None and not mask.looks_like_hole(before, x, y)
+        data, holes = mask.add_marker(data, w, h, gen, usable)
         m = OccupancyGrid()
         m.header.frame_id = 'map'
         m.header.stamp = self.n.get_clock().now().to_msg()
@@ -140,38 +157,41 @@ class RosPorts:
         m.info.origin.position.x, m.info.origin.position.y = ox, oy
         m.info.origin.orientation.w = 1.0
         m.data = data
+        self.mask_gen = None
         t_pub = time.monotonic()
         self.mask_pub.publish(m)
-        # Probe cells INSIDE EACH EXCLUSION as well as the boundary ring. 2026-12-22: probes
-        # spread over the whole mask were almost all in the outside-boundary ring, which is
-        # identical in every request's mask -- the check passed on the PREVIOUS mask, so the
-        # planner and the snapshot ran without the new exclusion (caught downstream by the
-        # continuous polygon check, but misread as a Smac step-size problem).
-        big = [(ox - 1, oy - 1), (ox + w * MASK_RES + 1, oy - 1),
-               (ox + w * MASK_RES + 1, oy + h * MASK_RES + 1), (ox - 1, oy + h * MASK_RES + 1)]
-        probes = mask.probe_cells(data, ox, oy, MASK_RES, w, max_n=10)
-        for ex in exclusions:
-            only = mask.rasterize(big, [ex], ox, oy, MASK_RES, w, h, pad=0.0)
-            probes += mask.probe_cells(only, ox, oy, MASK_RES, w, max_n=10)
+        self.last_mask_marker = len(holes)
         seen = {'n': 0, 'rx': None}
 
         def applied():
+            # 2026-12-22: probes of a few keep-out cells passed on the PREVIOUS mask. Now:
+            # EVERY keep-out cell in view reads lethal, and this generation's holes do not.
             if self._grid_msg is None or self._grid_rx <= t_pub or self._grid_rx == seen['rx']:
                 return False
             seen['rx'] = self._grid_rx
-            g = core.Grid.from_msg(self._grid_msg)
-            vals = [g.value_at(x, y) for x, y in probes]
-            inside = [v for v in vals if v is not None]       # probes outside the window don't count
-            seen['n'] = seen['n'] + 1 if all(v == 100 for v in inside) else 0
+            ok = mask.applied(core.Grid.from_msg(self._grid_msg), ox, oy, MASK_RES, w, data, holes)
+            seen['n'] = seen['n'] + 1 if ok else 0
             return seen['n'] >= 2                             # two consecutive costmaps agree
         ok = self.spin_until(applied, self.mask_timeout_s)
+        self.n.get_logger().info(f'mask {gen}: marker {len(holes)} holes '
+                                 f'({"generation-proof" if holes else "NO marker: keep-out check only"}), '
+                                 f'{"applied" if ok else "NOT applied"} after {time.monotonic() - t_pub:.1f} s')
         self.mask_applied_after = t_pub if ok else None
-        return ok
+        self.mask_gen = gen if ok else None
+        return self.mask_gen
 
-    def snapshot(self):
+    def snapshot(self, gen):
+        """The latest costmap, only if it was received after generation `gen` was confirmed
+        applied and its own stamp is fresh (observation freshness, separate from the mask)."""
         self.spin_for(0.05)
-        if self._grid_msg is None or self.mask_applied_after is None or self._grid_rx <= self.mask_applied_after:
+        if gen is None or gen != self.mask_gen or self._grid_msg is None or \
+                self.mask_applied_after is None or self._grid_rx <= self.mask_applied_after:
             return None
+        age = (self.n.get_clock().now() - Time.from_msg(self._grid_msg.header.stamp)).nanoseconds * 1e-9
+        if not -COSTMAP_MAX_AGE_S <= age <= COSTMAP_MAX_AGE_S:
+            self.last_snapshot_error = f'costmap stamp {age:+.1f} s old'
+            return None
+        self.last_snapshot_error = None
         return core.Grid.from_msg(self._grid_msg)
 
     def plan(self, planner_id, start, goal):
