@@ -1,0 +1,8 @@
+<library path="rover_preview_layers">
+  <class type="rover_preview_layers::GenerationMaskLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Route-preview exclusion mask (max-combine, lethal) that records the mask generation it applied.</description>
+  </class>
+  <class type="rover_preview_layers::CertifyLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Last layer: publishes the final grid of each update with the mask generation applied in it.</description>
+  </class>
+</library>

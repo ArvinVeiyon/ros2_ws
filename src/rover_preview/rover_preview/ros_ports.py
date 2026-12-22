@@ -3,10 +3,11 @@
   alignment()  <- /preview/alignment            (projection_node, latched JSON, 1 Hz)
   base_map()   <- TF map -> base_link           (map->odom: projection_node on Terra;
                                                  odom->base_link: rover-odometry on Terra)
-  set_mask()   -> /preview/exclusion_mask       (latched OccupancyGrid, -1/100 only) and
-                  WAITS until /preview/global_costmap/costmap (ROZ-NAV2) shows the probe
-                  cells as 100 in a costmap NEWER than the mask
-  snapshot()   <- the latest costmap received AFTER the mask was applied
+  set_mask()   -> /preview/exclusion_mask       (latched rover_preview_msgs/ExclusionMask:
+                  OccupancyGrid -1/100 only + its generation) and WAITS until
+                  /preview/certified_costmap (rover_preview_layers/CertifyLayer, ROZ-NAV2)
+                  reports an update that WROTE that generation (and shows its keep-out)
+  snapshot(gen) <- the latest CERTIFIED update that wrote generation gen (stamp fresh)
   plan()       -> action /preview/compute_path_to_pose on ROZ-NAV2, explicit planner_id,
                   use_start, hard DEADLINE (then cancel)
 All calls spin the given node; nothing here publishes anything a vehicle could act on.
@@ -19,7 +20,7 @@ import time
 import rclpy
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import ComputePathToPose
-from nav_msgs.msg import OccupancyGrid
+from rover_preview_msgs.msg import CertifiedCostmap, ExclusionMask
 from rclpy.action import ActionClient
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
@@ -27,6 +28,7 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 from . import core, mask
+from .certified import CertifiedTracker
 
 LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      history=HistoryPolicy.KEEP_LAST, depth=1)
@@ -50,17 +52,19 @@ class RosPorts:
         self.plan_deadline_s, self.mask_timeout_s = plan_deadline_s, mask_timeout_s
         self._align = None
         self._align_rx = None
-        self._grid_msg = None
-        self._grid_rx = None
+        self._cert = CertifiedTracker()
         node.create_subscription(String, '/preview/alignment', self._on_align, LATCHED)
-        node.create_subscription(OccupancyGrid, '/preview/global_costmap/costmap', self._on_grid, LATCHED)
-        self.mask_pub = node.create_publisher(OccupancyGrid, '/preview/exclusion_mask', LATCHED)
+        # VOLATILE like the publisher: an old update must never be replayed to us.
+        node.create_subscription(CertifiedCostmap, '/preview/certified_costmap', self._on_cert,
+                                 QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                                            durability=DurabilityPolicy.VOLATILE,
+                                            history=HistoryPolicy.KEEP_LAST, depth=2))
+        self.mask_pub = node.create_publisher(ExclusionMask, '/preview/exclusion_mask', LATCHED)
         self.tf = Buffer()
         self.tfl = TransformListener(self.tf, node, spin_thread=False)
         self.client = ActionClient(node, ComputePathToPose, '/preview/compute_path_to_pose')
-        self.mask_applied_after = None
         self.mask_gen = None
-        self.last_mask_marker = None
+        self.mask_key = None
         self.last_snapshot_error = None
         self.last_pose_error = None
 
@@ -74,8 +78,8 @@ class RosPorts:
         self._align = a if isinstance(a, dict) else None
         self._align_rx = time.monotonic()
 
-    def _on_grid(self, m):
-        self._grid_msg, self._grid_rx = m, time.monotonic()
+    def _on_cert(self, m):
+        self._cert.accept(m)          # drops replays (certified.py)
 
     def spin_for(self, s):
         t0 = time.monotonic()
@@ -95,7 +99,7 @@ class RosPorts:
         ARRIVED (DDS discovery of a fresh process can exceed a fixed 1.5 s on a loaded Pi --
         e2e fixture 12-22: once no alignment status, once no base_link TF). Bounded; a missing
         input is then rejected by the service with its own detail. Returns True if all came."""
-        return self.spin_until(lambda: self._align is not None and self._grid_msg is not None
+        return self.spin_until(lambda: self._align is not None and self._cert.latest is not None
                                and self.tf.can_transform('map', 'base_link', Time()), timeout)
 
     # -- ports ----------------------------------------------------------------------
@@ -132,67 +136,58 @@ class RosPorts:
         return res.get('pose')
 
     def set_mask(self, boundary, exclusions, key):
-        """Publish the mask for `key` = (request_id, epoch, session_id) and wait until the
-        costmap has applied THIS generation (mask.py: GENERATION MARKER). -> generation ID,
-        or None (not applied in time / no pose)."""
+        """Publish the mask for `key` = (request_id, epoch, session_id) and wait until a
+        CERTIFIED costmap update reports that it wrote this generation (and every keep-out
+        cell in view reads lethal in that same update). -> generation ID, or None."""
         pose = self.base_map()
         if pose is None:
             return None
-        gen = mask.generation_id(*key, boundary, exclusions)
+        rid, epoch, session = key
+        gen = mask.generation_id(rid, epoch, session, boundary, exclusions)
         ox, oy, w, h = mask.window_around(pose[0], pose[1], MASK_HALF_M, MASK_RES)
         data = mask.rasterize(boundary, exclusions, ox, oy, MASK_RES, w, h)
-        before = core.Grid.from_msg(self._grid_msg) if self._grid_msg is not None else None
-
-        def usable(i, j):
-            # inside the costmap, and not where an OLDER mask's hole may show (mask.py)
-            if before is None:
-                return False
-            x, y = ox + (i + 0.5) * MASK_RES, oy + (j + 0.5) * MASK_RES
-            return before.value_at(x, y) is not None and not mask.looks_like_hole(before, x, y)
-        data, holes = mask.add_marker(data, w, h, gen, usable)
-        m = OccupancyGrid()
+        m = ExclusionMask()
         m.header.frame_id = 'map'
         m.header.stamp = self.n.get_clock().now().to_msg()
-        m.info.resolution, m.info.width, m.info.height = MASK_RES, w, h
-        m.info.origin.position.x, m.info.origin.position.y = ox, oy
-        m.info.origin.orientation.w = 1.0
-        m.data = data
-        self.mask_gen = None
+        m.generation, m.request_id, m.session_id = gen, str(rid), str(session or '')
+        m.epoch = int(epoch)
+        m.grid.header = m.header
+        m.grid.info.resolution, m.grid.info.width, m.grid.info.height = MASK_RES, w, h
+        m.grid.info.origin.position.x, m.grid.info.origin.position.y = ox, oy
+        m.grid.info.origin.orientation.w = 1.0
+        m.grid.data = data
+        self.mask_gen, self.mask_key = None, (str(rid), int(epoch), str(session or ''))
         t_pub = time.monotonic()
         self.mask_pub.publish(m)
-        self.last_mask_marker = len(holes)
-        seen = {'n': 0, 'rx': None}
 
         def applied():
-            # 2026-12-22: probes of a few keep-out cells passed on the PREVIOUS mask. Now:
-            # EVERY keep-out cell in view reads lethal, and this generation's holes do not.
-            if self._grid_msg is None or self._grid_rx <= t_pub or self._grid_rx == seen['rx']:
-                return False
-            seen['rx'] = self._grid_rx
-            ok = mask.applied(core.Grid.from_msg(self._grid_msg), ox, oy, MASK_RES, w, data, holes)
-            seen['n'] = seen['n'] + 1 if ok else 0
-            return seen['n'] >= 2                             # two consecutive costmaps agree
+            c = self._cert.latest
+            return CertifiedTracker.is_ours(c, gen, self.mask_key) and \
+                mask.applied(core.Grid.from_msg(c.grid), ox, oy, MASK_RES, w, data)
         ok = self.spin_until(applied, self.mask_timeout_s)
-        self.n.get_logger().info(f'mask {gen}: marker {len(holes)} holes '
-                                 f'({"marker evidence" if holes else "NO marker: keep-out check only"}; generation UNVERIFIED), '
-                                 f'{"applied" if ok else "NOT applied"} after {time.monotonic() - t_pub:.1f} s')
-        self.mask_applied_after = t_pub if ok else None
+        c = self._cert.latest
+        self.n.get_logger().info(
+            f'mask {gen}: {"CERTIFIED applied" if ok else "NOT certified"} after '
+            f'{time.monotonic() - t_pub:.1f} s'
+            + (f' (costmap {c.instance} seq {c.seq})' if ok else
+               f' (latest certified update: {c.generation or "no mask"!r})' if c else ' (no certified costmap)'))
         self.mask_gen = gen if ok else None
         return self.mask_gen
 
     def snapshot(self, gen):
-        """The latest costmap, only if it was received after generation `gen` was confirmed
-        applied and its own stamp is fresh (observation freshness, separate from the mask)."""
+        """The latest certified update, only if it wrote generation `gen` (identity checked
+        on EVERY snapshot, Codex 12-23) and its own stamp is fresh."""
         self.spin_for(0.05)
-        if gen is None or gen != self.mask_gen or self._grid_msg is None or \
-                self.mask_applied_after is None or self._grid_rx <= self.mask_applied_after:
+        c = self._cert.latest
+        if gen is None or gen != self.mask_gen or not CertifiedTracker.is_ours(c, gen, self.mask_key):
+            self.last_snapshot_error = 'no certified update for this mask generation'
             return None
-        age = (self.n.get_clock().now() - Time.from_msg(self._grid_msg.header.stamp)).nanoseconds * 1e-9
+        age = (self.n.get_clock().now() - Time.from_msg(c.header.stamp)).nanoseconds * 1e-9
         if not -COSTMAP_MAX_AGE_S <= age <= COSTMAP_MAX_AGE_S:
-            self.last_snapshot_error = f'costmap stamp {age:+.1f} s old'
+            self.last_snapshot_error = f'certified costmap stamp {age:+.1f} s old'
             return None
         self.last_snapshot_error = None
-        return core.Grid.from_msg(self._grid_msg)
+        return core.Grid.from_msg(c.grid)
 
     def plan(self, planner_id, start, goal):
         if not self.client.wait_for_server(timeout_sec=2.0):

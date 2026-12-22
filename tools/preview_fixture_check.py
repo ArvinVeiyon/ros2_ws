@@ -35,6 +35,7 @@ the service will import. No terrain layer exists, so nothing can be READY.
   E  keepout strip across the A2 line -> strict still succeeds, swept path never enters it
   E2 goal inside the keepout          -> REJECTED GOAL_OCCUPIED 206 (PRECHECK), 0 planner calls
   U  after the mask loads, never-seen cells are STILL unknown (-1), not free
+  K  same update: the certified costmap carries the keepout's generation + shows its cells
   S  exclusion over the rover itself   -> REJECTED START_OCCUPIED 205 (PRECHECK), 0 planner calls
      (per-Nav2-error-code mapping is tested against the real service, step 3 -- not here)
   Z  isolation                        -> no /cmd_vel or /fmu/in/* publishers, no execution
@@ -52,6 +53,7 @@ import rclpy
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav2_msgs.action import ComputePathToPose
 from nav_msgs.msg import OccupancyGrid
+from rover_preview_msgs.msg import CertifiedCostmap, ExclusionMask
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -99,10 +101,14 @@ class Fixture(Node):
         ])
         self.scan_pub = self.create_publisher(LaserScan, '/scan_lidar', 10)
         self.create_timer(0.1, self.publish_scan)
-        self.mask_pub = self.create_publisher(OccupancyGrid, '/preview/exclusion_mask', latched())
+        self.mask_pub = self.create_publisher(ExclusionMask, '/preview/exclusion_mask', latched())
         self.grid = None
         self.create_subscription(OccupancyGrid, '/preview/global_costmap/costmap',
                                  self.on_grid, latched())
+        self.cert = None
+        self.create_subscription(CertifiedCostmap, '/preview/certified_costmap',
+                                 lambda m: setattr(self, 'cert', m), 2)
+        self.mask_n = 0
         self.client = ActionClient(self, ComputePathToPose, '/preview/compute_path_to_pose')
         self.planner_calls = 0
 
@@ -135,9 +141,13 @@ class Fixture(Node):
         over UNKNOWN costmap cells turned never-seen ground into 'free' and the strict
         planner went through it. -1 = the exclusion layer skips the cell."""
         res, w, h, ox, oy = 0.05, 480, 480, -12.0, -12.0
-        m = OccupancyGrid()
-        m.header.frame_id = 'map'
-        m.header.stamp = self.get_clock().now().to_msg()
+        self.mask_n += 1
+        e = ExclusionMask()
+        e.header.frame_id = 'map'
+        e.header.stamp = self.get_clock().now().to_msg()
+        e.generation, e.request_id, e.epoch, e.session_id = f'fixture{self.mask_n}', f'r{self.mask_n}', 1, 'fx'
+        m = e.grid
+        m.header = e.header
         m.info.resolution, m.info.width, m.info.height = res, w, h
         m.info.origin.position.x, m.info.origin.position.y = ox, oy
         m.info.origin.orientation.w = 1.0
@@ -153,7 +163,8 @@ class Fixture(Node):
                     if x0 <= cx <= x1:
                         data[j * w + i] = 100
         m.data = data
-        self.mask_pub.publish(m)
+        self.mask_pub.publish(e)
+        return e.generation
 
     def on_grid(self, msg):
         self.grid = msg
@@ -318,10 +329,19 @@ def main():
     r = n.preview(0.0, 2.0)
     check('D  lateral goal', r['status'] == 'PARTIAL' and not r.get('fails'), summary(r))
 
-    n.publish_keepout(KEEPOUT)
+    gen = n.publish_keepout(KEEPOUT)
     kx, ky = (KEEPOUT[0] + KEEPOUT[2]) / 2, (KEEPOUT[1] + KEEPOUT[3]) / 2
     applied = spin_until(lambda: grid_val(kx, ky) == 100, 20)
     print(f'keepout applied: {applied} (cell ({kx:.2f},{ky:.2f}) = {grid_val(kx, ky)})', flush=True)
+    # CertifyLayer: the final grid of an update arrives WITH the generation written in it.
+    seq0 = n.cert.seq if n.cert else 0
+    certified = spin_until(lambda: n.cert is not None and n.cert.generation == gen and n.cert.seq > seq0, 10)
+    cg = core.Grid.from_msg(n.cert.grid) if n.cert else None
+    check('K  certified generation', certified and cg.value_at(kx, ky) == 100 and n.cert.request_id == 'r2'
+          and cg.value_at(9.0, 0.0) == -1,
+          f"latest certified: generation {n.cert.generation if n.cert else None!r} (want {gen}), "
+          f"seq {n.cert.seq if n.cert else None}, keepout cell {cg.value_at(kx, ky) if cg else None}, "
+          f"(9,0) {cg.value_at(9.0, 0.0) if cg else None}")
     check('U  unknown survives the mask', grid_val(9.0, 0.0) == -1 and grid_val(4.5, 0.0) == -1,
           f'(9,0) = {grid_val(9.0, 0.0)}, shadow (4.5,0) = {grid_val(4.5, 0.0)} (must stay -1)')
     r = n.preview(*A2_GOAL)

@@ -160,7 +160,7 @@ preview:
         # Same body as every other config: 0.730 x 0.450 m about base_link.
         footprint: "[[0.345, 0.225], [0.345, -0.225], [-0.385, -0.225], [-0.385, 0.225]]"
         track_unknown_space: true     # <- the point of this file, see header (1)
-        plugins: ["exclusion_layer", "obstacle_layer", "inflation_layer"]
+        plugins: ["exclusion_layer", "obstacle_layer", "inflation_layer", "certify_layer"]
         # Boundary + exclusion polygons from QGC => HARD obstacles, INFLATED like
         # walls. The preview service rasterises them into a mask (OccupancyGrid,
         # frame map, latched on /preview/exclusion_mask): 100 = keep out,
@@ -169,18 +169,17 @@ preview:
         # v2 first used nav2 KeepoutFilter: filters run AFTER inflation, so the
         # planner grazed the edge within one cell and the swept-footprint check
         # rejected the route (fixture E, 2026-12-21).
-        # use_maximum: true => max-combine and SKIP -1 cells. ⛔ The mask must
-        # never be 0 outside the exclusions: a 0 written over unknown turns
-        # never-seen ground into "free" (seen with KeepoutFilter, 2026-12-21).
+        # Max-combine and SKIP -1 cells. ⛔ The mask must never be 0 outside the
+        # exclusions: a 0 written over unknown turns never-seen ground into "free"
+        # (seen with KeepoutFilter, 2026-12-21).
+        # 2026-12-23: was nav2_costmap_2d::StaticLayer (use_maximum, trinary, threshold
+        # 100). Now our GenerationMaskLayer: same combine rule, but the mask message
+        # carries its generation and the layer records which one it wrote (Codex review:
+        # the consumer could not tell THIS mask from an older one).
         exclusion_layer:
-          plugin: "nav2_costmap_2d::StaticLayer"
+          plugin: "rover_preview_layers::GenerationMaskLayer"
           enabled: True
-          map_topic: "/preview/exclusion_mask"
-          map_subscribe_transient_local: True
-          subscribe_to_updates: False
-          use_maximum: True
-          trinary_costmap: True
-          lethal_cost_threshold: 100
+          mask_topic: "/preview/exclusion_mask"
 
         obstacle_layer:
           plugin: "nav2_costmap_2d::ObstacleLayer"
@@ -226,5 +225,14 @@ preview:
           # >= circumscribed radius (0.446 m), which Smac needs for its fast
           # footprint check. Same value as the armed config.
           inflation_radius: 0.55
+
+        # LAST, after inflation (no costmap filters here, so the master grid is final):
+        # publishes each update's grid WITH the mask generation written in that same
+        # update, a sequence number and an instance id -> /preview/certified_costmap.
+        # The preview service trusts only this stream (rover_preview ros_ports.py).
+        certify_layer:
+          plugin: "rover_preview_layers::CertifyLayer"
+          enabled: True
+          topic: "/preview/certified_costmap"
 
         always_send_full_costmap: True
