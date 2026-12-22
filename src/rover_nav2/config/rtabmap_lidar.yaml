@@ -1,0 +1,44 @@
+# D500 LIDAR OVERLAY for RTAB-Map - load AFTER rtabmap_mapping.yaml (or the localization file):
+#   --params-file rtabmap_mapping.yaml --params-file rtabmap_lidar.yaml   (later file wins)
+#
+# Why: the operator chose a FRESH map that includes the 360 deg D500 scan (12-22/23), so RTAB-Map
+# can verify relocalization by ICP as well as by image features. (12-23 correction: visual
+# localization on house_map_v4 is NOT 0/24 - accepted closures are simply not logged; /info shows
+# ~94 % accepted. See indoor_mapping_slam §18. The open problem there is accuracy, not acceptance.)
+#
+# Input: /scan_lidar (self-filtered, frame lidar_link, ~8 Hz). Remap scan:=/scan_lidar.
+# Untested on real data until the mapping bag exists - every value below is a starting point
+# from RTAB-Map's 2D-lidar setups, to be measured on that bag.
+
+rtabmap:
+  ros__parameters:
+    subscribe_scan: true
+
+    # --- registration: ICP on the scan, not image features --------------------
+    Reg/Strategy: "1"                    # 0 = visual (what fails), 1 = ICP
+    # ICP has no visual estimate to start from: start loop closures from identity, i.e.
+    # assume the rover is near the retrieved keyframe. Retrieval already gets the place right.
+    RGBD/LoopClosureIdentityGuess: "true"
+    RGBD/NeighborLinkRefining: "true"    # refine each wheel-odom link with ICP (better map)
+    RGBD/ProximityPathMaxNeighbors: "10" # one-to-many scan proximity closures
+
+    # --- ICP (libpointmatcher: this build has it, CCCoreLib not) --------------
+    Icp/Strategy: "1"
+    Icp/PointToPlane: "true"
+    Icp/PointToPlaneK: "20"
+    Mem/LaserScanNormalK: "20"           # 2D scans carry no normals; point-to-plane needs them
+    Icp/VoxelSize: "0.05"
+    Icp/Iterations: "10"
+    Icp/Epsilon: "0.001"
+    Icp/MaxCorrespondenceDistance: "0.1"
+    Icp/OutlierRatio: "0.7"
+    Icp/CorrespondenceRatio: "0.2"
+    # Default 0.2 m would REJECT every relocalization correction larger than 20 cm. A rover
+    # restarted off its last pose needs metres. Bounded by what the retrieved keyframe allows.
+    Icp/MaxTranslation: "2.0"
+    Icp/RangeMax: "0"                    # D500: mark 5 m / raytrace 6 m elsewhere; keep all here
+
+    # The occupancy grid stays from DEPTH - that grid was measured and tape-verified;
+    # switching its source is a separate, deliberate change. ⚠️ MUST be set here: with
+    # subscribe_scan on, RTAB-Map silently switches Grid/Sensor to 0 (laser) - seen 12-23.
+    Grid/Sensor: "1"

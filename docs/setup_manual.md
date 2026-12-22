@@ -761,6 +761,37 @@ ros2 bag record -o ~/map_run_$(date +%Y%m%d_%H%M%S) \
 ⛔ **Also record `/fmu/out/esc_status`** — without it odometry can only be rescaled after the fact,
 never recomputed. (Learned the hard way; not yet in the command above by default.)
 
+## E1b. Mapping bag WITH THE D500 LIDAR (2026-12-23) — operator drives, Claude records
+
+Why (operator decision 12-22/23: a FRESH map, with the lidar): `house_map_v4.db` holds no scans —
+it predates the D500 — so it cannot use the 360° scan for ICP verification (`rtabmap_lidar.yaml`).
+⚠️ Corrected 12-23: visual localization on v4 is NOT dead. The long-standing "0 accepted" came from
+counting only the WARN-logged rejections (accepted closures are not logged); RTAB-Map's own `/info`
+shows 508/541 frames accepted on the map's own bag, accurate to ~5 mm at first, then an unexplained
+steady 0.4–1 m offset. Judge any map ONLY with `tools/reloc_check.sh`. Memory `indoor_mapping_slam` §18.
+
+Camera and D500 live on **ROZ-NAV2**, so the bag is recorded THERE (35 GB free on 12-23):
+```bash
+# on ROZ-NAV2, after an explicit GO from the operator (memory: notify_before_recording)
+~/ros2_ws/tools/field_record.sh start map_house --images   # colour JPEG + raw depth + /scan_lidar
+~/ros2_ws/tools/field_record.sh status                     # every MUST topic OK, size growing
+~/ros2_ws/tools/field_record.sh stop
+```
+- **~1 GB/min** (raw colour would be ~2 GB/min) ⇒ keep the drive **≤ 15 min**.
+- **Drive in Manual, by RC, kill switch = ch12.** Slow (≲ 0.3 m/s) and smooth — motion blur is what
+  starves the features. Turn on gentle arcs rather than skid turns.
+- In each room: a slow lap along the walls, a 2 s pause facing each wall.
+- **End where you started**, facing the same way: that closes the loop.
+- Then a **separate short bag** (`start reloc_test --images`, 2–3 min) starting from a DIFFERENT spot
+  and heading. ⛔ The mapping bag itself is not an honest relocalization test (§17-18).
+
+Offline afterwards (domain 42, nothing on the rover moves):
+```bash
+tools/lidar_map_build.sh <map bag dir> ~/rover_data/maps/house_map_v6.db     # replays at 0.3x
+tools/reloc_check.sh ~/rover_data/maps/house_map_v6.db <reloc_test bag dir>   # counts ACCEPTED
+```
+`reloc_check.sh` counts acceptances from RTAB-Map's own `/info`, never from `map→odom` moving.
+
 ## E2. Replay-mapping
 
 ```bash

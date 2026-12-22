@@ -10,6 +10,11 @@
 #
 # Runs on ROZ-NAV2 (10.10.10.11): camera, scan and Nav2 live there, 35 GB free.
 #   tools/field_record.sh start [label]   # e.g. start pivots_outdoor
+#   tools/field_record.sh start [label] --images
+#                                          # + camera colour (JPEG) + depth (raw) + infos: a
+#                                          #   MAPPING bag for offline RTAB-Map (~1 GB/min; raw
+#                                          #   colour would be ~2 GB/min). Used for the 12-23
+#                                          #   lidar map (indoor_mapping_slam §18).
 #   tools/field_record.sh status          # running? size? per-topic live check
 #   tools/field_record.sh stop
 # Output: ~/rover_data/field/<YYYYmmdd_HHMMSS>_<label>/  (mcap) + meta.txt
@@ -27,7 +32,7 @@ DIRF="$ROOT/.recorder.dir"
 
 TOPICS=(
   # companion / Nav2 side
-  /scan /scan_3d /odom /tf /tf_static /cmd_vel /cmd_vel_nav /rosout
+  /scan /scan_3d /scan_lidar /odom /tf /tf_static /cmd_vel /cmd_vel_nav /rosout
   /camera/accel/sample /camera/gyro/sample /camera/device_status
   # PX4 side (for aligning with the ULog and for runs where no ULog is pulled)
   /fmu/out/vehicle_status_v1 /fmu/out/manual_control_setpoint /fmu/out/input_rc
@@ -41,6 +46,8 @@ TOPICS=(
 
 # Topics that MUST be flowing for the evidence to mean anything.
 MUST=(/scan /odom /camera/accel/sample /fmu/out/esc_status /fmu/out/vehicle_status_v1 /fmu/out/manual_control_setpoint)
+IMAGE_TOPICS=(/camera/color/image_raw/compressed /camera/color/camera_info
+              /camera/depth/image_raw /camera/depth/camera_info)
 
 running() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
 
@@ -77,6 +84,11 @@ case "${1:-}" in
   start)
     if running; then echo "already recording -> $(cat "$DIRF")"; exit 1; fi
     label="${2:-run}"
+    if [ "${3:-}" = "--images" ]; then
+      TOPICS+=("${IMAGE_TOPICS[@]}")
+      MUST+=(/camera/color/image_raw/compressed /camera/depth/image_raw /scan_lidar)
+      echo "images ON: ~1 GB/min, $(df -h --output=avail "$HOME" | tail -1 | tr -d ' ') free"
+    fi
     out="$ROOT/$(date +%Y%m%d_%H%M%S)_${label}"
     mkdir -p "$ROOT"
     echo "live check (4 s):"
@@ -85,7 +97,7 @@ case "${1:-}" in
     echo $! >"$PIDF"; echo "$out" >"$DIRF"
     sleep 3
     {
-      echo "started $(date -Is)  label=$label  host=$(hostname)"
+      echo "started $(date -Is)  label=$label  host=$(hostname)  images=${3:-no}"
       echo "ros2_ws $(git -C "$HOME/ros2_ws" log -1 --format='%h %s')"
       echo "camera TF: $(pgrep -af '[s]tatic_transform_publisher' | grep -o -- '--x.*camera_link')"
       echo "uptime: $(cut -d' ' -f1 /proc/uptime) s"
