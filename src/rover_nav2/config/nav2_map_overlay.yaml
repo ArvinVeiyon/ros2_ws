@@ -1,0 +1,46 @@
+# MAP-FRAME OVERLAY for nav2_forward_flat.yaml (2026-12-24, desk step 1 of the unified AutoNav design).
+# Load AFTER the flat file (later file wins):
+#   ros2 launch rover_nav2 nav2_map_nav.launch.py map:=<map>.yaml
+#
+# What changes vs flat, and ONLY this: the global costmap, bt_navigator and behavior_server move from
+# `odom` to `map`, and the global costmap gets a static layer from map_server (the map-get export of a
+# saved map). Controller, speeds, footprint, inflation, smoother and the recovery-free tree all stay in
+# nav2_forward_flat.yaml, so there is ONE source of truth for how the rover drives.
+# Needs map->odom from RTAB-Map localization (rtabmap_localization.yaml). ⚠️ Desk-tested only; NOT
+# deployed to the rover-nav2 service, which still runs flat (odom frame).
+#
+# Missions are NOT navigate_through_poses: the stock through-poses tree calls Spin and BackUp, which this
+# rover removed on purpose (no pivots from rest, no rear sensing). rover_nav_manager runs a mission as
+# a sequence of navigate_to_pose goals with timed waits in between.
+
+bt_navigator:
+  ros__parameters:
+    global_frame: map
+
+behavior_server:
+  ros__parameters:
+    global_frame: map
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      global_frame: map
+      rolling_window: false          # sized from the static map
+      # Unknown is NOT free on a saved map: outside the mapped room is unknown, and planning through it
+      # would send the rover into space nobody has seen. Plan only in mapped free space (planner below).
+      track_unknown_space: true
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: True
+        map_topic: /map
+
+planner_server:
+  ros__parameters:
+    GridBased:
+      allow_unknown: false
+
+map_server:
+  ros__parameters:
+    topic_name: map
+    frame_id: map
