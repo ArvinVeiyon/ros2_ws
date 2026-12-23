@@ -48,6 +48,9 @@ TOPICS=(
 MUST=(/scan /odom /camera/accel/sample /fmu/out/esc_status /fmu/out/vehicle_status_v1 /fmu/out/manual_control_setpoint)
 IMAGE_TOPICS=(/camera/color/image_raw/compressed /camera/color/camera_info
               /camera/depth/image_raw /camera/depth/camera_info)
+# ...plus these when recording --images (start AND status: status read meta.txt, 12-24 fix —
+# before it, status never measured them and rover-map reported them null)
+IMAGE_MUST=(/camera/color/image_raw/compressed /camera/depth/image_raw /scan_lidar)
 
 running() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
 
@@ -109,7 +112,7 @@ case "${1:-}" in
     label="${2:-run}"
     if [ "${3:-}" = "--images" ]; then
       TOPICS+=("${IMAGE_TOPICS[@]}")
-      MUST+=(/camera/color/image_raw/compressed /camera/depth/image_raw /scan_lidar)
+      MUST+=("${IMAGE_MUST[@]}")
       echo "images ON: ~1 GB/min, $(df -h --output=avail "$HOME" | tail -1 | tr -d ' ') free"
     fi
     out="$ROOT/$(date +%Y%m%d_%H%M%S)_${label}"
@@ -130,6 +133,7 @@ case "${1:-}" in
   status)
     if running; then
       d="$(cat "$DIRF")"; echo "recording -> $d  ($(du -sh "$d" | cut -f1))"
+      grep -q 'images=--images' "$d/meta.txt" 2>/dev/null && MUST+=("${IMAGE_MUST[@]}")
       live_check
     else
       echo "not recording"
