@@ -116,6 +116,8 @@ case "${1:-}" in
     if ! running; then echo "not recording"; exit 0; fi
     kill -INT "$(cat "$PIDF")"
     for _ in $(seq 20); do running || break; sleep 0.5; done
+    # Still alive after 10 s => keep the pid file, or the next status/stop would call it stopped.
+    if running; then echo "❌ recorder still running after 10 s (pid $(cat "$PIDF")) — not saved yet"; exit 1; fi
     d="$(cat "$DIRF")"; rm -f "$PIDF"
     echo "stopped $(date -Is)" >>"$d/meta.txt"
     echo "saved -> $d  ($(du -sh "$d" | cut -f1))"
