@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# OFFLINE integration test of rover_nav_manager (domain 42, localhost). Nothing reaches the rover.
+# Run: src/rover_nav_manager/test/offline/integ_test.sh  (needs ~/map_export/house_map_v4 from `rover-map map-get house_map_v4`,
+# and codex-work/scripts/rover_map/nav_spool.py). fake_px4.py refuses to run outside domain 42 + LOCALHOST.
+set -u
+export ROS_DOMAIN_ID=42 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+set +u; source /opt/ros/jazzy/setup.bash; source ~/ros2_ws/install/setup.bash; set -u
+D=$(dirname "$0"); W=${TMPDIR:-/tmp}/nav_manager_integ; rm -rf $W; mkdir -p $W; export NAV_SPOOL=$W/spool; pids=()
+C="python3 $HOME/codex-work/scripts/rover_map/nav_spool.py"
+cleanup() { for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null; done; sleep 3; for p in "${pids[@]}"; do kill -9 -- "-$p" 2>/dev/null; done; }
+trap cleanup EXIT
+px4() { echo "$*" > $W/px4; }
+st() { $C status | python3 -c "import json,sys; s=json.load(sys.stdin); print('   status:', s.get('state'), s.get('reason'), 'pos_src', s.get('pos_source'), 'px4', s.get('px4'), 'dist', (s.get('job') or {}).get('distance_remaining'))"; }
+poll() { for i in $(seq $1); do $C status >/dev/null; sleep 1; done; }
+px4 4 1
+setsid ros2 run tf2_ros static_transform_publisher --frame-id map --child-frame-id odom >$W/tf1.log 2>&1 & pids+=($!)
+setsid ros2 run tf2_ros static_transform_publisher --x -0.34 --y -0.56 --frame-id odom --child-frame-id base_link >$W/tf2.log 2>&1 & pids+=($!)
+setsid python3 $D/fake_px4.py $W/px4 >$W/px4.log 2>&1 & pids+=($!)
+setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$HOME/map_export/house_map_v4/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
+setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL >$W/mgr.log 2>&1 & pids+=($!)
+setsid bash -c "ros2 topic echo /speed_limit nav2_msgs/msg/SpeedLimit" >$W/speed.log 2>&1 & pids+=($!)
+for i in $(seq 90); do grep -q "Managed nodes are active" $W/nav2.log && break; sleep 1; done; sleep 4
+echo "1 plan-preview to a free cell:"; $C cmd '{"cmd":"plan","goal":{"x":0.71,"y":1.29}}' 20 | cut -c1-160
+echo "2 plan-preview into unknown space (outside the room):"; $C cmd '{"cmd":"plan","goal":{"x":5.0,"y":5.0}}' 20
+echo "3 goto while PX4 NOT in AutoNav:"; $C cmd '{"cmd":"goto","goal":{"x":0.71,"y":1.29}}' | cut -c1-120
+px4 23 1; sleep 1
+echo "4 goto in AutoNav but DISARMED:"; $C cmd '{"cmd":"goto","goal":{"x":0.71,"y":1.29}}' | cut -c1-120
+px4 23 2; sleep 1
+echo "5 goto in AutoNav + armed:"; $C cmd '{"cmd":"goto","goal":{"x":0.71,"y":1.29}}' | cut -c1-100; poll 3; st
+echo "   /speed_limit seen: $(grep -c 'speed_limit: 0.3' $W/speed.log)"
+echo "6 PX4 leaves AutoNav (Hold):"; px4 4 2; sleep 1; st
+px4 23 2; poll 2; echo "   back in AutoNav (must NOT resume):"; st
+echo "7 goto again, then G-Control stops polling (link lost):"; $C cmd '{"cmd":"goto","goal":{"x":0.71,"y":1.29}}' | cut -c1-60; poll 2; sleep 6.5
+cat $NAV_SPOOL/status.json | python3 -c "import json,sys; s=json.load(sys.stdin); print('   status:', s['state'], s['reason'])"
+echo "8 mission (2 steps) then nav-cancel:"; $C cmd '{"cmd":"mission","name":"t","steps":[{"x":0.71,"y":1.29,"wait_s":5},{"x":-0.34,"y":-0.56}]}' | cut -c1-60; poll 2; st
+$C cmd '{"cmd":"cancel"}' | cut -c1-80; st
+echo "--- nav2 goal events:"; grep -E "Received goal|Goal canceled|cancel|Begin navigating|succeeded|aborted|Goal was canceled" $W/nav2.log | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-140 | tail -14
+echo "--- manager errors:"; grep -iE "error|traceback" $W/mgr.log | head -5
