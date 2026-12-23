@@ -13,14 +13,18 @@ Inputs the node supplies each tick (Inputs):
 
 Actions out (tuples): ('send_goal', x, y, yaw) · ('cancel',) · ('speed_limit', m_s)
 
-⛔ The companion never arms. A job only STARTS while PX4 is already in AutoNav and armed, and
-every exit from that state ends the job (cancel + zero) -- it never resumes by itself.
+START-SEQUENCE RULE (Vinoth, 2026-12-24; G-Control manual PXL-GC-UM-001 §6.10): arming never starts
+driving, and neither does entering AutoNav. `load` only stores + validates a plan (works disarmed, no
+Nav2 goal). Only `start` drives, and only with PX4 already armed AND in AutoNav AND position OK.
+⛔ The companion never arms. Every exit from AutoNav / armed ends the job (cancel + zero) and drops
+the plan -- re-entering AutoNav needs a new load + Start.
 """
 
 import math
 from dataclasses import dataclass, field
 
-STATES = ('idle', 'running', 'waiting', 'waiting_position', 'holding', 'aborted', 'done')
+# Reported states. 'loaded' shows as 'waiting_start' (or 'waiting_position') once PX4 is armed in AutoNav.
+STATES = ('idle', 'loaded', 'waiting_start', 'running', 'waiting', 'waiting_position', 'holding', 'aborted', 'done')
 
 
 @dataclass
@@ -34,6 +38,8 @@ class Limits:
     eph_max: float = 3.0               # m; PX4 itself refuses AutoNav at COM_POS_FS_EPH 5
     position_wait_max_s: float = 30.0  # waiting_position longer => aborted position_lost
     max_steps: int = 100
+    require_eph: bool = True           # no (fresh) eph => not localised enough (Codex 12-24: fail closed)
+    plan_ttl_s: float = 600.0          # a loaded plan expires if not started (WSL proposal: 10 min)
 
 
 @dataclass
@@ -45,6 +51,15 @@ class Inputs:
     pose_age_s: float = math.inf
     eph: float = None
     poll_age_s: float = 0.0
+
+
+@dataclass
+class Plan:
+    kind: str
+    steps: list
+    name: str = None
+    plan_id: str = None
+    loaded: float = 0.0
 
 
 @dataclass
@@ -89,6 +104,7 @@ class NavCore:
         self.state = 'idle'
         self.reason = None
         self.job = None
+        self.plan = None
         self.last = Inputs()
 
     # ---------------------------------------------------------------- start conditions
@@ -101,6 +117,8 @@ class NavCore:
             return 'not_armed'                       # the companion never arms
         if inp.pose is None or inp.pose_age_s > self.limits.pose_stale_s:
             return 'not_localised'
+        if inp.eph is None and self.limits.require_eph:
+            return 'no_eph'
         if inp.eph is not None and inp.eph > self.limits.eph_max:
             return 'eph_too_high'
         return None
@@ -109,32 +127,57 @@ class NavCore:
         return self.state in ('running', 'waiting', 'waiting_position')
 
     # ---------------------------------------------------------------- commands
-    def start(self, kind, steps, now, inp, name=None):
-        """goto / mission-start. A running goto may be REPLACED by a new goto (live re-target)
-        without a stop; anything else while active is refused (cancel first)."""
+    def load(self, kind, steps, now, name=None, plan_id=None):
+        """goto-load / mission-load: validate + store, NEVER drive. Works disarmed. While a goto runs, a
+        loaded goto is the pending re-target (swapped in by the next start, without a stop)."""
         steps, err = parse_steps(steps, self.limits)
         if err:
-            return {'ok': False, 'error': err}, []
+            return {'ok': False, 'error': 'rejected', 'reason': err}
         if kind == 'goto' and len(steps) != 1:
-            return {'ok': False, 'error': 'goto takes exactly one goal'}, []
-        retarget = kind == 'goto' and self._active() and self.job and self.job.kind == 'goto'
-        if self._active() and not retarget:
-            return {'ok': False, 'error': f'a {self.job.kind} is active -- nav-cancel first'}, []
+            return {'ok': False, 'error': 'rejected', 'reason': 'goto takes exactly one goal'}
+        if self._active() and not (kind == 'goto' and self.job.kind == 'goto'):
+            return {'ok': False, 'error': 'rejected', 'reason': f'a {self.job.kind} is active -- nav-cancel first'}
+        self.plan = Plan(kind=kind, steps=steps, name=name, plan_id=plan_id, loaded=now)
+        if not self._active():
+            self.state, self.reason, self.job = 'loaded', None, None
+        return {'ok': True, 'accepted': True, 'steps': len(steps)}
+
+    def start(self, now, inp):
+        """nav-start: the ONLY thing that makes the rover drive."""
+        if self.plan is None:
+            return {'ok': False, 'error': 'refused', 'reason': 'no_plan_loaded'}, []
+        if now - self.plan.loaded > self.limits.plan_ttl_s:
+            self.plan = None
+            if not self._active():
+                self.state, self.reason = 'idle', 'plan_expired'
+            return {'ok': False, 'error': 'refused', 'reason': 'plan_expired'}, []
+        retarget = self._active()                   # load() only allows goto-over-goto here
         refusal = self._start_refusal(inp)
         if refusal:
             return {'ok': False, 'error': 'refused', 'reason': refusal}, []
-        started = self.job.started if retarget else now
-        self.job = Job(kind=kind, steps=steps, name=name, started=started)
+        p, self.plan = self.plan, None
+        self.job = Job(kind=p.kind, steps=p.steps, name=p.name, started=self.job.started if retarget else now)
+        self.job.plan_id = p.plan_id
         self.state, self.reason = 'running', ('retarget' if retarget else None)
-        s = steps[0]
+        s = p.steps[0]
         return {'ok': True, 'retarget': retarget}, [('speed_limit', self.limits.max_speed),
                                                     ('send_goal', s['x'], s['y'], s['yaw'])]
 
     def cancel(self, reason='cancelled'):
-        if not self._active():
-            return {'ok': True, 'was_active': False}, []
-        self._end('aborted', reason)
-        return {'ok': True, 'was_active': True}, [('cancel',)]
+        """Always emits ('cancel',): even with no active job it kills any goal Nav2 may still hold.
+        Also drops a loaded plan."""
+        was = self._active()
+        if was:
+            self._end('aborted', reason)
+        elif self.state == 'loaded':
+            self.state, self.reason = 'idle', reason
+        self.plan = None
+        return {'ok': True, 'was_active': was}, [('cancel',)]
+
+    def motion_permitted(self):
+        """True only while a leg is being driven. The node turns this into an expiring permit that
+        autonav_mode checks downstream of Nav2 -- so a dead manager or a lost cancel still stops."""
+        return self.state == 'running'
 
     # ---------------------------------------------------------------- Nav2 results
     def nav_feedback(self, distance_remaining):
@@ -166,11 +209,15 @@ class NavCore:
 
     def _end(self, state, reason):
         self.state, self.reason = state, reason
+        if state in ('aborted', 'holding'):
+            self.plan = None                        # any exit drops a pending plan too: new load + Start
 
     # ---------------------------------------------------------------- periodic rules
     def tick(self, now, inp):
         """Safety rules, in priority order. Every exit cancels the Nav2 goal; nothing resumes."""
         self.last = inp
+        if self.state == 'loaded' and now - self.plan.loaded > self.limits.plan_ttl_s:
+            self.plan, self.state, self.reason = None, 'idle', 'plan_expired'
         if not self._active():
             return []
         if inp.px4_age_s > self.limits.px4_stale_s:
@@ -185,6 +232,7 @@ class NavCore:
         if now - self.job.started > self.limits.max_mission_s:
             return self._abort('max_mission_time')
         pos_bad = (inp.pose is None or inp.pose_age_s > self.limits.pose_stale_s
+                   or (inp.eph is None and self.limits.require_eph)
                    or (inp.eph is not None and inp.eph > self.limits.eph_max))
         if pos_bad:
             if self.state != 'waiting_position':
@@ -209,7 +257,11 @@ class NavCore:
     # ---------------------------------------------------------------- status
     def status(self, now):
         j, inp = self.job, self.last
-        st = {'state': self.state, 'reason': self.reason, 'map': self.map_name,
+        state = self.state
+        if state == 'loaded' and inp.px4_autonav and inp.px4_armed:
+            state = 'waiting_position' if self._start_refusal(inp) in ('not_localised', 'no_eph', 'eph_too_high') \
+                else 'waiting_start'
+        st = {'state': state, 'reason': self.reason, 'map': self.map_name,
               'pos_source': 'map' if inp.pose is not None and inp.pose_age_s <= self.limits.pose_stale_s else 'none',
               'pose': None if inp.pose is None else {'x': round(inp.pose[0], 3), 'y': round(inp.pose[1], 3),
                                                      'yaw': round(inp.pose[2], 4)},
@@ -218,9 +270,14 @@ class NavCore:
               'limits': {'max_speed': self.limits.max_speed, 'max_mission_s': self.limits.max_mission_s,
                          'max_wait_s': self.limits.max_wait_s, 'keepalive_s': self.limits.keepalive_s,
                          'eph_max': self.limits.eph_max}}
+        p = self.plan
+        st['plan'] = None if p is None else {'kind': p.kind, 'name': p.name, 'plan_id': p.plan_id, 'steps': len(p.steps),
+                                             'expires_in_s': round(max(0.0, p.loaded + self.limits.plan_ttl_s - now), 0),
+                                             'start_refusal': self._start_refusal(inp)}
         if j:
             s = j.steps[min(j.step, len(j.steps) - 1)]
-            st['job'] = {'kind': j.kind, 'name': j.name, 'step': j.step, 'steps': len(j.steps),
+            st['job'] = {'kind': j.kind, 'name': j.name, 'plan_id': getattr(j, 'plan_id', None),
+                         'step': j.step, 'steps': len(j.steps),
                          'goal': {k: s[k] for k in ('x', 'y', 'yaw', 'place')},
                          'distance_remaining': None if j.distance_remaining is None else round(j.distance_remaining, 2),
                          'wait_left_s': round(max(0.0, j.wait_until - now), 1) if self.state == 'waiting' else None,

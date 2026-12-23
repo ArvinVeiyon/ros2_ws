@@ -17,22 +17,25 @@ setsid ros2 run tf2_ros static_transform_publisher --frame-id map --child-frame-
 setsid ros2 run tf2_ros static_transform_publisher --x -0.34 --y -0.56 --frame-id odom --child-frame-id base_link >$W/tf2.log 2>&1 & pids+=($!)
 setsid python3 $D/fake_px4.py $W/px4 >$W/px4.log 2>&1 & pids+=($!)
 setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$HOME/map_export/house_map_v4/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
-setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 >$W/mgr.log 2>&1 & pids+=($!)
+setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 -p allow_static_tf:=true >$W/mgr.log 2>&1 & pids+=($!)
 setsid bash -c "ros2 topic echo /speed_limit nav2_msgs/msg/SpeedLimit" >$W/speed.log 2>&1 & pids+=($!)
+setsid bash -c "ros2 topic echo --csv /nav_manager/motion_permit std_msgs/msg/Header" >$W/permit.log 2>&1 & pids+=($!)
+permits() { local a=$(wc -l < $W/permit.log); sleep 2; echo "   motion permits in 2 s: $(( $(wc -l < $W/permit.log) - a ))"; }
 for i in $(seq 90); do grep -q "Managed nodes are active" $W/nav2.log && break; sleep 1; done; sleep 4
 echo "1 plan-preview to a free cell:"; $C cmd '{"cmd":"plan","goal":{"x":0.71,"y":1.29}}' 20 | cut -c1-160
 echo "2 plan-preview into unknown space (outside the room):"; $C cmd '{"cmd":"plan","goal":{"x":5.0,"y":5.0}}' 20
-echo "3 goto while PX4 NOT in AutoNav:"; $C cmd '{"cmd":"goto","goal":{"x":0.71,"y":1.29}}' | cut -c1-120
-px4 23 1; sleep 1
-echo "4 goto in AutoNav but DISARMED:"; $C cmd '{"cmd":"goto","goal":{"x":0.71,"y":1.29}}' | cut -c1-120
-px4 23 2; sleep 1
-echo "5 goto in AutoNav + armed:"; $C cmd '{"cmd":"goto","goal":{"x":0.71,"y":1.29}}' | cut -c1-100; poll 3; st
-echo "   /speed_limit seen: $(grep -c 'speed_limit: 0.3' $W/speed.log)"
-echo "6 PX4 leaves AutoNav (Hold):"; px4 4 2; sleep 1; st
-px4 23 2; poll 2; echo "   back in AutoNav (must NOT resume):"; st
-echo "7 goto again, then G-Control stops polling (link lost):"; $C cmd '{"cmd":"goto","goal":{"x":0.71,"y":1.29}}' | cut -c1-60; poll 2; sleep 6.5
-cat $NAV_SPOOL/status.json | python3 -c "import json,sys; s=json.load(sys.stdin); print('   status:', s['state'], s['reason'])"
-echo "8 mission (2 steps) then nav-cancel:"; $C cmd '{"cmd":"mission","name":"t","steps":[{"x":0.71,"y":1.29,"wait_s":5},{"x":-0.34,"y":-0.56}]}' | cut -c1-60; poll 2; st
-$C cmd '{"cmd":"cancel"}' | cut -c1-80; st
+L='{"cmd":"load","kind":"goto","goal":{"x":0.71,"y":1.29}}'
+echo "3 load while DISARMED in Manual (store only):"; $C cmd "$L" | cut -c1-90; st; permits
+echo "4 arm in Manual, then enter AutoNav -- must NOT start:"; px4 4 2; poll 1; px4 23 2; poll 2; st; permits
+echo "5 nav-start while PX4 in Manual is refused:"; px4 4 2; sleep 1; $C cmd '{"cmd":"start"}' | cut -c1-90
+echo "6 nav-start in AutoNav + armed:"; px4 23 2; sleep 1; $C cmd '{"cmd":"start"}' | cut -c1-70; poll 2; st; permits
+echo "   /speed_limit msgs: $(grep -c 'speed_limit: 0.3' $W/speed.log)"
+echo "7 PX4 leaves AutoNav (Hold):"; px4 4 2; sleep 1; st
+px4 23 2; poll 2; echo "   back in AutoNav (must NOT resume, plan gone):"; st; permits; $C cmd '{"cmd":"start"}' | cut -c1-90
+echo "8 load + start, then G-Control stops polling (link lost):"; $C cmd "$L" >/dev/null; $C cmd '{"cmd":"start"}' | cut -c1-60; poll 2; sleep 6.5
+python3 -c "import json; s=json.load(open('$NAV_SPOOL/status.json')); print('   status:', s['state'], s['reason'])"; permits
+echo "9 mission load + start, then nav-cancel:"; $C cmd '{"cmd":"load","kind":"mission","name":"t","steps":[{"x":0.71,"y":1.29,"wait_s":5},{"x":-0.34,"y":-0.56}]}' | cut -c1-60; $C cmd '{"cmd":"start"}' | cut -c1-60; poll 2; st
+$C cmd '{"cmd":"cancel"}' | cut -c1-80; st; permits
+echo "10 malformed plan-preview start must not kill the manager:"; $C cmd '{"cmd":"plan","goal":{"x":0.71,"y":1.29},"start":{"x":1}}' | cut -c1-100; st
 echo "--- nav2 goal events:"; grep -E "Received goal|Goal canceled|cancel|Begin navigating|succeeded|aborted|Goal was canceled" $W/nav2.log | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-140 | tail -14
 echo "--- manager errors:"; grep -iE "error|traceback" $W/mgr.log | head -5

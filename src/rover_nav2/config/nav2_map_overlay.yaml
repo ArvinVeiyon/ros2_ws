@@ -30,6 +30,10 @@ global_costmap:
       # would send the rover into space nobody has seen. Plan only in mapped free space (planner below).
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      # Sensor clearing must not turn the map's UNKNOWN cells free (Codex 12-24: the default combination
+      # overwrites them). 2 = maximum without overwriting unknown.
+      obstacle_layer:
+        combination_method: 2
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True

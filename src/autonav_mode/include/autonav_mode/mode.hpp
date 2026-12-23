@@ -5,6 +5,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <algorithm>
@@ -21,6 +22,17 @@ static constexpr float kMaxSpeed = 0.8f;      // [m/s]
 static constexpr float kMaxYawRate = 1.0f;    // [rad/s]
 // cmd_vel older than this -> zero setpoint (R5.3 watchdog)
 static constexpr double kCmdVelTimeout = 0.5;  // [s]
+
+// MOTION PERMIT (2026-12-24, Codex review of rover_nav_manager, critical #1). With
+// motion_permit.required, /cmd_vel is obeyed ONLY while rover_nav_manager's
+// /nav_manager/motion_permit (std_msgs/Header, 10 Hz while a leg is driven) is fresher than
+// motion_permit.timeout. Why it must live HERE: cancelling a Nav2 goal is asynchronous and
+// unconfirmed, and the velocity smoother keeps /cmd_vel fresh, so the 0.5 s watchdog above
+// cannot catch a dead manager, a lost cancel or an orphaned goal. The permit expires by itself.
+// Default OFF so the odom-frame stack (nav2_forward_flat, no manager) behaves exactly as before;
+// the map-frame stack (nav2_map_nav + manager) must run with it ON.
+static constexpr double kPermitTimeout = 0.3;    // [s] 3 missed permits at 10 Hz
+static constexpr double kPermitMaxSpeed = 0.35;  // [m/s] hard cap while the permit is required
 
 // Reflex collision-stop defaults (overridable via ROS params, "collision.*").
 // This is the last line of defence: it sits inside the executor — the single
@@ -267,6 +279,19 @@ class AutoNavMode : public px4_ros2::ModeBase {
           _require_lidar ? "true" : "false", _lidar_min_self);
     }
 
+    _permit_required = node.declare_parameter<bool>("motion_permit.required", false, readOnly());
+    _permit_timeout = node.declare_parameter<double>("motion_permit.timeout", kPermitTimeout,
+        readOnly(0.1, 1.0));
+    _permit_max_speed = node.declare_parameter<double>("motion_permit.max_speed", kPermitMaxSpeed,
+        readOnly(0.05, 0.5));
+    if (_permit_required) {
+      _permit_sub = node.create_subscription<std_msgs::msg::Header>(
+          "/nav_manager/motion_permit", rclcpp::QoS(1),
+          [this](std_msgs::msg::Header::UniquePtr) { _last_permit_time = _steady.now(); });
+      RCLCPP_INFO(_node.get_logger(), "motion permit REQUIRED (timeout %.2fs, cap %.2fm/s)",
+          _permit_timeout, _permit_max_speed);
+    }
+
     _cmd_vel_sub = node.create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel", rclcpp::QoS(1),
         [this](geometry_msgs::msg::Twist::UniquePtr msg) {
@@ -381,6 +406,22 @@ class AutoNavMode : public px4_ros2::ModeBase {
 
     float speed = cmd_fresh ? _speed : 0.f;
     float yaw_rate = cmd_fresh ? _yaw_rate : 0.f;
+
+    // Motion permit (see kPermitTimeout): no fresh permit => zero, whatever /cmd_vel says.
+    if (_permit_required) {
+      const bool permit_fresh = _last_permit_time.nanoseconds() > 0 &&
+          (_steady.now() - _last_permit_time).seconds() < _permit_timeout;
+      if (!permit_fresh) {
+        if (speed != 0.f || yaw_rate != 0.f) {
+          RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
+              "motion permit stale -- /cmd_vel (%.2f m/s, %.2f rad/s) zeroed", speed, yaw_rate);
+        }
+        speed = 0.f;
+        yaw_rate = 0.f;
+      }
+      speed = std::clamp(speed, -static_cast<float>(_permit_max_speed),
+                         static_cast<float>(_permit_max_speed));
+    }
 
     // Second NaN guard at the funnel itself, independent of where the value came from.
     if (!std::isfinite(speed) || !std::isfinite(yaw_rate)) {
@@ -775,6 +816,11 @@ class AutoNavMode : public px4_ros2::ModeBase {
   rclcpp::Node& _node;
   std::shared_ptr<px4_ros2::RoverSpeedRateSetpointType> _rover_setpoint;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr _cmd_vel_sub;
+  rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr _permit_sub;
+  bool _permit_required{false};
+  double _permit_timeout{kPermitTimeout};
+  double _permit_max_speed{kPermitMaxSpeed};
+  rclcpp::Time _last_permit_time{0, 0, RCL_STEADY_TIME};
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr _scan_sub;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr _lidar_sub;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr _odom_sub;
