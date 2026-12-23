@@ -54,7 +54,8 @@ class NavManager(Node):
         super().__init__('rover_nav_manager')
         lim = Limits()
         p = {k: self.declare_parameter(k, getattr(lim, k)).value for k in vars(lim)}
-        self.core = NavCore(Limits(**p))
+        # Name of the map nav2_map_nav loaded (rover-map refuses goals for any other map).
+        self.core = NavCore(Limits(**p), map_name=self.declare_parameter('map_name', '').value or None)
         self.autonav_state = self.declare_parameter('autonav_nav_state', VehicleStatus.NAVIGATION_STATE_EXTERNAL1).value
         self.spool = Path(os.path.expanduser(self.declare_parameter('spool', '~/.nav_manager').value))
         for d in ('cmd', 'reply'):

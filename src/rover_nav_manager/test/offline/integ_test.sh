@@ -17,7 +17,7 @@ setsid ros2 run tf2_ros static_transform_publisher --frame-id map --child-frame-
 setsid ros2 run tf2_ros static_transform_publisher --x -0.34 --y -0.56 --frame-id odom --child-frame-id base_link >$W/tf2.log 2>&1 & pids+=($!)
 setsid python3 $D/fake_px4.py $W/px4 >$W/px4.log 2>&1 & pids+=($!)
 setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$HOME/map_export/house_map_v4/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
-setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL >$W/mgr.log 2>&1 & pids+=($!)
+setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 >$W/mgr.log 2>&1 & pids+=($!)
 setsid bash -c "ros2 topic echo /speed_limit nav2_msgs/msg/SpeedLimit" >$W/speed.log 2>&1 & pids+=($!)
 for i in $(seq 90); do grep -q "Managed nodes are active" $W/nav2.log && break; sleep 1; done; sleep 4
 echo "1 plan-preview to a free cell:"; $C cmd '{"cmd":"plan","goal":{"x":0.71,"y":1.29}}' 20 | cut -c1-160

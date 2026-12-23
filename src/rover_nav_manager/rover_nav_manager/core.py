@@ -83,8 +83,9 @@ def parse_steps(steps, limits):
 
 
 class NavCore:
-    def __init__(self, limits=None):
+    def __init__(self, limits=None, map_name=None):
         self.limits = limits or Limits()
+        self.map_name = map_name              # the saved map Nav2 loaded; goals are in ITS frame
         self.state = 'idle'
         self.reason = None
         self.job = None
@@ -208,7 +209,7 @@ class NavCore:
     # ---------------------------------------------------------------- status
     def status(self, now):
         j, inp = self.job, self.last
-        st = {'state': self.state, 'reason': self.reason,
+        st = {'state': self.state, 'reason': self.reason, 'map': self.map_name,
               'pos_source': 'map' if inp.pose is not None and inp.pose_age_s <= self.limits.pose_stale_s else 'none',
               'pose': None if inp.pose is None else {'x': round(inp.pose[0], 3), 'y': round(inp.pose[1], 3),
                                                      'yaw': round(inp.pose[2], 4)},
