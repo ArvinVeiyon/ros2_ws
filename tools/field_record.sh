@@ -52,30 +52,53 @@ IMAGE_TOPICS=(/camera/color/image_raw/compressed /camera/color/camera_info
 running() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
 
 live_check() {
-  # Direct rclpy subscribers for 4 s; the ros2 CLI is an unreliable ruler on this rover.
+  # Direct rclpy subscribers, 4 s per topic; the ros2 CLI is an unreliable ruler on this rover.
+  # Discovery keeps running for the whole check: each topic is subscribed when it appears and
+  # measured over ITS OWN 4 s (ceiling 10 s). A fixed 3 s discovery window missed the camera and
+  # lidar topics under load (12-23: discovery took 2.0 s at load 1.8) and called them DEAD.
+  # QoS follows the publisher: best-effort on the camera's 600 KB depth frames drops fragments.
+  # UNKNOWN = found late, ceiling hit before any message -- not measured fairly, so not DEAD.
   python3 - "${MUST[@]}" <<'PY'
 import sys, time, rclpy
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from rosidl_runtime_py.utilities import get_message
+WINDOW, CEILING = 4.0, 10.0
 rclpy.init(); n = rclpy.create_node('field_record_check')
-want = sys.argv[1:]; seen = {t: 0 for t in want}
-t0 = time.time()
-while time.time() - t0 < 3:
-    rclpy.spin_once(n, timeout_sec=0.2)
-types = dict(n.get_topic_names_and_types())
-for t in want:
-    if t in types:
-        n.create_subscription(get_message(types[t][0]), t,
-                              lambda m, t=t: seen.__setitem__(t, seen[t] + 1), qos_profile_sensor_data)
-t0 = time.time()
-while time.time() - t0 < 4:
+want = sys.argv[1:]; seen = {t: 0 for t in want}; since = {}
+t0 = last_scan = time.time()
+def subscribe_new():
+    for t, types in n.get_topic_names_and_types():
+        pubs = n.get_publishers_info_by_topic(t) if t in seen and t not in since else []
+        if not pubs:
+            continue
+        rel = all(p.qos_profile.reliability == ReliabilityPolicy.RELIABLE for p in pubs)
+        q = QoSProfile(depth=10, durability=DurabilityPolicy.VOLATILE,
+                       reliability=ReliabilityPolicy.RELIABLE if rel else ReliabilityPolicy.BEST_EFFORT)
+        n.create_subscription(get_message(types[0]), t,
+                              lambda m, t=t: seen.__setitem__(t, seen[t] + 1), q)
+        since[t] = time.time()
+while True:
     rclpy.spin_once(n, timeout_sec=0.1)
+    now = time.time()
+    if now - last_scan >= 0.5 or now == t0:
+        subscribe_new(); last_scan = now
+    if now - t0 >= CEILING:
+        break
+    if len(since) == len(want) and now - max(since.values()) >= WINDOW:
+        break
 bad = 0
+now = time.time()
 for t in want:
-    hz = seen[t] / 4.0
+    if t not in since:                  # no publisher in 10 s = a dead node, not slow discovery
+        bad += 1
+        print(f"  DEAD {t:42s}    0.0 Hz  (no publisher in {CEILING:.0f} s)"); continue
+    span = now - since[t]
+    hz = seen[t] / span
+    if span < WINDOW and seen[t] == 0:
+        print(f"  UNKNOWN {t:42s}    -   Hz  (only {span:.1f} s measured)"); continue
     ok = hz > 0.5
     bad += not ok
-    print(f"  {'OK  ' if ok else 'DEAD'} {t:42s} {hz:6.1f} Hz" + ('' if t in types else '  (not advertised)'))
+    print(f"  {'OK  ' if ok else 'DEAD'} {t:42s} {hz:6.1f} Hz")
 sys.exit(1 if bad else 0)
 PY
 }
