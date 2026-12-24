@@ -118,3 +118,34 @@ Dropped or parked: the reflex commanding a brake (VESC firmware), the ESC zero-d
 second coast run, T1 re-examination, the FC heading fault for the rover (a drone issue),
 `vehicle_angular_velocity` over DDS, odometry CPU profiling, the deck crop (already done), visual
 odometry (old step 8), and outdoor lidar SLAM / GPS waypoint Nav2 (O3, O4) until M3.
+
+## Revision 2026-12-25 — maps made from G-Control alone; indoor finished first, one design for both
+
+Operator:
+
+- *"I will not ask you for every map creation, all are done from QGC, for any location."* Making a map must need **no
+  Claude, no terminal and no tape measure**. This is the measure of "done" for the mapping work.
+- *The main purpose is outdoor navigation with path finding, driving itself without human intervention, along with GPS.*
+  *"Satisfy both but solve current indoor"*: one design for both, indoor finished first.
+- The operator selects **indoor or outdoor** before each mission. No automatic switching for now.
+- Ordinary furniture, doors and narrow gaps are the planner's and the sensors' job, not questions for the operator. Only
+  what the sensors can't see (glass) is asked, once per map.
+
+**Map creation: what the operator can do alone today, and what is missing**
+
+| Step | Today | Missing |
+|---|---|---|
+| Record a drive | ✅ G-Control | — |
+| Build the map | ✅ G-Control, a separate press | start by itself after Stop |
+| See the map | ✅ G-Control | — |
+| See the rover live on it | ✅ display works; `rover-map loc-start` was run by hand | "Show position" button |
+| Remove false obstacles | ❌ by Claude | automatic step (rule tried on one house: body shrunk 8 cm, one pass) |
+| Mark glass / no-go zones | ❌ by Claude | drawing in G-Control, `zones-get` / `zones-put` |
+| Prove the map finds its position | ❌ by Claude (`map_eval.sh`) | automatic from a normal drive, pass rule unchanged |
+| Accept the map | ❌ | operator's final yes in G-Control |
+
+**Acceptance test:** the operator maps a place never mapped before, from G-Control only, and ends with an accepted map.
+
+**Order:** (1) the automatic map job and zone drawing → (2) cleaned doorway + zones on the current map → (3) wheels-up stop
+test → (4) stopping distance and a slow AutoNav drive in the large room (closed door, cardboard box) → (5) outdoor:
+trusted heading, boundary, GPS goals, roads.
