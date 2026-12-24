@@ -29,7 +29,7 @@ from .localisation import carry
 FRAME = {'map': 'map', 'gps': 'site_enu'}
 # Silence, not contradiction: the last pose is still worth showing. Everything else hides it at once, also GPS
 # SENSOR_STALE: Alignment reports a sample clock running backwards (FC reboot) under that name too.
-QUIET = {'map': ('match_too_old', 'rtabmap_silent'), 'gps': ('GPS_DEGRADED', 'HEADING_UNTRUSTED')}
+QUIET = {'map': ('match_too_old', 'rtabmap_silent', 'pose_stale', 'confirming'), 'gps': ('GPS_DEGRADED', 'HEADING_UNTRUSTED')}
 
 
 @dataclass
@@ -166,9 +166,12 @@ class PositionArbiter:
                 'yaw_error_rad': num(r.yaw_error_rad, 3) if ok else None, 'drive_valid': ok, 'reason': self.reason}
 
 
-def map_report(sha256, loc, now, tf_pose, odom, xy_error_m, yaw_error_rad):
-    """Report from localisation.LocMonitor. The errors are the measured ones of the map setup, not RTAB-Map's."""
-    problem = loc.problem(now, tf_pose, odom)              # first: it may expire the evidence and count a loss
+def map_report(sha256, loc, now, tf_pose, odom, xy_error_m, yaw_error_rad, problem=None):
+    """Report from localisation.LocMonitor; `problem` = the caller's own objection, first. The errors are the measured ones of the map setup, not RTAB-Map's."""
+    verdict = loc.problem(now, tf_pose, odom)              # always asked: it may expire the evidence, counting a loss
+    problem = problem or verdict
+    if problem == 'confirming' and loc.lost_reason not in (None, *QUIET['map']):
+        problem = loc.lost_reason                          # confirming again after a contradiction, not after silence
     return Report('map', sha256, problem, tf_pose, now - loc.fix_t, xy_error_m, yaw_error_rad, None, now,
                   (id(loc), loc.losses))
 

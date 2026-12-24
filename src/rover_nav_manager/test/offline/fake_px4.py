@@ -57,6 +57,8 @@ class FakeRover:
         self.pi = self.rt.create_publisher(Info, '/info', 10)
         self.pp = self.rt.create_publisher(PoseWithCovarianceStamped, '/localization_pose', 10)
 
+    odom_on = True                       # False = the wheels' TF stops
+
     def nodes(self):
         return [self.n, self.autonav, self.rt]
 
@@ -68,6 +70,8 @@ class FakeRover:
     def frames(self):
         now, out = self.n.get_clock().now().to_msg(), []
         for parent, child, x, y in (('map', 'odom', *self.corr), ('odom', 'base_link', *self.odom[:2])):
+            if child == 'base_link' and not self.odom_on:
+                continue
             t = TransformStamped()
             t.header.stamp, t.header.frame_id, t.child_frame_id = now, parent, child
             t.transform.translation.x, t.transform.translation.y, t.transform.rotation.w = x, y, 1.0

@@ -61,6 +61,7 @@ from tf2_ros import Buffer, TransformListener
 
 from .core import Inputs, Limits, NavCore, finite
 from .localisation import LocLimits, LocMonitor
+from .position import PositionArbiter, PositionLimits, map_report
 from .nogo import Zones
 
 PLAN_MAX_POINTS = 200
@@ -69,6 +70,7 @@ REPLY_MAX_AGE_S = 60.0
 CMDS_PER_TICK = 10
 EPH_MAX_AGE_S = 1.0
 FUTURE_S = 0.2                     # a stamp further ahead of our clock is invalid
+ODOM_MAX_AGE_S = 0.5
 PAIR_KEEP = 20                     # /info or poses waiting for their partner
 QUIET_S = 2.0               # after a goal ends, Nav2's smoother still sends its speed: 1.0 s hold + 0.6 s ramp down
 GOAL_SETTLE_S = 3.0                # a new goal must be accepted, and replaced ones gone, within this
@@ -148,6 +150,17 @@ class NavManager(Node):
         self.create_subscription(Info, self.info_topic, self.on_info, 10)
         f = self.declare_parameter('nogo_file', '').value or f'~/map_export/{self.core.map_name}/nogo.json'
         self.nogo_file, self.nogo, self.nogo_key = Path(os.path.expanduser(f)), None, None
+        # The place the operator selected (Vinoth 12-25: indoor or outdoor, by hand). Only a saved map so far.
+        f = self.declare_parameter('map_image', '').value or self.nogo_file.parent / f'{self.core.map_name}.png'
+        self.map_image, self.image_id = Path(os.path.expanduser(str(f))), (None, None)
+        self.loc_image = None                       # sha256 of the image the matches so far belong to
+        pl = PositionLimits(fix_max_age_s=self.core.limits.fix_max_age_s)
+        self.position = PositionArbiter(PositionLimits(
+            **{k: self.declare_parameter('position.' + k, getattr(pl, k)).value for k in vars(pl)}))
+        # Provisional: live drives 12-25 stepped up to 0.18 m between matches in the doorway.
+        self.map_error = (self.declare_parameter('position.map_xy_error_m', 0.20).value,
+                          self.declare_parameter('position.map_yaw_error_rad', 0.07).value)
+        self.position_line = self.position.update(self.mono(), time.time(), None, None)
         self.nogo_error, self.nogo_ok_t, self.nogo_seen_t, self.image_sha = 'nogo_missing', -math.inf, -math.inf, (None, None)
         self.create_subscription(OccupancyGrid, '/global_costmap/costmap', self.on_costmap, STATUS_QOS)
         self.map_t = None                           # [ns] when map_server loaded the map it serves
@@ -174,7 +187,9 @@ class NavManager(Node):
         self.create_timer(0.5, self.guarded(self.check_publishers))
         self.create_timer(1.0, self.guarded(self.check_setup))
         self.create_timer(1.0, self.guarded(self.check_nogo))
+        self.create_timer(1.0, self.guarded(self.check_image))
         self.check_nogo()
+        self.check_image()
         self.get_logger().info(f'nav manager up, spool {self.spool}, limits {vars(self.core.limits)}')
 
     # ------------------------------------------------------------ containment
@@ -211,6 +226,15 @@ class NavManager(Node):
         try:
             t = self.tf.lookup_transform('odom', 'base_link', when).transform
             return t.translation.x, t.translation.y, yaw_of(t.rotation)
+        except Exception:
+            return None
+
+    def odom_now(self):
+        """Latest odom->base_link, or None when the wheels' TF has stopped (a frozen pose is no estimate)."""
+        try:
+            st = Time.from_msg(self.tf.lookup_transform('odom', 'base_link', Time()).header.stamp)
+            age = (self.get_clock().now() - st).nanoseconds * 1e-9
+            return self.odom_at(st) if -FUTURE_S <= age <= ODOM_MAX_AGE_S else None
         except Exception:
             return None
 
@@ -387,6 +411,44 @@ class NavManager(Node):
         else:
             self.nogo_ok_t = -math.inf
 
+    def check_image(self):
+        """Poses are only meaningful on this exact map image: its sha256 names the place."""
+        try:
+            st = self.map_image.stat()
+            key = (st.st_ctime_ns, st.st_ino, st.st_dev, st.st_size)
+            if key != self.image_id[0]:
+                self.image_id = key, hashlib.sha256(self.map_image.read_bytes()).hexdigest()
+        except OSError:
+            self.image_id = (None, None)
+        sha = self.image_id[1]
+        if sha and sha != self.loc_image:            # also after a while without any image
+            if self.loc_image:                       # matches so far were for the other image: confirm again
+                self.loc.reset('map_image_changed')
+                self.matches.clear()
+                self.poses.clear()
+            self.loc_image = sha
+        self.position.select('map' if sha else None, sha)
+
+    def judge_position(self, now, pose, pose_age, odom, problem):
+        """The public position line (needs no Nav2, no PX4) -> why it is not good enough to drive, or None."""
+        if problem is None and not pose_age <= self.core.limits.pose_stale_s:
+            problem = 'pose_stale'
+        got, served = self.setup_of('rtabmap'), self.setup_of('map_server')
+        if got and isinstance(got[0], str) and Path(got[0]).stem != self.core.map_name:
+            problem = 'wrong_map'                    # a known mismatch outranks silence: no estimate either
+        elif served and isinstance(served[0], str) and self.sha_of(served[0]) != self.position.reference_id:
+            problem = 'wrong_map_image'              # with Nav2 up: the image it really loaded
+        elif problem is None and not (got and isinstance(got[0], str)):
+            problem = 'rtabmap_not_verified'
+        r = map_report(self.position.reference_id, self.loc, now, pose, odom, *self.map_error, problem=problem)
+        # An estimate is carried by the NEWEST odometry: the map TF, and its stamp, stand still by then.
+        used = odom if r.problem is None else self.odom_now()
+        line = self.position.update(now, time.time(), r, used)
+        # odom = the wheel pose this line belongs to: `rover-map live` moves the pose to the moment of its scan.
+        self.position_line = {**line, 'map': self.core.map_name,
+                              'odom': [round(v, 4) for v in used] if used and line['x'] is not None else None}
+        return None if line['drive_valid'] else line['reason']
+
     def nogo_problem(self, pose):
         if self.nogo is None or self.nogo_error:
             return self.nogo_error or 'nogo_missing'
@@ -431,6 +493,8 @@ class NavManager(Node):
         if self.loc.losses != self.loc_losses:       # lost since the last tick, even if back already
             self.loc_losses = self.loc.losses
             problem = problem or self.loc.lost_reason or 'position_jump'
+        doubt = self.judge_position(now, pose, age, odom, problem)
+        problem = problem or doubt
         return Inputs(px4_autonav=bool(vs and vs.nav_state == self.autonav_state) and not latched,
                       px4_armed=bool(vs and vs.arming_state == VehicleStatus.ARMING_STATE_ARMED) and not latched,
                       px4_age_s=now - self.vs_t, pose=pose, pose_age_s=age,
@@ -517,6 +581,7 @@ class NavManager(Node):
 
     def write_status(self):
         write_atomic(self.spool / 'status.json', {**self.core.status(self.mono()), 'stamp_utc': time.time(),
+                                                  'position': self.position_line,
                                                   'outstanding_goals': len(self.live_goals)})
 
     def refresh_speed_limit(self):

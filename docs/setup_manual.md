@@ -505,6 +505,10 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   server's `yaml_filename` must name the manager's map; `autonav_mode` must run with the permit required at
   ≤ 0.30 m/s and the position wait on. Anything else, or no answer, refuses Start and stops a drive.
   ⚠️ Only the map NAME is compared: replacing a map by another under the same name is not noticed.
+- **Position line (12-25, `position.py`):** one answer for GPS and saved map, never blended; the operator selects indoor or
+  outdoor per mission (only the map source is connected). `position` in nav-status and in `rover-map live`: `finding` /
+  `valid` / `estimated` (wheels only, ≤ 20 s and ≤ 3 m, never drivable) / `invalid`. Works without Nav2, PX4 or arming.
+  Replayed drive: right map found after 7 s; `house_map_v4` and `Bench_Test1` 0 of 156 frames matched.
 - **No-go zones (12-25, `nogo.py`; the balcony door is GLASS, the lidar can't see it):** `nogo.json` beside the map
   export, drawn on that exact image (sha256), then `tools/nogo_mask.py <map dir>`. Every map needs the file; `zones: []`
   = none needed. Three layers: a KeepoutFilter before inflation in BOTH costmaps (`nav2_map_overlay.yaml`); the manager
@@ -560,7 +564,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 4. Outdoor safety tests.
 
 **Tests (offline, domain 42):**
-- `test/test_core.py`, `test/test_localisation.py`, `test/test_nogo.py`: 76 tests. `autonav_mode`: gtests for the permit and the wait.
+- `test/test_core.py`, `test/test_localisation.py`, `test/test_nogo.py`, `test/test_position.py`: 116 tests. `autonav_mode`: gtests for the permit and the wait.
 - `test/offline/safety_test.py`: the real manager against injected faults (jumps, disagreeing matches, restarts,
   silence, wrong map, permit off, late, ignored or foreign Nav2 goals, Nav2 gone). Run parts `1` and `2` together, ~1 min.
 - `test/offline/nogo_test.py [map dir]`: the REAL Nav2 on a real map with its zones, and a simulated drive; ~1 min.

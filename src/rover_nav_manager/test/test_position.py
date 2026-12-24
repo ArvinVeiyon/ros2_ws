@@ -96,6 +96,28 @@ def test_epoch_steady_while_valid():
     assert len({a.update(t, 0, rep(), O)['epoch'] for t in range(5)}) == 1
 
 
+def test_map_confirming_again_shows_an_estimate_after_silence_but_not_after_a_jump():
+    for jump in (False, True):
+        m, a = LocMonitor(), arb()
+
+        def feed(t, x, match=True):
+            m.on_info(t, t, 1)
+            if match:
+                m.on_match(t, t, (x, 0.0, 0.0), O)
+            # the node hands the monitor's own verdict in as well (Codex 12-25)
+            return a.update(t, t, map_report('m1', m, t, (x, 0.0, 0.0), O, 0.1, 0.05, m.problem(t, (x, 0.0, 0.0), O)), O)
+        for t in range(3):
+            feed(t, 1.0)
+        if jump:
+            assert feed(3, 4.0)['state'] == 'invalid' and feed(4, 4.0)['x'] is None
+            assert feed(5, 4.0)['state'] == 'valid'
+        else:
+            assert [feed(t, 1.0, False)['state'] for t in range(3, 9)] == ['valid'] * 5 + ['estimated']
+            assert feed(9, 1.0)['reason'] == 'confirming' and a.state == 'estimated'
+            feed(10, 1.0)
+            assert feed(11, 1.0)['drive_valid']
+
+
 def test_real_map_monitor():
     m, a = LocMonitor(), arb()
     states = []

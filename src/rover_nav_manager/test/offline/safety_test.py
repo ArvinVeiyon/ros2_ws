@@ -161,7 +161,8 @@ def main():
     serve_map()
     log = open(W + '/mgr.log', 'w')
     mgr = subprocess.Popen(['ros2', 'run', 'rover_nav_manager', 'nav_manager', '--ros-args', '-p', 'spool:=' + SPOOL,
-                            '-p', 'map_name:=house_map_v4', '-p', f'nogo_file:={MAPS}/nogo.json'], stdout=log, stderr=log, start_new_session=True)
+                            '-p', 'map_name:=house_map_v4', '-p', f'nogo_file:={MAPS}/nogo.json',
+                            '-p', f'map_image:={MAPS}/m.png'], stdout=log, stderr=log, start_new_session=True)
 
     def driving(t=1.0):
         a = len(permits)
@@ -220,6 +221,67 @@ def main():
             r.corr = [0.8, 0.0]
             check('TF moved without a match: tf_mismatch', wait(lambda s: s['loc_reason'] == 'tf_mismatch', 2))
             r.corr = [0.0, 0.0]
+
+            print('A2. position line')
+            seen = {}
+
+            def line(want, t, **kw):
+                ok = wait(lambda s: s['position']['state'] == want and all(s['position'][k] == v for k, v in kw.items()), t)
+                p = status()['position']
+                shown = p['x'] is not None
+                check(f'{want} {kw or ""}: pose {"shown" if want in ("valid", "estimated") else "hidden"}, drive_valid '
+                      f'{want == "valid"}', ok and shown == (want in ('valid', 'estimated')) and
+                      p['drive_valid'] == (want == 'valid') and p['map'] == 'house_map_v4', str(p))
+                seen[want + ''.join(f' {v}' for v in kw.values())] = p
+                return p
+            ready()
+            e = line('valid', 3)['epoch']
+            r.match = False
+            p = line('estimated', 7, reason='match_too_old')
+            check('  new epoch', p['epoch'] != e)
+            r.odom[0] += 0.5
+            time.sleep(1.2)
+            check('  the wheels carry it', abs(status()['position']['x'] - p['x'] - 0.5) < 0.05, str(status()['position']))
+            line('invalid', 20)
+            r.odom[0] -= 0.5
+            check('  back after new matches', ready() and wait(lambda s: s['position']['drive_valid'], 5))
+            r.rt.set_parameters([Parameter('database_path', value='/maps/other.db')])
+            line('invalid', 4, reason='wrong_map')
+            r.rt.set_parameters([Parameter('database_path', value='/maps/house_map_v4.db')])
+            check('  right map again', wait(lambda s: s['position']['drive_valid'], 6), str(status()['position']))
+            ready()
+            r.match = False
+            line('estimated', 7, reason='match_too_old')
+            r.rt.set_parameters([Parameter('database_path', value='/maps/other.db')])
+            line('invalid', 3, reason='wrong_map')
+            r.rt.set_parameters([Parameter('database_path', value='/maps/house_map_v4.db')])
+            time.sleep(2)
+            ready()
+            r.match = False
+            line('estimated', 7, reason='match_too_old')
+            r.odom_on = False
+            t = time.monotonic()
+            line('invalid', 2)
+            check('  wheels silent: estimate hidden within 2 s', time.monotonic() - t < 3)
+            r.odom_on = True
+            ready()
+            line('valid', 5)
+            open(MAPS + '/m2.png', 'wb').write(b'other image')
+            os.rename(MAPS + '/m.png', MAPS + '/keep')
+            os.replace(MAPS + '/m2.png', MAPS + '/m.png')
+            check('another image under the same name: no pose, not drivable', wait(
+                lambda s: not s['position']['drive_valid'] and s['position']['x'] is None, 3), str(status()['position']))
+            os.replace(MAPS + '/keep', MAPS + '/m.png')
+            serve_map()
+            time.sleep(1.5)
+            ready()
+            line('valid', 6)
+            os.rename(MAPS + '/m.png', MAPS + '/gone')
+            line('invalid', 3, reason='nothing_selected')
+            os.rename(MAPS + '/gone', MAPS + '/m.png')
+            serve_map()
+            if os.environ.get('SAMPLES'):                # keep the real lines, e.g. for the G-Control side
+                json.dump(seen, open(os.environ['SAMPLES'], 'w'), indent=1)
 
             print('B. setup')
             ready()
