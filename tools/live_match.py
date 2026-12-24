@@ -15,7 +15,7 @@ from rclpy.qos import qos_profile_sensor_data
 from rtabmap_msgs.msg import Info
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../src/rover_nav_manager'))
-from rover_nav_manager.localisation import LocMonitor  # noqa: E402
+from rover_nav_manager.localisation import LocMonitor, apart, carry  # noqa: E402
 
 
 def se2(p):
@@ -36,6 +36,11 @@ out = csv.writer(open(sys.argv[2], 'w'))
 out.writerow('t stamp match x y yaw problem losses'.split())
 
 
+hit_log = csv.writer(open(sys.argv[2].replace('.csv', '_matches.csv'), 'w'))      # every accepted match
+hit_log.writerow('stamp x y yaw odom_x odom_y odom_yaw step_m step_deg'.split())
+prev = None
+
+
 def on_odom(m):
     p = se2(m.pose.pose)
     if odom:
@@ -45,10 +50,16 @@ def on_odom(m):
 
 
 def pair(st):
+    global prev
     if st in hits and st in poses and odom:
         i = min(bisect.bisect_left([o[0] for o in odom], st), len(odom) - 1)
         if abs(odom[i][0] - st) < 0.1:
-            mon.on_match(hits.pop(st), st, poses[st], odom[i][1])
+            p, o = poses[st], odom[i][1]
+            mon.on_match(hits.pop(st), st, p, o)
+            d, a = apart(p, carry(prev[0], prev[1], o)) if prev else (0.0, 0.0)    # vs the previous match + odometry
+            prev = (p, o)
+            s['step'] = (d, math.degrees(a))
+            hit_log.writerow([st, *p, *o, round(d, 3), round(math.degrees(a), 1)])
 
 
 def on_pose(m):
@@ -96,7 +107,7 @@ try:
         if mon.losses != s['losses']:
             s['losses'] = mon.losses
             s['lost'].append((round(now - t0, 1), mon.lost_reason))
-            print(f'{now - t0:6.1f} s  >>> LOST: {mon.lost_reason}', flush=True)
+            print(f'{now - t0:6.1f} s  >>> LOST: {mon.lost_reason}  (step %.2f m, %.0f deg)' % s.get('step', (0, 0)), flush=True)
         if now - shown > 3:
             shown = now
             pose = 'x %.2f  y %.2f  yaw %.0f deg' % (here[0], here[1], math.degrees(here[2])) if here else 'unknown'
