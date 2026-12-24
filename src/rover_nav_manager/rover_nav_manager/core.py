@@ -23,7 +23,7 @@ every exit from AutoNav / armed, a keep-alive lapse, a position loss or a Nav2 f
 zero) but KEEPS it, with its current step: state 'stopped' ('holding' for link_lost / position_recovered).
 Nothing resumes by itself -- re-entering AutoNav shows 'waiting_start'; only `start` continues: it re-plans
 from where the rover is to the current step's goal (a wait that was running restarts in full). The kept job is
-dropped only by a new load, `cancel`, or a manager restart; the 10-min expiry applies only to a plan never
+dropped only by a new load, `cancel`, or a manager restart (`stop` = the operator's stop: same as a safety stop); the 10-min expiry applies only to a plan never
 started. Each Start gets the full max_mission_s.
 """
 
@@ -197,6 +197,16 @@ class NavCore:
         self.state, self.reason = 'running', 'resumed'
         return {'ok': True, 'resumed': True, 'step': j.step}, [('speed_limit', self.limits.max_speed),
                                                                ('send_goal', s['x'], s['y'], s['yaw'])]
+
+    def stop(self, reason='operator_stop'):
+        """nav-stop (G-Control Stop, 2026-12-24): end the leg / wait now but KEEP the job, exactly like a
+        safety stop (same resume rules). Idempotent; a loaded, never-started plan is left as it is. Always
+        emits ('cancel',), like cancel(), so an orphaned Nav2 goal dies too."""
+        if self._active():
+            self._stop('stopped', reason)
+            return {'ok': True, 'stopped': True, 'step': self.job.step}, [('cancel',)]
+        why = 'already_stopped' if self.state in KEPT else 'no_active_job'
+        return {'ok': True, 'stopped': False, 'reason': why}, [('cancel',)]
 
     def cancel(self, reason='cancelled'):
         """Always emits ('cancel',): even with no active job it kills any goal Nav2 may still hold.

@@ -3,7 +3,7 @@
 
 Interface = a file spool in ~/.nav_manager (rover-map on the companion reaches it over SSH; no rclpy
 start-up per poll):
-  cmd/<ns>_<id>.json  {"cmd": "load"|"start"|"cancel"|"plan", ...}  written atomically by nav_spool.py;
+  cmd/<ns>_<id>.json  {"cmd": "load"|"start"|"stop"|"cancel"|"plan", ...}  written atomically by nav_spool.py;
                       names start with time.time_ns() so sorting = arrival order (a cancel is never
                       overtaken by an older goto); older than CMD_MAX_AGE_S => dropped, not executed
   reply/<id>.json     the answer, written atomically; abandoned replies are deleted after REPLY_MAX_AGE_S
@@ -220,6 +220,10 @@ class NavManager(Node):
             r, actions = self.core.start(now, inp)
             if r.get('ok'):
                 self.ka_seen = now                  # the lease starts with the job
+            self.run(actions)
+            self.reply(rid, {**r, 'status': self.core.status(now)})
+        elif cmd == 'stop':                         # end the leg now, keep the job (G-Control Stop)
+            r, actions = self.core.stop()
             self.run(actions)
             self.reply(rid, {**r, 'status': self.core.status(now)})
         elif cmd == 'cancel':

@@ -34,6 +34,8 @@ echo "7 PX4 leaves AutoNav (Hold):"; px4 4 2; sleep 1; st
 px4 23 2; poll 2; echo "   back in AutoNav (must NOT resume by itself; plan KEPT, waiting_start resumable):"; st; permits
 echo "7b nav-start = continue the kept plan:"; $C cmd '{"cmd":"start"}' | cut -c1-90; poll 2; st; permits
 echo "7c disarm while driving, re-arm in AutoNav: still kept, no motion:"; px4 23 1; sleep 1; st; px4 23 2; poll 2; st; permits
+echo "7d nav-start, then nav-stop (operator stop, plan kept):"; $C cmd '{"cmd":"start"}' | cut -c1-60; poll 2; permits
+$C cmd '{"cmd":"stop"}' | cut -c1-70; poll 2; st; permits
 $C cmd '{"cmd":"cancel"}' | cut -c1-60; echo "   after nav-cancel (dropped):"; st
 echo "8 load + start, then G-Control stops polling (link lost):"; $C cmd "$L" >/dev/null; $C cmd '{"cmd":"start"}' | cut -c1-60; poll 2; sleep 6.5
 python3 -c "import json; s=json.load(open('$NAV_SPOOL/status.json')); print('   status:', s['state'], s['reason'])"; permits

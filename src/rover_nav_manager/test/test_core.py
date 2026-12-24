@@ -297,3 +297,55 @@ def test_status_shape():
     assert s['job']['goal'] == {'x': 1.0, 'y': 2.0, 'yaw': None, 'place': None}
     assert s['limits']['max_speed'] == 0.30 and s['plan'] is None
     assert s['plan_loaded'] is False and s['resumable'] is False and s['job']['resume'] is None
+
+
+# ------------------------------------------------------------------ nav-stop (operator stop, keeps the job)
+def test_stop_keeps_job_and_reports_waiting_start():
+    c = running_goto()
+    r, a = c.stop()
+    assert r == {'ok': True, 'stopped': True, 'step': 0} and a == [('cancel',)]
+    assert (c.state, c.reason) == ('stopped', 'operator_stop') and not c.motion_permitted()
+    c.tick(1.0, inp())                                                # still armed in AutoNav
+    s = c.status(1.0)
+    assert (s['state'], s['reason'], s['resumable']) == ('waiting_start', 'operator_stop', True)
+    assert c.tick(2.0, inp()) == [] and c.state == 'stopped'          # never resumes by itself
+    assert c.start(3.0, inp())[1] == [('speed_limit', 0.30), ('send_goal', 1.0, 2.0, None)]
+
+
+def test_stop_during_wait_restarts_it():
+    c = NavCore()
+    c.load('mission', [{'x': 1, 'y': 0, 'wait_s': 30}, {'x': 2, 'y': 0}], 0.0)
+    c.start(0.0, inp())
+    c.nav_result(True, 1.0)
+    assert c.stop()[0]['stopped'] and c.status(5.0)['job']['resume'] == 'restart_wait'
+    assert c.tick(100.0, inp()) == []                                 # the wait does not run on while stopped
+    c.start(100.0, inp())
+    assert c.state == 'waiting' and c.tick(129.0, inp()) == [] and c.tick(130.0, inp()) != []
+
+
+def test_stop_during_waiting_position_keeps_job():
+    c = running_goto()
+    c.tick(1.0, inp(eph=4.0))
+    assert c.stop()[0]['stopped'] and c.state == 'stopped' and c.resumable()
+    assert c.tick(50.0, inp(eph=4.0)) == [] and c.state == 'stopped'  # no position_lost timer while stopped
+
+
+def test_stop_is_idempotent():
+    c = NavCore()
+    assert c.stop() == ({'ok': True, 'stopped': False, 'reason': 'no_active_job'}, [('cancel',)])
+    c.load('goto', G, 0.0)
+    assert c.stop()[0]['reason'] == 'no_active_job' and c.state == 'loaded' and c.plan is not None
+    c = running_goto()
+    c.stop()
+    before = (c.state, c.reason, c.job.step)
+    assert c.stop()[0] == {'ok': True, 'stopped': False, 'reason': 'already_stopped'}
+    assert (c.state, c.reason, c.job.step) == before
+    c.tick(1.0, inp(px4_autonav=False))
+    assert c.reason == 'operator_stop'                                # a later exit does not overwrite it
+
+
+def test_cancel_after_stop_drops():
+    c = running_goto()
+    c.stop()
+    c.cancel()
+    assert c.state == 'aborted' and not c.resumable()

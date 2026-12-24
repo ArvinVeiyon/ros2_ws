@@ -33,6 +33,10 @@ t "mission-load m1" bash -c "echo '{\"mission\":\"m1\"}' | $R mission-load house
 t "nav-status (armed in AutoNav, not started)" $R nav-status
 t "nav-start" $R nav-start
 t "nav-status" $R nav-status
+t "nav-stop (keeps the job)" $R nav-stop
+t "nav-status after stop (waiting_start operator_stop resumable)" bash -c "$R nav-status | python3 -c \"import json,sys; s=json.load(sys.stdin); print(s['state'], s['reason'], 'resumable', s['resumable'], 'step', s['job']['step'], s['job']['resume'])\""
+t "nav-stop again (idempotent)" $R nav-stop
+t "nav-start (continue)" $R nav-start
 t "goto-load while a mission runs" bash -c "echo '{\"place\":\"p2\"}' | $R goto-load house_map_v4"
 t "nav-cancel" $R nav-cancel
 t "unknown mission" bash -c "echo '{\"mission\":\"zz\"}' | $R mission-load house_map_v4"
