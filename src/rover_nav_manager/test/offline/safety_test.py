@@ -283,6 +283,40 @@ def main():
             if os.environ.get('SAMPLES'):                # keep the real lines, e.g. for the G-Control side
                 json.dump(seen, open(os.environ['SAMPLES'], 'w'), indent=1)
 
+            print('A3. display only')
+            sp = W + '/spool_display'
+            d = subprocess.Popen(['ros2', 'run', 'rover_nav_manager', 'nav_manager', '--ros-args', '-r', '__node:=display',
+                                  '-p', 'spool:=' + sp, '-p', 'map_name:=house_map_v4', '-p', f'nogo_file:={MAPS}/nogo.json',
+                                  '-p', f'map_image:={MAPS}/m.png', '-p', 'display_only:=true'], stdout=log, stderr=log,
+                                 start_new_session=True)
+            ready()
+            ok = False
+            for _ in range(100):
+                time.sleep(0.1)
+                try:
+                    ds = json.load(open(sp + '/status.json'))
+                    ok = ds['position']['drive_valid'] and ds['setup_problem'] == 'display_only'
+                except (OSError, ValueError):
+                    pass
+                if ok:
+                    break
+            check('everything else right: shows the position, setup_problem display_only', ok)
+            n = len(permits)
+            rep = []
+            for i, c in enumerate((load, dict(cmd='start'))):
+                json.dump(c, open(f'{sp}/.c{i}', 'w'))
+                os.replace(f'{sp}/.c{i}', f'{sp}/cmd/{i}_{i}.json')
+                for _ in range(40):
+                    time.sleep(0.05)
+                    if os.path.exists(f'{sp}/reply/{i}.json'):
+                        rep.append(json.load(open(f'{sp}/reply/{i}.json')))
+                        break
+            time.sleep(1)
+            check('  armed in AutoNav, plan loaded: Start refused, no permit', len(rep) == 2 and rep[1].get('reason') ==
+                  'display_only' and len(permits) == n, str(rep))
+            os.killpg(d.pid, signal.SIGINT)
+            d.wait(10)
+
             print('B. setup')
             ready()
             ms.set_parameters([Parameter('yaml_filename', value=MAPS + '/other.yaml')])

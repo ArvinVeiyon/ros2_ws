@@ -509,6 +509,9 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   outdoor per mission (only the map source is connected). `position` in nav-status and in `rover-map live`: `finding` /
   `valid` / `estimated` (wheels only, ≤ 20 s and ≤ 3 m, never drivable) / `invalid`. Works without Nav2, PX4 or arming.
   Replayed drive: right map found after 7 s; `house_map_v4` and `Bench_Test1` 0 of 156 frames matched.
+- **Show the position without AutoNav:** `rover-map loc-start <map>` / `loc-status` / `loc-stop` (RTAB-Map on a copy of the
+  map + the manager with `display_only`: no goal, no permit, every Start refused). About one core on ROZ-NAV2, not started
+  at boot, no recording meanwhile. Logs and job file: ROZ-NAV2 `~/.cache/rover_loc`. `loc-stop` before AutoNav on a map.
 - **No-go zones (12-25, `nogo.py`; the balcony door is GLASS, the lidar can't see it):** `nogo.json` beside the map
   export, drawn on that exact image (sha256), then `tools/nogo_mask.py <map dir>`. Every map needs the file; `zones: []`
   = none needed. Three layers: a KeepoutFilter before inflation in BOTH costmaps (`nav2_map_overlay.yaml`); the manager

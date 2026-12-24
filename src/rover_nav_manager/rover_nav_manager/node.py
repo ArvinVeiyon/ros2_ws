@@ -121,6 +121,8 @@ class NavManager(Node):
         p = {k: self.declare_parameter(k, getattr(lim, k)).value for k in vars(lim)}
         # Name of the map nav2_map_nav loaded (rover-map refuses goals for any other map).
         self.core = NavCore(Limits(**p), map_name=self.declare_parameter('map_name', '').value or None)
+        # Position display without AutoNav (rover-map loc-start): judges and shows, can never start a drive.
+        self.display_only = self.declare_parameter('display_only', False).value is not False
         self.autonav_state = self.declare_parameter('autonav_nav_state', VehicleStatus.NAVIGATION_STATE_EXTERNAL1).value
         self.spool = Path(os.path.expanduser(self.declare_parameter('spool', '~/.nav_manager').value))
         for d in ('cmd', 'reply'):
@@ -338,6 +340,8 @@ class NavManager(Node):
         return got if self.mono() - t <= SETUP_MAX_AGE_S else None
 
     def setup_problem(self):
+        if self.display_only:
+            return 'display_only'
         want = self.core.map_name
         for name in ('rtabmap', 'map_server'):
             got = self.setup_of(name)
@@ -527,7 +531,7 @@ class NavManager(Node):
                 self.handle_cmd(rid, req, inp)
         # Last: a Stop in this very tick must win.
         self.watch_goals()
-        if self.settled():
+        if self.settled() and not self.display_only:
             self.permit_pub.publish(Header(stamp=self.get_clock().now().to_msg(),
                                            frame_id=f'{self.session}:{self.goal_gen}'))
         for f in (self.spool / 'reply').glob('*.json'):
@@ -656,6 +660,8 @@ class NavManager(Node):
             len(self.fp_active) <= 1 and self.mono() - self.other_t >= QUIET_S      # 2 paths = a replan, a moment
 
     def send_goal(self, x, y, yaw):
+        if self.display_only:                        # Start is refused already; this is the second lock
+            return self.fail_goal('display_only')
         self.goal_gen += 1
         gen = self.goal_gen
         self.goal_t = self.mono()
