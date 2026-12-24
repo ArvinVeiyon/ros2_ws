@@ -42,5 +42,14 @@ python3 -c "import json; s=json.load(open('$NAV_SPOOL/status.json')); print('   
 echo "9 mission load + start, then nav-cancel:"; $C cmd '{"cmd":"load","kind":"mission","name":"t","steps":[{"x":0.71,"y":1.29,"wait_s":5},{"x":-0.34,"y":-0.56}]}' | cut -c1-60; $C cmd '{"cmd":"start"}' | cut -c1-60; poll 2; st
 $C cmd '{"cmd":"cancel"}' | cut -c1-80; st; permits
 echo "10 malformed plan-preview start must not kill the manager:"; $C cmd '{"cmd":"plan","goal":{"x":0.71,"y":1.29},"start":{"x":1}}' | cut -c1-100; st
+fix() { [ -n "$1" ] && echo "$1" > $W/px4.fix || rm -f $W/px4.fix; }
+loc() { $C status | python3 -c "import json,sys; s=json.load(sys.stdin); print('   localised', s['localised'], 'last_fix_age_s', s['last_fix_age_s'], 'pos_src', s['pos_source'])"; }
+echo "11 RTAB-Map runs but has NO match since it (re)started -- Start must be refused not_localised:"; fix restart; sleep 1.5; fix none; poll 1; loc
+$C cmd "$L" >/dev/null; $C cmd '{"cmd":"start"}' | cut -c1-90; st; permits
+echo "12 match accepted -> Start drives:"; fix ""; sleep 1.5; loc; $C cmd '{"cmd":"start"}' | cut -c1-60; poll 2; st; permits
+echo "13 matches stop while driving -> still driving at 3 s, stopped by 6.5 s:"; fix none; poll 3; st; poll 3; sleep 0.5; loc; st; permits
+echo "14 match back -> holds, no motion until Start:"; fix ""; poll 2; loc; st; permits; $C cmd '{"cmd":"start"}' | cut -c1-90; poll 1; st
+echo "15 RTAB-Map restarts while driving (ref_id goes back) -> stops at once:"; fix restart; sleep 1.5; loc; st; permits
+echo "16 no /info at all -> Start refused not_localised:"; fix off; poll 6; loc; $C cmd "$L" >/dev/null; $C cmd '{"cmd":"start"}' | cut -c1-90; $C cmd '{"cmd":"cancel"}' | cut -c1-60; fix ""
 echo "--- nav2 goal events:"; grep -E "Received goal|Goal canceled|cancel|Begin navigating|succeeded|aborted|Goal was canceled" $W/nav2.log | sed 's/\x1b\[[0-9;]*m//g' | cut -c1-140 | tail -14
 echo "--- manager errors:"; grep -iE "error|traceback" $W/mgr.log | head -5

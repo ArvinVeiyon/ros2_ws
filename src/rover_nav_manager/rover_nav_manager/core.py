@@ -8,6 +8,7 @@ Inputs the node supplies each tick (Inputs):
   px4_autonav  PX4 nav_state == AutoNav (EXTERNAL1)       px4_armed   arming_state == ARMED
   px4_age_s    age of the last vehicle_status (inf = never)
   pose         (x, y, yaw) of base_link in `map`, or None  pose_age_s  age of map->odom / pose
+  fix_age_s    age of the last match with the saved map RTAB-Map ACCEPTED (inf = none since it started)
   eph          PX4 vehicle_local_position.eph (m) or None
   poll_age_s   seconds since G-Control last polled nav-status (keep-alive)
 
@@ -31,6 +32,10 @@ reach us BEFORE an older Start (Stop finds no job; the late Start then drives). 
 stop/cancel call (no-ops included) and every safety stop; `start` refuses `stale_start` when the caller's
 stop_seq differs, and `plan_changed` when its plan_id is not the plan Start would drive. stop_seq starts at
 a random value, so a Start from before a manager restart can never match. Opaque: compare for equality only.
+
+LOCALISED = AN ACCEPTED MAP MATCH (Vinoth, 2026-12-24): a fresh pose is not enough. RTAB-Map publishes one on
+every frame, also before its first match (Indoor_House reloc 2: 16 poses ~3.5 m off). So Start is refused
+`not_localised` until a match was accepted, and driving stops when the last one is older than fix_max_age_s.
 """
 
 import math
@@ -53,6 +58,7 @@ class Limits:
     keepalive_s: float = 5.0           # no nav-status poll for this long => link_lost
     px4_stale_s: float = 1.0           # vehicle_status older => treat as left AutoNav
     pose_stale_s: float = 1.0          # localization older => waiting_position
+    fix_max_age_s: float = 5.0         # last accepted map match older => not localised (Vinoth 12-24)
     eph_max: float = 3.0               # m; PX4 itself refuses AutoNav at COM_POS_FS_EPH 5
     position_wait_max_s: float = 30.0  # waiting_position longer => aborted position_lost
     max_steps: int = 100
@@ -67,6 +73,7 @@ class Inputs:
     px4_age_s: float = math.inf
     pose: tuple = None
     pose_age_s: float = math.inf
+    fix_age_s: float = math.inf
     eph: float = None
     poll_age_s: float = 0.0
 
@@ -132,6 +139,11 @@ class NavCore:
         self.stop_seq += 1
 
     # ---------------------------------------------------------------- start conditions
+    def localised(self, inp):
+        """Fresh pose AND a recent accepted map match. Written so that a NaN age counts as not localised."""
+        return inp.pose is not None and inp.pose_age_s <= self.limits.pose_stale_s \
+            and inp.fix_age_s <= self.limits.fix_max_age_s
+
     def _start_refusal(self, inp):
         if inp.px4_age_s > self.limits.px4_stale_s:
             return 'px4_status_stale'
@@ -139,7 +151,7 @@ class NavCore:
             return 'px4_not_in_autonav'
         if not inp.px4_armed:
             return 'not_armed'                       # the companion never arms
-        if inp.pose is None or inp.pose_age_s > self.limits.pose_stale_s:
+        if not self.localised(inp):
             return 'not_localised'
         if inp.eph is None and self.limits.require_eph:
             return 'no_eph'
@@ -305,7 +317,7 @@ class NavCore:
             return self._abort('link_lost', state='holding')
         if now - self.job.started > self.limits.max_mission_s:
             return self._abort('max_mission_time')
-        pos_bad = (inp.pose is None or inp.pose_age_s > self.limits.pose_stale_s
+        pos_bad = (not self.localised(inp)
                    or (inp.eph is None and self.limits.require_eph)
                    or (inp.eph is not None and inp.eph > self.limits.eph_max))
         if pos_bad:
@@ -339,14 +351,16 @@ class NavCore:
             state = 'waiting_position' if self._start_refusal(inp) in ('not_localised', 'no_eph', 'eph_too_high') \
                 else 'waiting_start'
         st = {'state': state, 'reason': self.reason, 'map': self.map_name,
-              'pos_source': 'map' if inp.pose is not None and inp.pose_age_s <= self.limits.pose_stale_s else 'none',
+              'pos_source': 'map' if self.localised(inp) else 'none',
+              'localised': self.localised(inp),
+              'last_fix_age_s': round(inp.fix_age_s, 1) if math.isfinite(inp.fix_age_s) else None,
               'pose': None if inp.pose is None else {'x': round(inp.pose[0], 3), 'y': round(inp.pose[1], 3),
                                                      'yaw': round(inp.pose[2], 4)},
               'eph': None if inp.eph is None else round(inp.eph, 2), 'origin_id': None,
               'px4': {'autonav': inp.px4_autonav, 'armed': inp.px4_armed},
               'limits': {'max_speed': self.limits.max_speed, 'max_mission_s': self.limits.max_mission_s,
                          'max_wait_s': self.limits.max_wait_s, 'keepalive_s': self.limits.keepalive_s,
-                         'eph_max': self.limits.eph_max}}
+                         'eph_max': self.limits.eph_max, 'fix_max_age_s': self.limits.fix_max_age_s}}
         # plan_loaded: Start has something to drive. resumable: Start = continue the stopped job (G-Control
         # shows "Start = continue"); job.step is the step it continues at.
         st['plan_loaded'] = self.plan is not None or self.resumable()

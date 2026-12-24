@@ -493,7 +493,9 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 
 **Rules:**
 - **Start sequence (Vinoth 12-24):** arming and entering AutoNav never drive. Start needs PX4 **armed
-  AND in AutoNav**, fresh localisation on the loaded map, and `eph` ≤ 3.0 m. It fails closed. ⛔ The
+  AND in AutoNav**, localised on the loaded map (a fresh pose AND a map match RTAB-Map ACCEPTED in the last
+  5 s, `fix_max_age_s`, from its `/info`; a published pose alone is not enough, 12-24), and `eph` ≤ 3.0 m.
+  Driving stops on the same rule and holds until a new Start. It fails closed. ⛔ The
   companion never arms.
 - **Keep the plan after a stop (like PX4 Mission):**
   - Every stop keeps the job and its current step: leaving AutoNav, disarm, link lost, position bad,

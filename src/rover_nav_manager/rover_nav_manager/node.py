@@ -21,8 +21,9 @@ the permit is older than its timeout, so a dead manager, a lost cancel or an orp
 stops the wheels. Cancelling the Nav2 goal is the polite stop; the permit is the one that is guaranteed.
 
 Localisation freshness = /localization_pose (RTAB-Map publishes it every processed frame) + TF
-map->base_link for the value. ⚠️ Freshness proves RTAB-Map is localising frames, not that the last
-closure was accepted (follow-up).
+map->base_link for the value. Freshness only proves RTAB-Map processes frames, so `localised` also needs a
+recent ACCEPTED closure from its /info (loop_closure_id or proximity_detection_id > 0). The fix is forgotten
+when RTAB-Map restarts (ref_id or stamp goes back). No /info => never localised => no Start.
 ⛔ Never arms, never changes a parameter.
 """
 
@@ -43,6 +44,7 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from rtabmap_msgs.msg import Info
 from std_msgs.msg import Header
 from tf2_ros import Buffer, TransformListener
 
@@ -95,10 +97,13 @@ class NavManager(Node):
         self.vs, self.vs_t, self.exit_latched = None, -math.inf, False
         self.eph, self.eph_t = None, -math.inf
         self.loc_t = -math.inf
+        self.fix_t = -math.inf                      # monotonic time of the last accepted map match
+        self.info_ref, self.info_stamp = None, None
         self.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v1', self.on_vs, qos_profile_sensor_data)
         self.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', self.on_lpos,
                                  qos_profile_sensor_data)
         self.create_subscription(PoseWithCovarianceStamped, '/localization_pose', self.on_loc, 10)
+        self.create_subscription(Info, self.declare_parameter('info_topic', '/info').value, self.on_info, 10)
         self.tf = Buffer()
         TransformListener(self.tf, self)
         self.speed_pub = self.create_publisher(SpeedLimit, '/speed_limit', 1)
@@ -144,6 +149,16 @@ class NavManager(Node):
     def on_loc(self, m):
         self.loc_t = self.mono()
 
+    def on_info(self, m):
+        st = Time.from_msg(m.header.stamp).nanoseconds
+        if self.info_ref is not None and (m.ref_id < self.info_ref or st < self.info_stamp):
+            self.fix_t = -math.inf                  # RTAB-Map restarted: the old match says nothing
+        self.info_ref, self.info_stamp = m.ref_id, st
+        if m.loop_closure_id > 0 or m.proximity_detection_id > 0:
+            lag = (self.get_clock().now().nanoseconds - st) * 1e-9
+            if lag >= -0.2:                         # future stamp = invalid; a late frame is an OLD fix
+                self.fix_t = max(self.fix_t, self.mono() - max(0.0, lag))
+
     def inputs(self):
         now = self.mono()
         pose, age = None, math.inf
@@ -173,6 +188,7 @@ class NavManager(Node):
         return Inputs(px4_autonav=bool(vs and vs.nav_state == self.autonav_state) and not latched,
                       px4_armed=bool(vs and vs.arming_state == VehicleStatus.ARMING_STATE_ARMED) and not latched,
                       px4_age_s=now - self.vs_t, pose=pose, pose_age_s=age,
+                      fix_age_s=now - self.fix_t,
                       eph=self.eph if now - self.eph_t <= EPH_MAX_AGE_S else None,
                       poll_age_s=now - self.ka_seen)
 
@@ -335,7 +351,7 @@ class NavManager(Node):
         goal = ComputePathToPose.Goal(goal=self.pose_msg(g['x'], g['y'], g.get('yaw')))
         if s is not None:
             goal.start, goal.use_start = self.pose_msg(s['x'], s['y'], s.get('yaw')), True
-        elif inp.pose is None:
+        elif not self.core.localised(inp):
             self.reply(rid, {'ok': False, 'error': 'no start: not localised and no "start" given'})
             return
         fut = self.planner.send_goal_async(goal)

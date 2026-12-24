@@ -2,7 +2,7 @@ import math
 
 from rover_nav_manager.core import Inputs, Limits, NavCore
 
-OK = dict(px4_autonav=True, px4_armed=True, px4_age_s=0.1, pose=(0.0, 0.0, 0.0), pose_age_s=0.1,
+OK = dict(px4_autonav=True, px4_armed=True, px4_age_s=0.1, pose=(0.0, 0.0, 0.0), pose_age_s=0.1, fix_age_s=0.5,
           eph=0.5, poll_age_s=0.2)
 DISARMED_MANUAL = dict(OK, px4_autonav=False, px4_armed=False)
 G = [{'x': 1.0, 'y': 2.0}]
@@ -52,7 +52,9 @@ def test_start_refused_unless_plan_and_px4_ready():
     assert c.start(0.0, inp())[0]['reason'] == 'no_plan_loaded'
     for kw, reason in [({'px4_autonav': False}, 'px4_not_in_autonav'), ({'px4_armed': False}, 'not_armed'),
                        ({'px4_age_s': 5.0}, 'px4_status_stale'), ({'pose': None}, 'not_localised'),
-                       ({'pose_age_s': 3.0}, 'not_localised'), ({'eph': 4.0}, 'eph_too_high'),
+                       ({'pose_age_s': 3.0}, 'not_localised'),
+                       ({'fix_age_s': math.inf}, 'not_localised'), ({'fix_age_s': 5.1}, 'not_localised'),
+                       ({'fix_age_s': math.nan}, 'not_localised'), ({'eph': 4.0}, 'eph_too_high'),
                        ({'eph': None}, 'no_eph')]:
         c = NavCore()
         c.load('goto', G, 0.0)
@@ -428,3 +430,34 @@ def test_plan_id_always_a_string_and_unique():
 
 def test_stop_seq_differs_across_restarts():
     assert len({NavCore().stop_seq for _ in range(5)}) == 5
+
+
+# ------------------------------------------------------------------ localised = an accepted map match (12-24)
+def test_fresh_pose_without_a_match_is_not_localised():
+    c = NavCore()
+    c.load('goto', G, 0.0)
+    c.tick(1.0, inp(fix_age_s=math.inf))
+    s = c.status(1.0)
+    assert (s['state'], s['pos_source'], s['localised'], s['last_fix_age_s']) == ('waiting_position', 'none', False, None)
+    assert s['plan']['start_refusal'] == 'not_localised'
+    c.tick(2.0, inp())
+    assert c.status(2.0)['localised'] and c.status(2.0)['state'] == 'waiting_start'
+    assert c.start(2.0, inp())[0]['ok']
+
+
+def test_driving_stops_when_the_last_match_is_too_old():
+    c = running_goto()
+    assert c.tick(1.0, inp(fix_age_s=5.0)) == [] and c.motion_permitted()      # at the limit: still driving
+    seq = c.stop_seq
+    assert c.tick(2.0, inp(fix_age_s=5.1)) == [('cancel',)] and not c.motion_permitted()
+    assert c.state == 'waiting_position' and c.stop_seq == seq + 1
+    assert c.tick(3.0, inp(fix_age_s=0.2)) == [] and c.state == 'holding'      # match back: hold, never drive on
+    assert c.tick(4.0, inp()) == [] and not c.motion_permitted()
+    assert c.start(5.0, inp(fix_age_s=9.0))[0]['reason'] == 'not_localised' and c.resumable()
+    assert c.start(6.0, inp())[0]['ok'] and c.motion_permitted()
+
+
+def test_no_match_for_long_ends_as_position_lost():
+    c = running_goto()
+    c.tick(1.0, inp(fix_age_s=6.0))
+    assert c.tick(32.0, inp(fix_age_s=37.0)) == [('cancel',)] and c.reason == 'position_lost' and c.resumable()
