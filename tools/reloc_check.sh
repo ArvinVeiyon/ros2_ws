@@ -2,7 +2,8 @@
 # Relocalization ruler: replay a bag in LOCALIZATION mode against a COPY of a map and count what
 # RTAB-Map ACCEPTED (from /info, tools/rtabmap_info_count.py), plus the rejections in its log.
 #   tools/reloc_check.sh <map.db> <bag_dir> [--visual] [--save]
-# Default = rtabmap_localization.yaml + rtabmap_lidar.yaml; --visual = the old visual-only setup.
+# Default = the live setup (rtabmap_localization + _lidar + _visicp); --visual = camera only.
+# ⚠️ Maps built before 2026-12-24 (image crop): use map_eval.sh --legacy-crop instead.
 # --save writes the raw result to <map>.reloc.json beside the map (rover-map list serves it).
 # ⚠️ Use a bag that did NOT build the map (§17-18: the map's own bag is not an honest test).
 # Safety class: read-only / host. Domain 42, localhost only; the real map is never written.
@@ -29,7 +30,8 @@ remaps=(-r rgb/image:=/camera/color/image_raw -r depth/image:=/camera/depth/imag
         -r rgb/camera_info:=/camera/color/camera_info)
 if [ "$mode" != "--visual" ]; then
   grep -q "/scan_lidar " <<<"$info" || { echo "REFUSED: no /scan_lidar in $bag (use --visual)"; exit 3; }
-  params+=(--params-file "$ws/src/rover_nav2/config/rtabmap_lidar.yaml")
+  params+=(--params-file "$ws/src/rover_nav2/config/rtabmap_lidar.yaml"
+           --params-file "$ws/src/rover_nav2/config/rtabmap_visicp.yaml")
   topics+=(/scan_lidar); remaps+=(-r scan:=/scan_lidar)
 fi
 if grep -q "/camera/color/image_raw/compressed " <<<"$info"; then

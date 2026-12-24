@@ -27,6 +27,9 @@ import sys
 
 import numpy as np
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../src/rover_nav_manager'))
+from rover_nav_manager.localisation import LocMonitor       # noqa: E402  (pure Python, the live rules)
+
 JUMP_BIG_M = 0.30          # report the count of jumps above this
 YAW_OUTLIER_DEG = 20.0
 GT_MAX_DT_S = 3.0          # nearest map node must be this close in time
@@ -86,6 +89,26 @@ def stats(v):
             'max': round(float(max(v)), 3)}
 
 
+def live_rules(info, poses, odom):
+    """What rover_nav_manager would have made of this run: -> (seconds to localised, [times it was lost])."""
+    m, t0, got, lost = LocMonitor(), None, None, []
+    for x in sorted(info, key=lambda x: float(x['stamp'])):
+        t = float(x['stamp'])
+        t0 = t if t0 is None else t0
+        n = m.losses
+        if not m.on_info(t, t, int(float(x['ref_id']))):
+            continue
+        if int(float(x['loop_closure_id'])) > 0 or int(float(x['proximity_detection_id'])) > 0:
+            p, o = poses.near(t, 1e-3), odom.near(t, ODOM_MAX_DT_S)
+            if p is not None and o is not None:
+                m.on_match(t, t, tuple(p[1:]), tuple(o[1:]))
+        if m.losses != n:
+            lost.append(round(t - t0, 1))
+        if m.acquired and got is None:
+            got = round(t - t0, 1)
+    return got, lost
+
+
 def score_run(d, gt):
     info, poses, odom = read(f'{d}/info.csv'), Track(read(f'{d}/info_pose.csv')), Track(read(f'{d}/info_odom.csv'))
     r = {'frames': len(info), 'poses': len(poses.r), 'odom_rows': len(odom.r)}
@@ -97,8 +120,14 @@ def score_run(d, gt):
     r['fixes'] = len(fixes)
     r['fix_ratio'] = round(len(fixes) / len(info), 3)
     r['first_fix_s'] = round(fixes[0] - t[0], 1) if fixes else None
+    # Operator's rule (12-24), per relocalization bag, on visicp: matched / total AFTER the first fix >= 0.95
+    # with >= 100 frames there. It counts ACCEPTED matches: read `losses` for wrong ones.
+    r['frames_after_first'] = sum(x >= fixes[0] for x in t) if fixes else 0
+    r['ratio_after_first'] = len(fixes) / r['frames_after_first'] if fixes else None
+    r['gap_after_first_s'] = round(max(b - a for a, b in zip(fixes, fixes[1:] + [t[-1]])), 1) if fixes else None
     edges = [t[0]] + fixes + [t[-1]]
     r['longest_gap_s'] = round(max(b - a for a, b in zip(edges, edges[1:])), 1)
+    r['localised_s'], r['lost_at_s'] = live_rules(info, poses, odom)
     jx, jy = [], []
     for p, q in zip(poses.r, poses.r[1:]):
         m = carry(p, odom, q[0])
@@ -188,6 +217,14 @@ def main():
             agree[f'{bag}:{a}-{b}'] = s
             print(f'agreement {bag:5} {a:6} vs {b:6}: xy m median {f(s)}  p90 {f(s, "p90")}  max {f(s, "max")}'
                   f'  (n={s["n"] if s else 0})')
+    print('PASS RULE per run (matched / total after the first fix >= 0.95, >= 100 frames; decided on visicp, '
+          'reloc bags only):')
+    for (bag, var), r in runs.items():
+        n, q = r.get('frames_after_first', 0), r.get('ratio_after_first')
+        r['rule_met'] = None if bag == 'self' else bool(q is not None and q >= 0.95 and n >= 100)
+        print(f'  {bag:6} {var:8} {r.get("fixes", 0)}/{n} {"-" if q is None else f"{q:.3f}"}  '
+              f'{"never counts" if bag == "self" else "MET" if r["rule_met"] else "NOT MET"}  gap after first {r.get("gap_after_first_s")} s | live rules: '
+              f'localised after {r.get("localised_s")} s, lost at {r.get("lost_at_s") or "none"}')
     summary = {f'{b}_{v}': {k: x for k, x in r.items() if not k.startswith('_')} for (b, v), r in runs.items()}
     json.dump({'runs': summary, 'agreement': agree}, open(f'{out}/summary.json', 'w'), indent=1)
 

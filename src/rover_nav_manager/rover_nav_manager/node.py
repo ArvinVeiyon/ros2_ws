@@ -16,14 +16,19 @@ Nav2: navigate_to_pose (one goal per step) and compute_path_to_pose (plan-previe
 0 means "no limit" to Nav2).
 
 Motion permit (Codex review 2026-12-24, critical #1): /nav_manager/motion_permit (std_msgs/Header) at
-10 Hz ONLY while a leg is being driven. autonav_mode (require_motion_permit:=true) zeroes /cmd_vel when
+10 Hz ONLY while a leg is being driven. autonav_mode (motion_permit.required:=true) zeroes /cmd_vel when
 the permit is older than its timeout, so a dead manager, a lost cancel or an orphaned Nav2 goal still
 stops the wheels. Cancelling the Nav2 goal is the polite stop; the permit is the one that is guaranteed.
 
 Localisation freshness = /localization_pose (RTAB-Map publishes it every processed frame) + TF
-map->base_link for the value. Freshness only proves RTAB-Map processes frames, so `localised` also needs a
-recent ACCEPTED closure from its /info (loop_closure_id or proximity_detection_id > 0). The fix is forgotten
-when RTAB-Map restarts (ref_id or stamp goes back). No /info => never localised => no Start.
+map->base_link for the value. Freshness only proves RTAB-Map processes frames, so `localised` also needs
+accepted matches (/info: loop_closure_id or proximity_detection_id > 0) that agree: rules in localisation.py.
+/info and /localization_pose are paired by header stamp. No /info => never localised => no Start.
+
+Setup check, every 2 s (check_setup): RTAB-Map's database_path, map_server's yaml_filename and our map_name
+must name the same map, and autonav_mode must enforce the motion permit at <= our speed limit and the
+position wait (autonav_mode/config/map_nav.yaml). Unverified or
+wrong => no Start; found wrong while driving => stop. A slow answer keeps the last verdict.
 ⛔ Never arms, never changes a parameter.
 """
 
@@ -32,29 +37,52 @@ import math
 import os
 import time
 import traceback
+from collections import OrderedDict
 from pathlib import Path
 
 import rclpy
-from action_msgs.msg import GoalStatus
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from nav2_msgs.msg import SpeedLimit
 from px4_msgs.msg import VehicleLocalPosition, VehicleStatus
 from rclpy.action import ActionClient
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
+from rcl_interfaces.msg import ParameterType
+from rcl_interfaces.srv import GetParameters
 from rtabmap_msgs.msg import Info
 from std_msgs.msg import Header
 from tf2_ros import Buffer, TransformListener
 
 from .core import Inputs, Limits, NavCore, finite
+from .localisation import LocLimits, LocMonitor
 
 PLAN_MAX_POINTS = 200
 CMD_MAX_AGE_S = 5.0
 REPLY_MAX_AGE_S = 60.0
 CMDS_PER_TICK = 10
 EPH_MAX_AGE_S = 1.0
+FUTURE_S = 0.2                     # a stamp further ahead of our clock is invalid
+PAIR_KEEP = 20                     # /info or poses waiting for their partner
+QUIET_S = 2.0               # after a goal ends, Nav2's smoother still sends its speed: 1.0 s hold + 0.6 s ramp down
+GOAL_SETTLE_S = 3.0                # a new goal must be accepted, and replaced ones gone, within this
+SETUP_TIMEOUT_S = 2.0       # one parameter question
+SETUP_MAX_AGE_S = 4.0       # asked every 1 s; an older answer proves nothing
+PERMIT_TOPIC = '/nav_manager/motion_permit'
+NAV_STATUS = '/navigate_to_pose/_action/status'
+STATUS_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+TERMINAL = (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_ABORTED)
+
+
+def alive(m):
+    """goal id -> when that server accepted it [ns], for every goal that has not ended."""
+    return {bytes(g.goal_info.goal_id.uuid): Time.from_msg(g.goal_info.stamp).nanoseconds
+            for g in m.status_list if g.status not in TERMINAL}
+
+SETUP_NODES = {'rtabmap': ['database_path'], 'map_server': ['yaml_filename'],
+               'autonav_mode': ['motion_permit.required', 'motion_permit.max_speed', 'position_wait.enabled']}
 # From the message itself (Jazzy numbers them 200-208), so a Nav2 update cannot silently shift them.
 NAV2_PLAN_ERRORS = {getattr(ComputePathToPose.Result, n): n for n in dir(ComputePathToPose.Result)
                     if n.isupper() and isinstance(getattr(ComputePathToPose.Result, n), int)}
@@ -62,6 +90,10 @@ NAV2_PLAN_ERRORS = {getattr(ComputePathToPose.Result, n): n for n in dir(Compute
 
 def yaw_q(yaw):
     return math.sin(yaw / 2), math.cos(yaw / 2)
+
+
+def yaw_of(q):
+    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
 
 
 def write_atomic(path, obj):
@@ -84,8 +116,6 @@ class NavManager(Node):
         self.core = NavCore(Limits(**p), map_name=self.declare_parameter('map_name', '').value or None)
         self.autonav_state = self.declare_parameter('autonav_nav_state', VehicleStatus.NAVIGATION_STATE_EXTERNAL1).value
         self.spool = Path(os.path.expanduser(self.declare_parameter('spool', '~/.nav_manager').value))
-        # Offline tests only: accept a static (stamp 0) map->base_link and no /localization_pose.
-        self.allow_static_tf = self.declare_parameter('allow_static_tf', False).value
         for d in ('cmd', 'reply'):
             (self.spool / d).mkdir(parents=True, exist_ok=True)
         for f in (self.spool / 'cmd').iterdir():    # nothing queued before a restart may execute
@@ -97,24 +127,41 @@ class NavManager(Node):
         self.vs, self.vs_t, self.exit_latched = None, -math.inf, False
         self.eph, self.eph_t = None, -math.inf
         self.loc_t = -math.inf
-        self.fix_t = -math.inf                      # monotonic time of the last accepted map match
-        self.info_ref, self.info_stamp = None, None
+        ll = LocLimits()
+        ll.match_max_s = self.core.limits.fix_max_age_s
+        self.loc = LocMonitor(LocLimits(**{k: self.declare_parameter('loc.' + k, getattr(ll, k)).value for k in vars(ll)}))
+        self.loc_losses = 0                         # losses already reported to core
+        self.matches, self.poses = OrderedDict(), OrderedDict()     # stamp ns -> waiting for the partner
+        self.info_gids = None
+        self.autonav_gids, self.map_gids, self.nav_gids = [], [], []
+        self.setup, self.setup_clients, self.setup_calls = {}, {}, {}
         self.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v1', self.on_vs, qos_profile_sensor_data)
         self.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1', self.on_lpos,
                                  qos_profile_sensor_data)
         self.create_subscription(PoseWithCovarianceStamped, '/localization_pose', self.on_loc, 10)
-        self.create_subscription(Info, self.declare_parameter('info_topic', '/info').value, self.on_info, 10)
+        self.info_topic = self.declare_parameter('info_topic', '/info').value
+        self.create_subscription(Info, self.info_topic, self.on_info, 10)
         self.tf = Buffer()
         TransformListener(self.tf, self)
         self.speed_pub = self.create_publisher(SpeedLimit, '/speed_limit', 1)
-        self.permit_pub = self.create_publisher(Header, '/nav_manager/motion_permit', 1)
+        self.permit_pub = self.create_publisher(Header, PERMIT_TOPIC, 1)
+        self.session = f'{time.time_ns():x}'         # permit ids must not repeat after a manager restart
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.planner = ActionClient(self, ComputePathToPose, 'compute_path_to_pose')
         self.handles = {}                           # gen -> accepted goal handle, until terminal
         self.goal_gen = 0                           # results of replaced goals are dropped
+        self.live_goals = {}                        # gen -> time sent, until Nav2 says it is over
+        self.goal_t = -math.inf                     # goal sent, or last time it was the only one alive
+        # What Nav2 itself says is alive: includes goals of other clients and ones we lost track of.
+        self.nav_active, self.fp_active = {}, {}
+        self.other_t = self.mono()                  # last time a goal other than the current one was alive or ended
+        self.create_subscription(GoalStatusArray, NAV_STATUS, self.on_nav_status, STATUS_QOS)
+        self.create_subscription(GoalStatusArray, '/follow_path/_action/status', self.on_fp_status, STATUS_QOS)
         self.create_timer(0.1, self.guarded(self.tick))
         self.create_timer(0.5, self.guarded(self.write_status))
         self.create_timer(1.0, self.guarded(self.refresh_speed_limit))
+        self.create_timer(0.5, self.guarded(self.check_publishers))
+        self.create_timer(1.0, self.guarded(self.check_setup))
         self.get_logger().info(f'nav manager up, spool {self.spool}, limits {vars(self.core.limits)}')
 
     # ------------------------------------------------------------ containment
@@ -146,35 +193,141 @@ class NavManager(Node):
         if math.isfinite(m.eph):
             self.eph, self.eph_t = float(m.eph), self.mono()
 
+    def odom_at(self, when):
+        """odom->base_link at a stamp (Time() = latest), or None."""
+        try:
+            t = self.tf.lookup_transform('odom', 'base_link', when).transform
+            return t.translation.x, t.translation.y, yaw_of(t.rotation)
+        except Exception:
+            return None
+
     def on_loc(self, m):
-        self.loc_t = self.mono()
+        st = Time.from_msg(m.header.stamp).nanoseconds
+        lag = (self.get_clock().now().nanoseconds - st) * 1e-9
+        if lag < -FUTURE_S:
+            return
+        self.loc_t = max(self.loc_t, self.mono() - max(0.0, lag))        # a late pose is an OLD pose
+        p = m.pose.pose
+        self.poses[st] = (p.position.x, p.position.y, yaw_of(p.orientation))
+        self.pair(st)
 
     def on_info(self, m):
         st = Time.from_msg(m.header.stamp).nanoseconds
-        if self.info_ref is not None and (m.ref_id < self.info_ref or st < self.info_stamp):
-            self.fix_t = -math.inf                  # RTAB-Map restarted: the old match says nothing
-        self.info_ref, self.info_stamp = m.ref_id, st
+        lag = (self.get_clock().now().nanoseconds - st) * 1e-9
+        before = self.loc.losses
+        if lag < -FUTURE_S or not self.loc.on_info(self.mono(), st * 1e-9, m.ref_id):
+            return
+        if self.loc.losses != before:                # restarted: poses from before it must not pair up
+            self.matches.clear()
+            self.poses = OrderedDict((k, v) for k, v in self.poses.items() if k == st)
         if m.loop_closure_id > 0 or m.proximity_detection_id > 0:
-            lag = (self.get_clock().now().nanoseconds - st) * 1e-9
-            if lag >= -0.2:                         # future stamp = invalid; a late frame is an OLD fix
-                self.fix_t = max(self.fix_t, self.mono() - max(0.0, lag))
+            self.matches[st] = self.mono() - max(0.0, lag)
+            self.pair(st)
+
+    def pair(self, st):
+        """An accepted match and the pose of the SAME frame, whichever came last."""
+        if st in self.matches and st in self.poses:
+            odom = self.odom_at(Time(nanoseconds=st, clock_type=self.get_clock().clock_type))
+            if odom is not None:                     # its TF may still be on the way: tick() tries again
+                self.loc.on_match(self.matches.pop(st), st * 1e-9, self.poses.pop(st), odom)
+        for d in (self.matches, self.poses):
+            while len(d) > PAIR_KEEP:
+                d.popitem(last=False)
+
+    def check_publishers(self):
+        """Another /info publisher = another localiser session, even if its ids and stamps look continuous."""
+        gids = sorted(bytes(p.endpoint_gid) for p in self.get_publishers_info_by_topic(self.info_topic))
+        if self.info_gids is not None and gids != self.info_gids:
+            self.loc.reset('rtabmap_restarted')
+            self.matches.clear()
+            self.poses.clear()
+            self.forget_setup('rtabmap')             # it may have loaded another map
+        self.info_gids = gids
+        # autonav_mode subscribes to the permit only when it enforces it. Another subscription = restarted.
+        gids = sorted(bytes(s.endpoint_gid) for s in self.get_subscriptions_info_by_topic(PERMIT_TOPIC)
+                      if s.node_name == 'autonav_mode')
+        if gids != self.autonav_gids:
+            self.forget_setup('autonav_mode')
+        self.autonav_gids = gids
+        gids = sorted(bytes(p.endpoint_gid) for p in self.get_publishers_info_by_topic('/map')
+                      if p.node_name == 'map_server')
+        if gids != self.map_gids:
+            self.forget_setup('map_server')
+        self.map_gids = gids
+        # Another bt_navigator instance: the goals of the old one are really gone.
+        gids = sorted(bytes(p.endpoint_gid) for p in self.get_publishers_info_by_topic(NAV_STATUS))
+        if gids:
+            if self.nav_gids and not set(gids) & set(self.nav_gids):
+                self.live_goals.clear()
+                self.handles.clear()
+                self.nav_active = {}
+                if self.core.state == 'running':
+                    self.fail_goal('nav2_gone')
+            self.nav_gids = gids
+
+    def forget_setup(self, name):
+        """Its answer, and one still on the way, belong to an earlier instance."""
+        self.setup.pop(name, None)
+        self.setup_calls.pop(name, None)
+
+    def check_setup(self):
+        for name, params in SETUP_NODES.items():
+            c = self.setup_clients.get(name)
+            if c is None:
+                c = self.setup_clients[name] = self.create_client(GetParameters, f'/{name}/get_parameters')
+            old = self.setup_calls.get(name)
+            if old is not None and not old[0].done():
+                if self.mono() - old[1] < SETUP_TIMEOUT_S:
+                    continue
+                c.remove_pending_request(old[0])     # that server is gone; ask again
+            self.setup_calls.pop(name, None)
+            if c.service_is_ready():
+                fut = c.call_async(GetParameters.Request(names=params))
+                self.setup_calls[name] = (fut, self.mono())
+                fut.add_done_callback(self.guarded(lambda f, n=name: self.on_setup(f, n)))
+
+    def on_setup(self, fut, name):
+        call = self.setup_calls.get(name)
+        if call is None or call[0] is not fut:       # asked before a restart: not this instance's answer
+            return
+        if not fut.cancelled() and fut.exception() is None and fut.result() is not None:
+            self.setup[name] = call[1], [{ParameterType.PARAMETER_STRING: v.string_value,
+                                 ParameterType.PARAMETER_BOOL: v.bool_value,
+                                 ParameterType.PARAMETER_DOUBLE: v.double_value}.get(v.type) for v in fut.result().values]
+
+    def setup_of(self, name):
+        """The parameters, or None when the answer is older than SETUP_MAX_AGE_S (counted from the question)."""
+        t, got = self.setup.get(name, (-math.inf, None))
+        return got if self.mono() - t <= SETUP_MAX_AGE_S else None
+
+    def setup_problem(self):
+        want = self.core.map_name
+        for name in ('rtabmap', 'map_server'):
+            got = self.setup_of(name)
+            if not got:
+                return f'{name}_not_verified'
+            if not want or not isinstance(got[0], str) or Path(got[0]).stem != want:
+                return 'wrong_map'
+        got = self.setup_of('autonav_mode')
+        if not got:
+            return 'autonav_not_verified'
+        if len(got) != 3 or got[0] is not True or not finite(got[1]) or got[1] > self.core.limits.max_speed + 1e-6:
+            return 'motion_permit_not_enforced'
+        if got[2] is not True:
+            return 'position_wait_not_enabled'
+        return None
 
     def inputs(self):
         now = self.mono()
-        pose, age = None, math.inf
+        pose, age, odom = None, math.inf, None
         try:
             t = self.tf.lookup_transform('map', 'base_link', Time())
-            q = t.transform.rotation
-            pose = (t.transform.translation.x, t.transform.translation.y,
-                    math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+            pose = (t.transform.translation.x, t.transform.translation.y, yaw_of(t.transform.rotation))
             st = Time.from_msg(t.header.stamp)
-            if st.nanoseconds == 0:
-                age = 0.0 if self.allow_static_tf else math.inf          # static TF is not localisation
-            else:
-                tf_age = (self.get_clock().now() - st).nanoseconds * 1e-9
-                age = math.inf if tf_age < -0.2 else max(0.0, tf_age)    # future stamp = invalid
-            if not self.allow_static_tf:
-                age = max(age, now - self.loc_t)                         # RTAB-Map must be localising
+            tf_age = (self.get_clock().now() - st).nanoseconds * 1e-9    # static (stamp 0) => decades old
+            age = math.inf if tf_age < -FUTURE_S else max(0.0, tf_age)
+            # odometry at the TF's OWN stamp: tf_mismatch must not depend on which of the two is newer
+            odom = self.odom_at(st)
         except Exception:
             pass
         try:
@@ -185,19 +338,25 @@ class NavManager(Node):
             pass
         vs = self.vs
         latched, self.exit_latched = self.exit_latched, False
+        problem = 'two_localisers' if len(self.info_gids or ()) > 1 else self.loc.problem(now, pose, odom)
+        if problem is None and now - self.loc_t > self.loc.limits.info_stale_s:
+            problem = 'rtabmap_silent'               # frames come up to 1.9 s apart (12-24): not pose_max_age_s
+        if self.loc.losses != self.loc_losses:       # lost since the last tick, even if back already
+            self.loc_losses = self.loc.losses
+            problem = problem or self.loc.lost_reason or 'position_jump'
         return Inputs(px4_autonav=bool(vs and vs.nav_state == self.autonav_state) and not latched,
                       px4_armed=bool(vs and vs.arming_state == VehicleStatus.ARMING_STATE_ARMED) and not latched,
                       px4_age_s=now - self.vs_t, pose=pose, pose_age_s=age,
-                      fix_age_s=now - self.fix_t,
+                      fix_age_s=now - self.loc.fix_t, loc_problem=problem, setup_problem=self.setup_problem(),
                       eph=self.eph if now - self.eph_t <= EPH_MAX_AGE_S else None,
                       poll_age_s=now - self.ka_seen)
 
     # ------------------------------------------------------------ loop
     def tick(self):
+        for st in sorted(self.matches):
+            self.pair(st)
         inp = self.inputs()
         self.run(self.core.tick(self.mono(), inp))
-        if self.core.motion_permitted():
-            self.permit_pub.publish(Header(stamp=self.get_clock().now().to_msg(), frame_id='permit'))
         now_wall = time.time()
         cmds = sorted((self.spool / 'cmd').glob('*.json'))
         for f in cmds[:CMDS_PER_TICK]:
@@ -214,6 +373,11 @@ class NavManager(Node):
                 self.reply(rid, {'ok': False, 'error': f'command expired ({age:.0f} s old), not executed'})
             else:
                 self.handle_cmd(rid, req, inp)
+        # Last: a Stop in this very tick must win.
+        self.watch_goals()
+        if self.settled():
+            self.permit_pub.publish(Header(stamp=self.get_clock().now().to_msg(),
+                                           frame_id=f'{self.session}:{self.goal_gen}'))
         for f in (self.spool / 'reply').glob('*.json'):
             try:
                 if now_wall - f.stat().st_mtime > REPLY_MAX_AGE_S:
@@ -263,7 +427,7 @@ class NavManager(Node):
 
     def write_status(self):
         write_atomic(self.spool / 'status.json', {**self.core.status(self.mono()), 'stamp_utc': time.time(),
-                                                  'outstanding_goals': len(self.handles)})
+                                                  'outstanding_goals': len(self.live_goals)})
 
     def refresh_speed_limit(self):
         # Volatile QoS: a controller (re)start can miss the first one. Never publish 0 (= no limit).
@@ -297,12 +461,53 @@ class NavManager(Node):
         self.cancel_goal()
         self.run(self.core.nav_result(False, self.mono(), code=code))
 
+    def watch_goals(self):
+        """No permit until the new goal is accepted and every replaced one is over (its /cmd_vel would be
+        obeyed too). Bounded: a leg that does not settle fails."""
+        if self.settled():
+            self.goal_t = self.mono()
+        elif self.core.state == 'running':
+            if not self.nav.server_is_ready():       # its goals stay in live_goals: not seen ends, only lost sight of
+                self.fail_goal('nav2_gone')
+            elif self.mono() - self.goal_t > GOAL_SETTLE_S:
+                self.fail_goal('goal_not_settled')
+
+    def ours(self):
+        """(id, when Nav2 accepted it) of the current goal; (None, inf) before that."""
+        gh = self.handles.get(self.goal_gen)
+        gid = bytes(gh.goal_id.uuid) if gh else None
+        return gid, self.nav_active.get(gid, math.inf)
+
+    def on_nav_status(self, m):
+        now, (gid, _) = alive(m), self.ours()
+        if set(self.nav_active) - set(now) - {gid}:
+            self.other_t = self.mono()               # another goal just ended: its speed fades from HERE
+        self.nav_active = now
+
+    def on_fp_status(self, m):
+        now, (_, since) = alive(m), self.ours()
+        if any(t < since for g, t in self.fp_active.items() if g not in now):
+            self.other_t = self.mono()
+        self.fp_active = now
+
+    def settled(self):
+        """Our goal is accepted and is the ONLY thing Nav2 is driving, by our books and by Nav2's own."""
+        ours, since = self.ours()                    # a path accepted before our goal is an older goal's
+        old_path = any(t < since for t in self.fp_active.values())
+        if set(self.live_goals) - {self.goal_gen} or set(self.nav_active) - {ours} or old_path:
+            self.other_t = self.mono()
+        return self.core.motion_permitted() and ours is not None and self.nav.server_is_ready() and \
+            set(self.live_goals) == {self.goal_gen} and set(self.nav_active) == {ours} and \
+            len(self.fp_active) <= 1 and self.mono() - self.other_t >= QUIET_S      # 2 paths = a replan, a moment
+
     def send_goal(self, x, y, yaw):
         self.goal_gen += 1
         gen = self.goal_gen
+        self.goal_t = self.mono()
         if not self.nav.server_is_ready():
             self.fail_goal('nav2_not_ready')
             return
+        self.live_goals[gen] = self.goal_t
         fut = self.nav.send_goal_async(NavigateToPose.Goal(pose=self.pose_msg(x, y, yaw)),
                                        feedback_callback=lambda fb: gen == self.goal_gen and
                                        self.core.nav_feedback(fb.feedback.distance_remaining))
@@ -311,6 +516,7 @@ class NavManager(Node):
     def on_accept(self, fut, gen):
         gh = fut.result()
         if not gh.accepted:
+            self.live_goals.pop(gen, None)
             if gen == self.goal_gen:
                 self.fail_goal('goal_rejected')    # the replaced goal must not keep driving either
             return
@@ -318,12 +524,20 @@ class NavManager(Node):
         gh.get_result_async().add_done_callback(self.guarded(lambda f: self.on_result(f, gen)))
         if gen != self.goal_gen:                     # replaced or cancelled meanwhile
             gh.cancel_goal_async()
+        elif self.mono() - self.goal_t > GOAL_SETTLE_S:
+            self.fail_goal('goal_not_settled')       # too late, whether or not a tick has noticed
+        else:
+            self.core.goal_accepted()
 
     def on_result(self, fut, gen):
-        self.handles.pop(gen, None)                  # terminal: no longer outstanding
+        res = fut.result()
+        if res is None or res.status not in TERMINAL:
+            return                                   # not an end: it stays outstanding, watch_goals decides
+        self.other_t = self.mono()
+        self.handles.pop(gen, None)
+        self.live_goals.pop(gen, None)
         if gen != self.goal_gen:
             return
-        res = fut.result()
         ok = res.status == GoalStatus.STATUS_SUCCEEDED
         code = None if ok else (getattr(res.result, 'error_code', None) or f'status_{res.status}')
         # Re-check every safety rule on FRESH inputs before the next leg can be dispatched.
@@ -332,6 +546,8 @@ class NavManager(Node):
 
     def cancel_goal(self):
         self.goal_gen += 1                           # drop any in-flight accept/result
+        self.other_t = self.mono()
+        self.permit_pub.publish(Header(stamp=self.get_clock().now().to_msg(), frame_id='revoke'))
         for gh in list(self.handles.values()):       # every outstanding goal, not just the latest
             gh.cancel_goal_async()
 

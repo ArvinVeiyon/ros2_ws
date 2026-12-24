@@ -495,6 +495,19 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - **Start sequence (Vinoth 12-24):** arming and entering AutoNav never drive. Start needs PX4 **armed
   AND in AutoNav**, localised on the loaded map (a fresh pose AND a map match RTAB-Map ACCEPTED in the last
   5 s, `fix_max_age_s`, from its `/info`; a published pose alone is not enough, 12-24), and `eph` ≤ 3.0 m.
+- **What "localised" means (`localisation.py`, 12-24, after the Codex review):**
+  - 3 accepted matches in a row that ALL agree, over ≥ 1 s, compared through odometry (0.30 m / 15°).
+  - Any later match that jumps more than that, an RTAB-Map restart, a second RTAB-Map, `/info` or
+    `/localization_pose` silent for 2.5 s (longest gap on replays: 1.9 s), 5 s without a match, or a TF pose that is not the matched one ⇒ not localised ⇒ stop. Then 3 new matches are needed.
+  - ⚠️ It cannot catch a place that looks the same and matches consistently: the operator confirms the
+    rover marker on the map before the first Start.
+- **The setup is checked, not assumed (asked every 1 s, an answer older than 4 s counts as none, `setup_problem`):** RTAB-Map's `database_path` and the map
+  server's `yaml_filename` must name the manager's map; `autonav_mode` must run with the permit required at
+  ≤ 0.30 m/s and the position wait on. Anything else, or no answer, refuses Start and stops a drive.
+  ⚠️ Only the map NAME is compared: replacing a map by another under the same name is not noticed.
+- **No motion before Nav2 accepts the goal:** the permit starts only then, and only while that is the ONLY
+  live goal on Nav2's own status topic (another client's goal withdraws it too). After a goal ends, the next one
+  waits 2 s (`QUIET_S`): Nav2's smoother still sends the old speed for up to 1.6 s. So a mission pauses ~2 s per stop. An old goal that will not end ⇒ `goal_not_settled` after 3 s, no motion.
   Driving stops on the same rule and holds until a new Start. It fails closed. ⛔ The
   companion never arms.
 - **Keep the plan after a stop (like PX4 Mission):**
@@ -517,11 +530,16 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 **Guaranteed stops live in `autonav_mode` (C6), downstream of Nav2, not here:**
 - **Motion permit** (`motion_permit.required`): `/nav_manager/motion_permit` at 10 Hz only while a leg
   is driven. Without it, `/cmd_vel` is zeroed within 0.3 s. That covers a dead manager, a lost cancel
-  or an orphaned goal.
+  or an orphaned goal. The 0.3 s counts from the permit's own stamp (⚠️ needs both Pis' clocks
+  in sync), each goal has its own permit id, a stop sends `revoke`, and a `/cmd_vel` older than the current
+  permit never passes (`motion_permit.hpp`, 12-24).
 - **Position wait** (`position_wait.enabled`, `position_wait.hpp`): zero output above `eph` 3.5 m, or
   when the position is stale or invalid. Release only after ≤ 3.0 m for 3 s. PX4 drops to Land at 5 m
   and the rover holds its last throttle (autonav_reference §10), so that throttle must already be zero.
-- **Both default OFF.** The map-frame stack must run with them ON. Deploying them is the operator's go.
+- **Both default OFF.** The map-frame stack must run with them ON: `autonav_mode/config/map_nav.yaml`, not loaded
+  by the `rover-autonav-mode` service yet. Deploying it is the operator's go.
+- ⛔ Never `colcon build` `autonav_mode` in `~/ros2_ws` to try something: the live service runs that very file.
+  Build with `--build-base`/`--install-base` elsewhere.
 
 **Deploy prerequisites, in order:**
 1. A map, with localisation that passes (`tools/map_eval.sh`, §E1b).
@@ -537,8 +555,11 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 4. Outdoor safety tests.
 
 **Tests (offline, domain 42):**
-- `test/test_core.py`: 43 tests.
-- `test/offline/integ_test.sh`: real Nav2 on house_map_v4 + `fake_px4.py`.
+- `test/test_core.py`, `test/test_localisation.py`: 65 tests. `autonav_mode`: gtests for the permit and the wait.
+- `test/offline/safety_test.py`: the real manager against injected faults (jumps, disagreeing matches, restarts,
+  silence, wrong map, permit off, late, ignored or foreign Nav2 goals, Nav2 gone). Run parts `1` and `2` together, ~1 min.
+- `test/offline/integ_test.sh`: real Nav2 on house_map_v4 + `fake_px4.py`. All of them exit non-zero on failure.
+- ⚠️ Not covered offline: the wheels themselves. That is the stop test above.
 - `test/offline/cli_test.sh`: through `rover-map`. ⚠️ It writes then deletes `house_map_v4` places and
   missions on ROZ-NAV2.
 
@@ -862,14 +883,18 @@ tools/reloc_check.sh ~/rover_data/maps/house_map_v6.db <reloc_test bag dir>   # 
 To compare relocalization setups in one go (2026-12-24, on ROZ-NAV2 where the bags are, rover idle):
 ```bash
 tools/map_eval.sh ~/rover_data/maps/house_map_v6.db <reloc_test bag dir> --self <map bag dir>
-#   variants vis (camera only) · icp (camera + D500 ICP) · visicp (Reg/Strategy 2); one table at the end
+#   variants vis (camera only) · icp (camera + D500 ICP) · visicp (Reg/Strategy 2) = THE LIVE SETUP; one table at the end
+#   add --legacy-crop for maps built before 2026-12-24 (35 % image crop: house_map_v4, Indoor_House)
 ```
 - Columns: fixes and fix ratio, time to the first fix, longest gap, and **jumps** (each fix vs the
   previous one carried by odometry: the ruler a relocalization bag has with no ground truth).
 - With `--self`: accuracy vs the map's **optimised** poses (`rtabmap-export`, never `Node.pose`).
 - **Agreement** between variants: camera-only and ICP use different sensors, so close agreement is
   evidence both are right.
-- Raw numbers only; the pass rule is the operator's (`RELOC_MIN_ACCEPT_RATIO`).
+- **PASS RULE lines (operator, 12-24):** on visicp, EVERY relocalization bag has matched / total ≥ 0.95 after the
+  first fix with ≥ 100 frames after it. No fix = fail; the map's own bag never counts. ⚠️ It counts ACCEPTED
+  matches; the same line shows where the live rules would have seen the position jump.
+- `inputs.sha256` in the result folder records which map and settings files were judged.
 - Runtime ≈ (reloc bag + map bag) × number of variants, plus ~35 s per run.
 
 ## E2. Replay-mapping

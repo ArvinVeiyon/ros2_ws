@@ -40,14 +40,22 @@ rtabmap:
     # shape, objects and floor all correct, and walls are SINGLE lines.
     database_path: "/home/roz/rover_data/maps/house_map_v4.db"
 
+    # 🔴 RTAB-Map takes every parameter NOT set here from the map database. Camera-only (0) must be said out
+    # loud: on a lidar-built map it silently became ICP without a scan and matched nothing (12-24).
+    # rtabmap_lidar.yaml and rtabmap_visicp.yaml override it.
+    Reg/Strategy: "0"
+    Reg/Force3DoF: "true"
+    RGBD/LoopClosureIdentityGuess: "false"
+    RGBD/NeighborLinkRefining: "false"
+
     # LOCALIZATION ONLY - do not add new nodes to the map.
     Mem/IncrementalMemory: "false"
     Mem/InitWMWithAllNodes: "true"
 
-    # Same masking as the mapping run: the bottom 35% of every colour frame is the
-    # rover's own top plate. Leaving it in poisons matching.
-    Kp/RoiRatios: "0.0 0.0 0.0 0.35"
-    Vis/RoiRatios: "0.0 0.0 0.0 0.35"
+    # Must equal the mapping run (rtabmap_mapping.yaml): no crop since 2026-12-24. ⚠️ Maps built BEFORE that
+    # (house_map_v4, Indoor_House) also need rtabmap_legacy_crop.yaml, loaded last.
+    Kp/RoiRatios: "0.0 0.0 0.0 0.0"
+    Vis/RoiRatios: "0.0 0.0 0.0 0.0"
     Vis/MinInliers: "12"
 
     # Relocalization must accept a large correction: wheel/gyro odom drifts 33-44 deg

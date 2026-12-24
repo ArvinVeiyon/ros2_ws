@@ -1,0 +1,6 @@
+# For maps built BEFORE 2026-12-24, with the bottom 35% of the image cropped (house_map_v4, Indoor_House).
+# Load LAST, after the localization files. New maps: do not use.
+rtabmap:
+  ros__parameters:
+    Kp/RoiRatios: "0.0 0.0 0.0 0.35"
+    Vis/RoiRatios: "0.0 0.0 0.0 0.35"

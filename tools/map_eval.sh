@@ -1,24 +1,26 @@
 #!/usr/bin/env bash
 # Compare relocalization setups on a NEW map, from the evening mapping drive, in one go:
-#   tools/map_eval.sh <map.db> <reloc_bag> [--self <mapping_bag>] [--variants vis,icp,visicp] [--out DIR]
+#   tools/map_eval.sh <map.db> <reloc_bag> [--self <mapping_bag>] [--variants vis,icp,visicp] [--legacy-crop] [--out DIR]
 # <reloc_bag> = the SEPARATE 1-2 min drive from another start spot (the honest relocalization test).
 # --self      = also replay the bag that BUILT the map: accuracy against the map's OPTIMISED poses
 #               (rtabmap-export, never Node.pose -- indoor_mapping_slam §18). Long: ~bag length per variant.
 # Variants (localization mode, each on its own COPY of the map):
 #   vis    camera only        rtabmap_localization.yaml                              (Reg/Strategy 0)
 #   icp    camera + D500 ICP  + rtabmap_lidar.yaml                                   (Reg/Strategy 1)
-#   visicp visual then ICP    + rtabmap_lidar.yaml + Reg/Strategy 2, no identity guess
+#   visicp visual then ICP    + rtabmap_lidar.yaml + rtabmap_visicp.yaml = THE LIVE SETUP (Reg/Strategy 2)
+# --legacy-crop = map built before 2026-12-24, with the 35 % image crop (rtabmap_legacy_crop.yaml)
 # Then tools/map_eval.py scores every run and prints one table (raw numbers; the pass rule is the
 # operator's: RELOC_MIN_ACCEPT_RATIO in rover_map.py).
 # Safety class: read-only / host. Domain 42, localhost only; the real map is never written.
 # Run it where the bags are (ROZ-NAV2, ~/rover_data/field/<bag>), with the rover idle.
 set -u
 map="${1:?map.db}"; reloc="${2:?reloc bag dir}"; shift 2
-self=""; variants="vis,icp,visicp"; out=""
+self=""; variants="vis,icp,visicp"; out=""; crop=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --self) self="${2:?--self needs a bag}"; shift 2 ;;
     --variants) variants="${2:?}"; shift 2 ;;
+    --legacy-crop) crop=1; shift ;;
     --out) out="${2:?}"; shift 2 ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
@@ -41,12 +43,7 @@ if [ -n "$self" ]; then
   rm -f "$out/gt/map.db"
   ls "$out"/gt/*_poses.txt >/dev/null 2>&1 || { echo "REFUSED: rtabmap-export gave no poses ($out/gt/export.log)"; exit 3; }
 fi
-cat >"$out/visicp.yaml" <<'EOF'
-rtabmap:
-  ros__parameters:
-    Reg/Strategy: "2"                      # visual estimate, refined by ICP
-    RGBD/LoopClosureIdentityGuess: "false" # the visual estimate is the guess
-EOF
+sha256sum "$map" "$ws"/src/rover_nav2/config/rtabmap_*.yaml >"$out/inputs.sha256"   # what was judged
 
 pids=()
 cleanup() { for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null; done
@@ -67,7 +64,8 @@ run() {   # run <variant> <bag> <tag>
     params+=(--params-file "$ws/src/rover_nav2/config/rtabmap_lidar.yaml")
     topics+=(/scan_lidar); remaps+=(-r scan:=/scan_lidar)
   fi
-  [ "$v" = visicp ] && params+=(--params-file "$out/visicp.yaml")
+  [ "$v" = visicp ] && params+=(--params-file "$ws/src/rover_nav2/config/rtabmap_visicp.yaml")
+  [ -n "$crop" ] && params+=(--params-file "$ws/src/rover_nav2/config/rtabmap_legacy_crop.yaml")
   if grep -q "/camera/color/image_raw/compressed " <<<"$info"; then
     setsid python3 "$ws/tools/jpeg_to_raw.py" >"$w/jpeg.log" 2>&1 & pids+=($!)
     topics+=(/camera/color/image_raw/compressed)
@@ -79,7 +77,9 @@ run() {   # run <variant> <bag> <tag>
     -p use_sim_time:=true -p database_path:="$w/map.db" "${remaps[@]}" >"$w/rtabmap.log" 2>&1 & pids+=($!)
   sleep 25                                  # restore the DB first
   echo "  $(date +%T) $3 $v: replaying $(basename "$bag") ..."
-  ros2 bag play "$bag" --clock --read-ahead-queue-size 2000 --topics "${topics[@]}" >"$w/play.log" 2>&1
+  ros2 bag play "$bag" --clock --read-ahead-queue-size 2000 --topics "${topics[@]}" >"$w/play.log" 2>&1 ||
+    echo "bag play failed" >"$w/FAILED"
+  kill -0 "${pids[-1]}" 2>/dev/null || echo "rtabmap died" >"$w/FAILED"
   sleep 10; cleanup
   rm -f "$w/map.db"                         # a copy; keeps the result folder small
   echo "  $(date +%T) $3 $v: $(grep -E 'frames' "$w/count.log")"
@@ -90,3 +90,8 @@ for v in "${vs[@]}"; do run "$v" "$reloc" reloc; done      # the honest test fir
 if [ -n "$self" ]; then for v in "${vs[@]}"; do run "$v" "$self" self; done; fi
 trap - EXIT
 python3 "$ws/tools/map_eval.py" "$out" | tee "$out/summary.txt"
+missing=""                                  # a skipped or crashed run must not pass unnoticed
+for b in reloc ${self:+self}; do for v in "${vs[@]}"; do
+  [ "$(wc -l 2>/dev/null <"$out/${b}_$v/info.csv" || echo 0)" -gt 1 ] && [ ! -e "$out/${b}_$v/FAILED" ] || missing+=" ${b}_$v"
+done; done
+[ -z "$missing" ] || { echo "INCOMPLETE, no or partial result for:$missing" | tee -a "$out/summary.txt"; exit 1; }

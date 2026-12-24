@@ -3,6 +3,7 @@ import math
 from rover_nav_manager.core import Inputs, Limits, NavCore
 
 OK = dict(px4_autonav=True, px4_armed=True, px4_age_s=0.1, pose=(0.0, 0.0, 0.0), pose_age_s=0.1, fix_age_s=0.5,
+          loc_problem=None, setup_problem=None,
           eph=0.5, poll_age_s=0.2)
 DISARMED_MANUAL = dict(OK, px4_autonav=False, px4_armed=False)
 G = [{'x': 1.0, 'y': 2.0}]
@@ -18,6 +19,8 @@ def running_goto(core=None, now=0.0):
     r, a = core.start(now, inp())
     assert r['ok'] and core.state == 'running'
     assert ('send_goal', 1.0, 2.0, None) in a and ('speed_limit', 0.30) in a
+    assert not core.motion_permitted()                                # not before Nav2 accepts the goal
+    core.goal_accepted()
     return core
 
 
@@ -54,7 +57,8 @@ def test_start_refused_unless_plan_and_px4_ready():
                        ({'px4_age_s': 5.0}, 'px4_status_stale'), ({'pose': None}, 'not_localised'),
                        ({'pose_age_s': 3.0}, 'not_localised'),
                        ({'fix_age_s': math.inf}, 'not_localised'), ({'fix_age_s': 5.1}, 'not_localised'),
-                       ({'fix_age_s': math.nan}, 'not_localised'), ({'eph': 4.0}, 'eph_too_high'),
+                       ({'fix_age_s': math.nan}, 'not_localised'), ({'loc_problem': 'confirming'}, 'not_localised'),
+                       ({'setup_problem': 'wrong_map'}, 'wrong_map'), ({'eph': 4.0}, 'eph_too_high'),
                        ({'eph': None}, 'no_eph')]:
         c = NavCore()
         c.load('goto', G, 0.0)
@@ -283,10 +287,12 @@ def test_motion_permit_only_while_driving():
     c.load('mission', [{'x': 1, 'y': 0, 'wait_s': 5}, {'x': 2, 'y': 0}], 0.0)
     assert not c.motion_permitted()
     c.start(0.0, inp())
+    c.goal_accepted()
     assert c.motion_permitted()
     c.nav_result(True, 1.0)
     assert c.state == 'waiting' and not c.motion_permitted()
     c.tick(7.0, inp())
+    c.goal_accepted()
     assert c.motion_permitted()
     c.tick(8.0, inp(px4_autonav=False))
     assert not c.motion_permitted()
@@ -454,10 +460,43 @@ def test_driving_stops_when_the_last_match_is_too_old():
     assert c.tick(3.0, inp(fix_age_s=0.2)) == [] and c.state == 'holding'      # match back: hold, never drive on
     assert c.tick(4.0, inp()) == [] and not c.motion_permitted()
     assert c.start(5.0, inp(fix_age_s=9.0))[0]['reason'] == 'not_localised' and c.resumable()
-    assert c.start(6.0, inp())[0]['ok'] and c.motion_permitted()
+    assert c.start(6.0, inp())[0]['ok'] and not c.motion_permitted()
+    c.goal_accepted()
+    assert c.motion_permitted()
 
 
 def test_no_match_for_long_ends_as_position_lost():
     c = running_goto()
     c.tick(1.0, inp(fix_age_s=6.0))
     assert c.tick(32.0, inp(fix_age_s=37.0)) == [('cancel',)] and c.reason == 'position_lost' and c.resumable()
+
+
+def test_position_lost_during_a_wait_still_restarts_the_wait():       # Codex 12-24, finding 7
+    for end in (inp(), inp(px4_armed=False)):                          # recovered, or stopped while waiting for it
+        c = NavCore()
+        c.load('mission', [{'x': 1, 'y': 0, 'wait_s': 60}, {'x': 2, 'y': 0}], 0.0)
+        c.start(0.0, inp())
+        c.nav_result(True, 1.0)
+        c.tick(2.0, inp(fix_age_s=9.0))
+        c.tick(3.0, end)
+        assert c.resumable() and c.status(3.0)['job']['resume'] == 'restart_wait'
+        r, a = c.start(4.0, inp())
+        assert r['ok'] and a == [('speed_limit', 0.30)] and c.state == 'waiting' and not c.motion_permitted()
+    c = running_goto()                                                 # lost while DRIVING: re-plan as before
+    c.tick(2.0, inp(fix_age_s=9.0))
+    c.tick(3.0, inp())
+    assert c.status(3.0)['job']['resume'] == 'replan_to_goal'
+
+
+def test_wrong_setup_while_driving_stops():
+    c = running_goto()
+    assert c.tick(1.0, inp(setup_problem='wrong_map')) == [('cancel',)] and c.reason == 'wrong_map' and c.resumable()
+
+
+def test_each_leg_needs_its_own_goal_acceptance():
+    c = NavCore()
+    c.load('mission', [{'x': 1, 'y': 0}, {'x': 2, 'y': 0}], 0.0)
+    c.start(0.0, inp())
+    c.goal_accepted()
+    c.nav_result(True, 1.0)
+    assert c.state == 'running' and not c.motion_permitted()

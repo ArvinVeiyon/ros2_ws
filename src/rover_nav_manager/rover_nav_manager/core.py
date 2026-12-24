@@ -8,7 +8,9 @@ Inputs the node supplies each tick (Inputs):
   px4_autonav  PX4 nav_state == AutoNav (EXTERNAL1)       px4_armed   arming_state == ARMED
   px4_age_s    age of the last vehicle_status (inf = never)
   pose         (x, y, yaw) of base_link in `map`, or None  pose_age_s  age of map->odom / pose
-  fix_age_s    age of the last match with the saved map RTAB-Map ACCEPTED (inf = none since it started)
+  fix_age_s    age of the last AGREED match with the saved map (inf = none since RTAB-Map started)
+  loc_problem  localisation.LocMonitor's verdict on the pose Nav2 uses, None = confirmed
+  setup_problem  wrong map loaded, or the downstream motion permit is not enforced; None = verified
   eph          PX4 vehicle_local_position.eph (m) or None
   poll_age_s   seconds since G-Control last polled nav-status (keep-alive)
 
@@ -35,7 +37,11 @@ a random value, so a Start from before a manager restart can never match. Opaque
 
 LOCALISED = AN ACCEPTED MAP MATCH (Vinoth, 2026-12-24): a fresh pose is not enough. RTAB-Map publishes one on
 every frame, also before its first match (Indoor_House reloc 2: 16 poses ~3.5 m off). So Start is refused
-`not_localised` until a match was accepted, and driving stops when the last one is older than fix_max_age_s.
+`not_localised` until several matches agree (localisation.py), and driving stops on a position jump or when
+the last match is older than fix_max_age_s.
+
+MOTION ONLY FOR AN ACCEPTED GOAL (Codex 2026-12-24, finding 6): between Start and Nav2 accepting the new goal
+an older one may still be producing /cmd_vel, so motion_permitted() waits for goal_accepted().
 """
 
 import math
@@ -74,6 +80,8 @@ class Inputs:
     pose: tuple = None
     pose_age_s: float = math.inf
     fix_age_s: float = math.inf
+    loc_problem: str = 'no_match'
+    setup_problem: str = 'not_verified'
     eph: float = None
     poll_age_s: float = 0.0
 
@@ -99,6 +107,7 @@ class Job:
     distance_remaining: float = None
     plan_id: str = None
     stopped_waiting: bool = False      # stopped during a wait => the resume restarts that wait
+    goal_accepted: bool = False        # Nav2 accepted the goal of the current leg
 
 
 def finite(v):
@@ -140,9 +149,16 @@ class NavCore:
 
     # ---------------------------------------------------------------- start conditions
     def localised(self, inp):
-        """Fresh pose AND a recent accepted map match. Written so that a NaN age counts as not localised."""
-        return inp.pose is not None and inp.pose_age_s <= self.limits.pose_stale_s \
+        """Fresh pose AND a recent agreed map match. Written so that a NaN age counts as not localised."""
+        return inp.loc_problem is None and inp.pose is not None and inp.pose_age_s <= self.limits.pose_stale_s \
             and inp.fix_age_s <= self.limits.fix_max_age_s
+
+    def _loc_reason(self, inp):
+        if self.localised(inp):
+            return None
+        if inp.loc_problem is not None:
+            return inp.loc_problem
+        return 'match_too_old' if inp.pose is not None and inp.pose_age_s <= self.limits.pose_stale_s else 'pose_stale'
 
     def _start_refusal(self, inp):
         if inp.px4_age_s > self.limits.px4_stale_s:
@@ -151,6 +167,8 @@ class NavCore:
             return 'px4_not_in_autonav'
         if not inp.px4_armed:
             return 'not_armed'                       # the companion never arms
+        if inp.setup_problem is not None:
+            return inp.setup_problem
         if not self.localised(inp):
             return 'not_localised'
         if inp.eph is None and self.limits.require_eph:
@@ -227,6 +245,7 @@ class NavCore:
             j.stopped_waiting, j.wait_until = False, now + s['wait_s']
             self.state, self.reason = 'waiting', 'resumed'
             return {'ok': True, 'resumed': True, 'step': j.step}, [('speed_limit', self.limits.max_speed)]
+        j.goal_accepted = False
         self.state, self.reason = 'running', 'resumed'
         return {'ok': True, 'resumed': True, 'step': j.step}, [('speed_limit', self.limits.max_speed),
                                                                ('send_goal', s['x'], s['y'], s['yaw'])]
@@ -255,11 +274,16 @@ class NavCore:
         return {'ok': True, 'was_active': was}, [('cancel',)]
 
     def motion_permitted(self):
-        """True only while a leg is being driven. The node turns this into an expiring permit that
+        """True only while a leg is being driven, for a goal Nav2 has accepted. The node turns this into an expiring permit that
         autonav_mode checks downstream of Nav2 -- so a dead manager or a lost cancel still stops."""
-        return self.state == 'running'
+        return self.state == 'running' and self.job.goal_accepted
 
     # ---------------------------------------------------------------- Nav2 results
+    def goal_accepted(self):
+        """Nav2 accepted the CURRENT goal."""
+        if self.state == 'running':
+            self.job.goal_accepted = True
+
     def nav_feedback(self, distance_remaining):
         if self.job:
             self.job.distance_remaining = distance_remaining
@@ -281,6 +305,7 @@ class NavCore:
     def _next_step(self):
         self.job.step += 1
         self.job.distance_remaining = None
+        self.job.goal_accepted = False
         if self.job.step >= len(self.job.steps):
             self._end('done', None)
             return []
@@ -295,7 +320,9 @@ class NavCore:
 
     def _stop(self, state, reason):
         """Stop but KEEP the job (and any pending re-target plan, which the next Start prefers)."""
-        self.job.stopped_waiting = self.state == 'waiting'
+        # waiting_position already recorded it on the way in (Codex 12-24, finding 7: it was lost there)
+        if self.state != 'waiting_position':
+            self.job.stopped_waiting = self.state == 'waiting'
         self.state, self.reason = state, reason
 
     # ---------------------------------------------------------------- periodic rules
@@ -313,6 +340,8 @@ class NavCore:
             return self._abort('px4_left_autonav')
         if not inp.px4_armed:
             return self._abort('disarmed')
+        if inp.setup_problem is not None:
+            return self._abort(inp.setup_problem)
         if inp.poll_age_s > self.limits.keepalive_s:
             return self._abort('link_lost', state='holding')
         if now - self.job.started > self.limits.max_mission_s:
@@ -323,6 +352,7 @@ class NavCore:
         if pos_bad:
             if self.state != 'waiting_position':
                 self._bump()                        # driving ends here too
+                self.job.stopped_waiting = self.state == 'waiting'
                 self.state, self.reason, self.job.pos_bad_since = 'waiting_position', 'position_bad', now
                 return [('cancel',)]
             if now - self.job.pos_bad_since > self.limits.position_wait_max_s:
@@ -352,7 +382,8 @@ class NavCore:
                 else 'waiting_start'
         st = {'state': state, 'reason': self.reason, 'map': self.map_name,
               'pos_source': 'map' if self.localised(inp) else 'none',
-              'localised': self.localised(inp),
+              'localised': self.localised(inp), 'loc_reason': self._loc_reason(inp),
+              'setup_problem': inp.setup_problem,
               'last_fix_age_s': round(inp.fix_age_s, 1) if math.isfinite(inp.fix_age_s) else None,
               'pose': None if inp.pose is None else {'x': round(inp.pose[0], 3), 'y': round(inp.pose[1], 3),
                                                      'yaw': round(inp.pose[2], 4)},

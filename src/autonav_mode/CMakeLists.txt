@@ -26,10 +26,12 @@ ament_target_dependencies(autonav_mode rclcpp geometry_msgs sensor_msgs nav_msgs
 target_link_libraries(autonav_mode px4_ros2_cpp::px4_ros2_cpp)
 
 install(TARGETS autonav_mode DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_position_wait test/test_position_wait.cpp)
+  ament_add_gtest(test_motion_permit test/test_motion_permit.cpp)
 endif()
 
 ament_package()

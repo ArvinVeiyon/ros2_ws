@@ -13,6 +13,7 @@
   <exec_depend>nav2_msgs</exec_depend>
   <exec_depend>px4_msgs</exec_depend>
   <exec_depend>rtabmap_msgs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
   <test_depend>python3-pytest</test_depend>
 

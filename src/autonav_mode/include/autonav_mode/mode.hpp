@@ -16,6 +16,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "autonav_mode/motion_permit.hpp"
 #include "autonav_mode/position_wait.hpp"
 
 static const std::string kModeName = "AutoNav";
@@ -36,7 +37,7 @@ static constexpr double kCmdVelTimeout = 0.5;  // [s]
 // Default OFF so the odom-frame stack (nav2_forward_flat, no manager) behaves exactly as before;
 // the map-frame stack (nav2_map_nav + manager) must run with it ON.
 static constexpr double kPermitTimeout = 0.3;    // [s] 3 missed permits at 10 Hz
-static constexpr double kPermitMaxSpeed = 0.35;  // [m/s] hard cap while the permit is required
+static constexpr double kPermitMaxSpeed = 0.30;  // [m/s] hard cap while the permit is required (indoor limit)
 
 // POSITION WAIT (2026-12-24): zero output while PX4's eph is near COM_POS_FS_EPH, so the throttle PX4
 // holds after its Land fallback is zero. Logic + rationale: position_wait.hpp. Default OFF (deploying it
@@ -292,10 +293,18 @@ class AutoNavMode : public px4_ros2::ModeBase {
         readOnly(0.1, 1.0));
     _permit_max_speed = node.declare_parameter<double>("motion_permit.max_speed", kPermitMaxSpeed,
         readOnly(0.05, 0.5));
+    _permit = std::make_unique<autonav_mode::MotionPermit>(_permit_timeout);
     if (_permit_required) {
       _permit_sub = node.create_subscription<std_msgs::msg::Header>(
           "/nav_manager/motion_permit", rclcpp::QoS(1),
-          [this](std_msgs::msg::Header::UniquePtr) { _last_permit_time = _steady.now(); });
+          [this](std_msgs::msg::Header::UniquePtr m) {
+            const double age = (_node.get_clock()->now() -
+                rclcpp::Time(m->stamp, _node.get_clock()->get_clock_type())).seconds();
+            if (!_permit->onPermit(_steady.now().seconds(), age, m->frame_id)) {
+              RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
+                  "motion permit ignored: stamp %.2f s old (clocks out of sync?)", age);
+            }
+          });
       RCLCPP_INFO(_node.get_logger(), "motion permit REQUIRED (timeout %.2fs, cap %.2fm/s)",
           _permit_timeout, _permit_max_speed);
     }
@@ -441,12 +450,10 @@ class AutoNavMode : public px4_ros2::ModeBase {
 
     // Motion permit (see kPermitTimeout): no fresh permit => zero, whatever /cmd_vel says.
     if (_permit_required) {
-      const bool permit_fresh = _last_permit_time.nanoseconds() > 0 &&
-          (_steady.now() - _last_permit_time).seconds() < _permit_timeout;
-      if (!permit_fresh) {
+      if (!_permit->allows(_steady.now().seconds(), _last_cmd_time.seconds())) {
         if (speed != 0.f || yaw_rate != 0.f) {
           RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
-              "motion permit stale -- /cmd_vel (%.2f m/s, %.2f rad/s) zeroed", speed, yaw_rate);
+              "motion permit stale, or newer than the command -- /cmd_vel (%.2f m/s, %.2f rad/s) zeroed", speed, yaw_rate);
         }
         speed = 0.f;
         yaw_rate = 0.f;
@@ -871,7 +878,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
   bool _permit_required{false};
   double _permit_timeout{kPermitTimeout};
   double _permit_max_speed{kPermitMaxSpeed};
-  rclcpp::Time _last_permit_time{0, 0, RCL_STEADY_TIME};
+  std::unique_ptr<autonav_mode::MotionPermit> _permit;
   rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr _lpos_sub;
   bool _pos_wait_enabled{false};
   std::unique_ptr<autonav_mode::PositionWait> _pos_wait;

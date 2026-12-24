@@ -1,0 +1,8 @@
+# THE LIVE LOCALIZATION SETUP (Vinoth, 2026-12-24): the camera finds the place, D500 ICP refines it. Load LAST:
+#   rtabmap_localization.yaml + rtabmap_lidar.yaml + rtabmap_visicp.yaml, scan:=/scan_lidar
+# Indoor_House_nocrop: 319/319 + 144/144 frames matched after the first fix. Pure ICP (rtabmap_lidar.yaml
+# alone) scored about the same but once accepted a match ~100 deg off (reloc 1, 155 s).
+rtabmap:
+  ros__parameters:
+    Reg/Strategy: "2"
+    RGBD/LoopClosureIdentityGuess: "false"   # the visual estimate is the guess
