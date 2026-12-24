@@ -217,7 +217,13 @@ class NavManager(Node):
                 r = self.core.load(kind, steps, now, name=req.get('name'), plan_id=req.get('plan_id'))
                 self.reply(rid, {**r, 'status': self.core.status(now)})
         elif cmd == 'start':                        # the ONLY command that drives
-            r, actions = self.core.start(now, inp)
+            pid, seq = req.get('plan_id'), req.get('stop_seq')
+            if not (pid is None or isinstance(pid, str)) or \
+                    not (seq is None or (isinstance(seq, int) and not isinstance(seq, bool))):
+                self.reply(rid, {'ok': False, 'error': 'rejected', 'reason': 'plan_id must be a string, stop_seq an int'})
+                self.write_status()
+                return
+            r, actions = self.core.start(now, inp, plan_id=pid, stop_seq=seq)
             if r.get('ok'):
                 self.ka_seen = now                  # the lease starts with the job
             self.run(actions)

@@ -25,7 +25,8 @@ def running_goto(core=None, now=0.0):
 def test_load_never_drives_and_works_disarmed():
     c = NavCore()
     r = c.load('mission', [{'x': 1, 'y': 0}, {'x': 2, 'y': 0}], 0.0, name='Patrol', plan_id='m1')
-    assert r == {'ok': True, 'accepted': True, 'steps': 2} and c.state == 'loaded'
+    assert {k: r[k] for k in ('ok', 'accepted', 'steps')} == {'ok': True, 'accepted': True, 'steps': 2} and c.state == 'loaded'
+    assert r['plan_id'] == 'm1'                                        # a caller's id is kept
     assert c.tick(1.0, Inputs(**DISARMED_MANUAL)) == [] and not c.motion_permitted()
     assert c.status(1.0)['state'] == 'loaded' and c.status(1.0)['plan']['plan_id'] == 'm1'
 
@@ -349,3 +350,81 @@ def test_cancel_after_stop_drops():
     c.stop()
     c.cancel()
     assert c.state == 'aborted' and not c.resumable()
+
+
+# ------------------------------------------------------------------ START GUARD (Codex R14-1)
+def test_stop_overtaking_an_older_start_makes_it_stale():
+    c = NavCore()
+    c.load('goto', G, 0.0, plan_id='p1')
+    seen = c.status(0.0)['stop_seq']                                  # what G-Control showed the operator
+    assert c.stop()[0]['reason'] == 'no_active_job'                   # the Stop arrives FIRST: nothing to stop...
+    r, a = c.start(0.5, inp(), plan_id='p1', stop_seq=seen)           # ...then the older Start
+    assert (r['reason'], a) == ('stale_start', []) and c.state == 'loaded'
+    assert r['stop_seq'] == seen + 1
+
+
+def test_every_stop_and_cancel_bumps_stop_seq_even_noops():
+    c = NavCore()
+    s0 = c.stop_seq
+    c.stop(); c.stop(); c.cancel(); c.cancel()
+    assert c.stop_seq == s0 + 4
+
+
+def test_safety_stops_bump_stop_seq():
+    for kw in (dict(px4_autonav=False), dict(px4_armed=False), dict(poll_age_s=6.0), dict(eph=4.0)):
+        c = running_goto()
+        s0 = c.stop_seq
+        c.tick(1.0, inp(**kw))
+        assert c.stop_seq == s0 + 1, kw
+    c = running_goto()
+    s0 = c.stop_seq
+    c.nav_result(False, 1.0)
+    assert c.stop_seq == s0 + 1
+
+
+def test_guarded_start_with_current_values_drives():
+    c = NavCore()
+    c.load('goto', G, 0.0, plan_id='p1')
+    r, a = c.start(0.0, inp(), plan_id='p1', stop_seq=c.status(0.0)['stop_seq'])
+    assert r['ok'] and ('send_goal', 1.0, 2.0, None) in a
+
+
+def test_plan_changed_refused():
+    c = NavCore()
+    c.load('goto', G, 0.0, plan_id='p1')
+    c.load('goto', [{'x': 3, 'y': 3}], 1.0, plan_id='p2')            # replaced after the operator looked
+    r, a = c.start(2.0, inp(), plan_id='p1', stop_seq=c.stop_seq)
+    assert (r['reason'], r['plan_id'], a) == ('plan_changed', 'p2', [])
+
+
+def test_guard_checks_the_kept_job_when_resuming():
+    c = NavCore()
+    c.load('goto', G, 0.0, plan_id='p1')
+    c.start(0.0, inp())
+    c.stop()
+    seq = c.stop_seq
+    assert c.start(1.0, inp(), plan_id='zz', stop_seq=seq)[0]['reason'] == 'plan_changed'
+    r, a = c.start(1.0, inp(), plan_id='p1', stop_seq=seq)
+    assert r['resumed'] and a
+
+
+def test_unguarded_start_unchanged():
+    c = NavCore()
+    c.load('goto', G, 0.0)
+    c.stop()
+    assert c.start(0.0, inp())[0]['ok']
+
+
+def test_plan_id_always_a_string_and_unique():
+    c = NavCore()
+    r1 = c.load('goto', G, 0.0)
+    assert isinstance(r1['plan_id'], str) and c.status(0.0)['plan']['plan_id'] == r1['plan_id']
+    c.start(0.0, inp())
+    assert c.status(0.0)['job']['plan_id'] == r1['plan_id']
+    assert NavCore().load('goto', G, 0.0)['plan_id'] != r1['plan_id']
+    assert c.load('goto', G, 1.0, plan_id=5)['reason'].startswith('plan_id must be')
+    assert c.load('goto', G, 1.0, plan_id='')['ok'] is False
+
+
+def test_stop_seq_differs_across_restarts():
+    assert len({NavCore().stop_seq for _ in range(5)}) == 5

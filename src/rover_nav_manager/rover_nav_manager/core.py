@@ -25,9 +25,17 @@ Nothing resumes by itself -- re-entering AutoNav shows 'waiting_start'; only `st
 from where the rover is to the current step's goal (a wait that was running restarts in full). The kept job is
 dropped only by a new load, `cancel`, or a manager restart (`stop` = the operator's stop: same as a safety stop); the 10-min expiry applies only to a plan never
 started. Each Start gets the full max_mission_s.
+
+START GUARD (Codex R14-1, WSL 2026-12-24): G-Control's Stop and Start are separate SSH calls, so a Stop can
+reach us BEFORE an older Start (Stop finds no job; the late Start then drives). `stop_seq` counts every
+stop/cancel call (no-ops included) and every safety stop; `start` refuses `stale_start` when the caller's
+stop_seq differs, and `plan_changed` when its plan_id is not the plan Start would drive. stop_seq starts at
+a random value, so a Start from before a manager restart can never match. Opaque: compare for equality only.
 """
 
 import math
+import random
+import uuid
 from dataclasses import dataclass, field
 
 # Reported states. 'loaded' shows as 'waiting_start' (or 'waiting_position') once PX4 is armed in AutoNav.
@@ -118,6 +126,10 @@ class NavCore:
         self.job = None
         self.plan = None
         self.last = Inputs()
+        self.stop_seq = random.randint(1_000_000, 999_999_999)
+
+    def _bump(self):
+        self.stop_seq += 1
 
     # ---------------------------------------------------------------- start conditions
     def _start_refusal(self, inp):
@@ -152,16 +164,25 @@ class NavCore:
             return {'ok': False, 'error': 'rejected', 'reason': err}
         if kind == 'goto' and len(steps) != 1:
             return {'ok': False, 'error': 'rejected', 'reason': 'goto takes exactly one goal'}
+        if plan_id is None:
+            plan_id = f'auto-{uuid.uuid4().hex[:10]}'    # always a string, never repeats across restarts
+        elif not (isinstance(plan_id, str) and 1 <= len(plan_id) <= 64 and plan_id.isprintable()):
+            return {'ok': False, 'error': 'rejected', 'reason': 'plan_id must be a printable string of 1-64 chars'}
         if self._active() and not (kind == 'goto' and self.job.kind == 'goto'):
             return {'ok': False, 'error': 'rejected', 'reason': f'a {self.job.kind} is active -- nav-cancel first'}
         self.plan = Plan(kind=kind, steps=steps, name=name, plan_id=plan_id, loaded=now)
         if not self._active():
             self.state, self.reason, self.job = 'loaded', None, None
-        return {'ok': True, 'accepted': True, 'steps': len(steps)}
+        return {'ok': True, 'accepted': True, 'steps': len(steps), 'plan_id': plan_id}
 
-    def start(self, now, inp):
+    def start(self, now, inp, plan_id=None, stop_seq=None):
         """nav-start: the ONLY thing that makes the rover drive. A newer loaded plan wins; otherwise a
-        stopped job continues at its current step."""
+        stopped job continues at its current step. plan_id / stop_seq = the START GUARD (None = unguarded)."""
+        if stop_seq is not None and stop_seq != self.stop_seq:
+            return {'ok': False, 'error': 'refused', 'reason': 'stale_start', 'stop_seq': self.stop_seq}, []
+        effective = self.plan if self.plan is not None else (self.job if self.resumable() else None)
+        if plan_id is not None and effective is not None and effective.plan_id != plan_id:
+            return {'ok': False, 'error': 'refused', 'reason': 'plan_changed', 'plan_id': effective.plan_id}, []
         if self.plan is None and self.resumable():
             return self._resume(now, inp)
         if self.plan is None:
@@ -202,6 +223,7 @@ class NavCore:
         """nav-stop (G-Control Stop, 2026-12-24): end the leg / wait now but KEEP the job, exactly like a
         safety stop (same resume rules). Idempotent; a loaded, never-started plan is left as it is. Always
         emits ('cancel',), like cancel(), so an orphaned Nav2 goal dies too."""
+        self._bump()                                # every call, no-ops included (START GUARD)
         if self._active():
             self._stop('stopped', reason)
             return {'ok': True, 'stopped': True, 'step': self.job.step}, [('cancel',)]
@@ -211,6 +233,7 @@ class NavCore:
     def cancel(self, reason='cancelled'):
         """Always emits ('cancel',): even with no active job it kills any goal Nav2 may still hold.
         Drops a loaded plan and a stopped (kept) job."""
+        self._bump()                                # every call, no-ops included (START GUARD)
         was = self._active()
         if was or self.state in KEPT:
             self._end('aborted', reason)
@@ -234,6 +257,7 @@ class NavCore:
         if self.state != 'running':
             return []
         if not ok:
+            self._bump()
             self._stop('stopped', f'nav2_failed:{code}' if code is not None else 'nav2_failed')
             return []
         s = self.job.steps[self.job.step]
@@ -286,6 +310,7 @@ class NavCore:
                    or (inp.eph is not None and inp.eph > self.limits.eph_max))
         if pos_bad:
             if self.state != 'waiting_position':
+                self._bump()                        # driving ends here too
                 self.state, self.reason, self.job.pos_bad_since = 'waiting_position', 'position_bad', now
                 return [('cancel',)]
             if now - self.job.pos_bad_since > self.limits.position_wait_max_s:
@@ -293,6 +318,7 @@ class NavCore:
             return []
         if self.state == 'waiting_position':
             # Position is back. Do NOT drive on by itself -- hold (job kept) until the operator presses Start.
+            self._bump()
             self._stop('holding', 'position_recovered')
             return []
         if self.state == 'waiting' and now >= self.job.wait_until:
@@ -301,6 +327,7 @@ class NavCore:
 
     def _abort(self, reason, state='stopped'):
         """Safety stop: cancel the Nav2 goal, keep the job for a later Start."""
+        self._bump()
         self._stop(state, reason)
         return [('cancel',)]
 
@@ -324,6 +351,7 @@ class NavCore:
         # shows "Start = continue"); job.step is the step it continues at.
         st['plan_loaded'] = self.plan is not None or self.resumable()
         st['resumable'] = self.resumable()
+        st['stop_seq'] = self.stop_seq             # START GUARD: send back with nav-start
         p = self.plan
         st['plan'] = None if p is None else {'kind': p.kind, 'name': p.name, 'plan_id': p.plan_id, 'steps': len(p.steps),
                                              'expires_in_s': round(max(0.0, p.loaded + self.limits.plan_ttl_s - now), 0),

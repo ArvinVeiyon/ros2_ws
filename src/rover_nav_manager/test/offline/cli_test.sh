@@ -31,7 +31,14 @@ t "nav-cancel (drops the loaded plan)" $R nav-cancel
 echo "23 2" > $W/px4; sleep 1
 t "mission-load m1" bash -c "echo '{\"mission\":\"m1\"}' | $R mission-load house_map_v4"
 t "nav-status (armed in AutoNav, not started)" $R nav-status
-t "nav-start" $R nav-start
+J() { $R nav-status | python3 -c "import json,sys; s=json.load(sys.stdin); print(json.dumps({'plan_id': (s.get('plan') or {}).get('plan_id'), 'stop_seq': s['stop_seq']}))"; }
+OLD=$(J); echo "   G-Control saw: $OLD"
+t "nav-stop arrives FIRST (no job yet: no-op, but stop_seq moves)" $R nav-stop
+t "the OLDER guarded nav-start arrives after it -> stale_start" bash -c "echo '$OLD' | $R nav-start"
+NEW=$(J); WRONG=$(echo "$NEW" | python3 -c "import json,sys; d=json.load(sys.stdin); d['plan_id']='not-this-plan'; print(json.dumps(d))")
+t "guarded nav-start, wrong plan_id -> plan_changed" bash -c "echo '$WRONG' | $R nav-start"
+t "nav-watch: 2 heartbeats -> 2 status lines" bash -c "(echo hb; sleep 0.6; echo hb) | $R nav-watch | python3 -c \"import json,sys; [print(json.loads(l)['state'], json.loads(l)['stop_seq']) for l in sys.stdin]\""
+t "guarded nav-start with current values -> drives" bash -c "echo '$NEW' | $R nav-start"
 t "nav-status" $R nav-status
 t "nav-stop (keeps the job)" $R nav-stop
 t "nav-status after stop (waiting_start operator_stop resumable)" bash -c "$R nav-status | python3 -c \"import json,sys; s=json.load(sys.stdin); print(s['state'], s['reason'], 'resumable', s['resumable'], 'step', s['job']['step'], s['job']['resume'])\""
