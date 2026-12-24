@@ -17,9 +17,14 @@ is() { local o; o=$(st); echo "$o"; grep -qE "status: $1" <<<"$o" || bad "expect
 st() { $C status | python3 -c "import json,sys; s=json.load(sys.stdin); print('   status:', s.get('state'), s.get('reason'), 'resumable', s.get('resumable'), 'step', (s.get('job') or {}).get('step'), 'pos_src', s.get('pos_source'), 'px4', s.get('px4'), 'dist', (s.get('job') or {}).get('distance_remaining'))"; }
 poll() { for i in $(seq $1); do $C status >/dev/null; sleep 1; done; }
 px4 4 1
+mapdir() { # a copy of house_map_v4 with an explicit "no zones" file
+  mkdir -p $W/map; cp $HOME/map_export/house_map_v4/house_map_v4.{png,yaml} $W/map/
+  echo "{\"map\":\"house_map_v4\",\"map_sha256\":\"$(sha256sum < $W/map/house_map_v4.png | cut -d' ' -f1)\",\"zones\":[]}" > $W/map/nogo.json
+  python3 $HOME/ros2_ws/tools/nogo_mask.py $W/map; }
+mapdir
 setsid python3 $D/fake_px4.py $W/px4 >$W/px4.log 2>&1 & pids+=($!)
-setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$HOME/map_export/house_map_v4/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
-setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 >$W/mgr.log 2>&1 & pids+=($!)
+setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$W/map/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
+setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 -p nogo_file:=$W/map/nogo.json >$W/mgr.log 2>&1 & pids+=($!)
 setsid bash -c "ros2 topic echo /speed_limit nav2_msgs/msg/SpeedLimit" >$W/speed.log 2>&1 & pids+=($!)
 setsid bash -c "ros2 topic echo --csv /nav_manager/motion_permit std_msgs/msg/Header" >$W/permit.log 2>&1 & pids+=($!)
 permits() { local a=$(wc -l < $W/permit.log); sleep 2; local n=$(( $(wc -l < $W/permit.log) - a )); echo "   motion permits in 2 s: $n"

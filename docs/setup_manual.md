@@ -505,6 +505,11 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   server's `yaml_filename` must name the manager's map; `autonav_mode` must run with the permit required at
   ≤ 0.30 m/s and the position wait on. Anything else, or no answer, refuses Start and stops a drive.
   ⚠️ Only the map NAME is compared: replacing a map by another under the same name is not noticed.
+- **No-go zones (12-25, `nogo.py`; the balcony door is GLASS, the lidar can't see it):** `nogo.json` beside the map
+  export, drawn on that exact image (sha256), then `tools/nogo_mask.py <map dir>`. Every map needs the file; `zones: []`
+  = none needed. Three layers: a KeepoutFilter before inflation in BOTH costmaps (`nav2_map_overlay.yaml`); the manager
+  refuses Start unless the planner's own costmap shows every zone, and goals within 0.46 m; the body touching a zone
+  stops the drive (`in_nogo_zone`: drive out in Manual). ⚠️ All of it relies on localisation being right.
 - **No motion before Nav2 accepts the goal:** the permit starts only then, and only while that is the ONLY
   live goal on Nav2's own status topic (another client's goal withdraws it too). After a goal ends, the next one
   waits 2 s (`QUIET_S`): Nav2's smoother still sends the old speed for up to 1.6 s. So a mission pauses ~2 s per stop. An old goal that will not end ⇒ `goal_not_settled` after 3 s, no motion.
@@ -555,9 +560,10 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 4. Outdoor safety tests.
 
 **Tests (offline, domain 42):**
-- `test/test_core.py`, `test/test_localisation.py`: 65 tests. `autonav_mode`: gtests for the permit and the wait.
+- `test/test_core.py`, `test/test_localisation.py`, `test/test_nogo.py`: 76 tests. `autonav_mode`: gtests for the permit and the wait.
 - `test/offline/safety_test.py`: the real manager against injected faults (jumps, disagreeing matches, restarts,
   silence, wrong map, permit off, late, ignored or foreign Nav2 goals, Nav2 gone). Run parts `1` and `2` together, ~1 min.
+- `test/offline/nogo_test.py [map dir]`: the REAL Nav2 on a real map with its zones, and a simulated drive; ~1 min.
 - `test/offline/integ_test.sh`: real Nav2 on house_map_v4 + `fake_px4.py`. All of them exit non-zero on failure.
 - ⚠️ Not covered offline: the wheels themselves. That is the stop test above.
 - `test/offline/cli_test.sh`: through `rover-map`. ⚠️ It writes then deletes `house_map_v4` places and

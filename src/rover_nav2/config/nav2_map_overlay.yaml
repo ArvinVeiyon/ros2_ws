@@ -29,7 +29,12 @@ global_costmap:
       # Unknown is NOT free on a saved map: outside the mapped room is unknown, and planning through it
       # would send the rover into space nobody has seen. Plan only in mapped free space (planner below).
       track_unknown_space: true
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      # nogo_layer BEFORE inflation: a zone is a wall with the same clearance as any other, so the BODY stays out.
+      plugins: ["static_layer", "obstacle_layer", "nogo_layer", "inflation_layer"]
+      nogo_layer:
+        plugin: "nav2_costmap_2d::KeepoutFilter"
+        enabled: true
+        filter_info_topic: /nogo_filter_info
       # Sensor clearing must not turn the map's UNKNOWN cells free (Codex 12-24: the default combination
       # overwrites them). 2 = maximum without overwriting unknown.
       obstacle_layer:
@@ -38,6 +43,28 @@ global_costmap:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
         map_topic: /map
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      plugins: ["obstacle_layer", "nogo_layer", "inflation_layer"]
+      nogo_layer:
+        plugin: "nav2_costmap_2d::KeepoutFilter"
+        enabled: true
+        filter_info_topic: /nogo_filter_info
+
+nogo_mask_server:
+  ros__parameters:
+    topic_name: /nogo_mask
+    frame_id: map
+
+nogo_filter_info:
+  ros__parameters:
+    type: 0                          # keepout
+    filter_info_topic: /nogo_filter_info
+    mask_topic: /nogo_mask
+    base: 0.0
+    multiplier: 1.0
 
 planner_server:
   ros__parameters:

@@ -27,11 +27,13 @@ accepted matches (/info: loop_closure_id or proximity_detection_id > 0) that agr
 
 Setup check, every 2 s (check_setup): RTAB-Map's database_path, map_server's yaml_filename and our map_name
 must name the same map, and autonav_mode must enforce the motion permit at <= our speed limit and the
-position wait (autonav_mode/config/map_nav.yaml). Unverified or
+position wait (autonav_mode/config/map_nav.yaml). The no-go zones (nogo.py) must belong to the loaded map
+image and be visible in the planner's costmap; the body touching one stops the drive. Unverified or
 wrong => no Start; found wrong while driving => stop. A slow answer keeps the last verdict.
 ⛔ Never arms, never changes a parameter.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -45,6 +47,7 @@ from action_msgs.msg import GoalStatus, GoalStatusArray
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from nav2_msgs.msg import SpeedLimit
+from nav_msgs.msg import OccupancyGrid
 from px4_msgs.msg import VehicleLocalPosition, VehicleStatus
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -58,6 +61,7 @@ from tf2_ros import Buffer, TransformListener
 
 from .core import Inputs, Limits, NavCore, finite
 from .localisation import LocLimits, LocMonitor
+from .nogo import Zones
 
 PLAN_MAX_POINTS = 200
 CMD_MAX_AGE_S = 5.0
@@ -70,6 +74,7 @@ QUIET_S = 2.0               # after a goal ends, Nav2's smoother still sends its
 GOAL_SETTLE_S = 3.0                # a new goal must be accepted, and replaced ones gone, within this
 SETUP_TIMEOUT_S = 2.0       # one parameter question
 SETUP_MAX_AGE_S = 4.0       # asked every 1 s; an older answer proves nothing
+COSTMAP_MAX_AGE_S = 5.0     # the planner's costmap must have shown the no-go zones this recently
 PERMIT_TOPIC = '/nav_manager/motion_permit'
 NAV_STATUS = '/navigate_to_pose/_action/status'
 STATUS_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -141,6 +146,12 @@ class NavManager(Node):
         self.create_subscription(PoseWithCovarianceStamped, '/localization_pose', self.on_loc, 10)
         self.info_topic = self.declare_parameter('info_topic', '/info').value
         self.create_subscription(Info, self.info_topic, self.on_info, 10)
+        f = self.declare_parameter('nogo_file', '').value or f'~/map_export/{self.core.map_name}/nogo.json'
+        self.nogo_file, self.nogo, self.nogo_key = Path(os.path.expanduser(f)), None, None
+        self.nogo_error, self.nogo_ok_t, self.nogo_seen_t, self.image_sha = 'nogo_missing', -math.inf, -math.inf, (None, None)
+        self.create_subscription(OccupancyGrid, '/global_costmap/costmap', self.on_costmap, STATUS_QOS)
+        self.map_t = None                           # [ns] when map_server loaded the map it serves
+        self.create_subscription(OccupancyGrid, '/map', self.on_map, STATUS_QOS)
         self.tf = Buffer()
         TransformListener(self.tf, self)
         self.speed_pub = self.create_publisher(SpeedLimit, '/speed_limit', 1)
@@ -162,6 +173,8 @@ class NavManager(Node):
         self.create_timer(1.0, self.guarded(self.refresh_speed_limit))
         self.create_timer(0.5, self.guarded(self.check_publishers))
         self.create_timer(1.0, self.guarded(self.check_setup))
+        self.create_timer(1.0, self.guarded(self.check_nogo))
+        self.check_nogo()
         self.get_logger().info(f'nav manager up, spool {self.spool}, limits {vars(self.core.limits)}')
 
     # ------------------------------------------------------------ containment
@@ -317,6 +330,80 @@ class NavManager(Node):
             return 'position_wait_not_enabled'
         return None
 
+    # ------------------------------------------------------------ no-go zones
+    def check_nogo(self):
+        """(Re)load the zones when the file changes, and check they belong to the image Nav2 has loaded."""
+        try:
+            st = self.nogo_file.stat()
+            key = (st.st_mtime_ns, st.st_size)
+            if key != self.nogo_key:
+                self.nogo, self.nogo_ok_t, self.nogo_error = None, -math.inf, 'nogo_invalid'
+                self.nogo_key = key
+                self.nogo = Zones.load(self.nogo_file)
+        except FileNotFoundError:
+            self.nogo, self.nogo_key, self.nogo_error = None, None, 'nogo_missing'
+            return
+        except Exception as e:
+            self.get_logger().error(f'{self.nogo_file}: {e!r}', throttle_duration_sec=30.0)
+            return
+        if self.nogo is None:
+            return
+        got = self.setup_of('map_server')
+        if got and isinstance(got[0], str):
+            self.nogo_error = None if self.nogo.map == self.core.map_name and self.nogo.sha == self.sha_of(got[0]) \
+                else 'nogo_wrong_map'
+
+    def on_map(self, m):
+        self.map_t = Time.from_msg(m.header.stamp).nanoseconds
+
+    def sha_of(self, map_yaml):
+        """sha256 of the image a map YAML names, or None if either file was touched after map_server loaded it
+        (ctime: also changes on a rename or a copy that keeps the old date)."""
+        try:
+            line = next(ln for ln in Path(map_yaml).read_text().splitlines() if ln.startswith('image:'))
+            img = Path(map_yaml).parent / line.split(':', 1)[1].strip().strip('"\'')
+            st = img.stat()
+            key = (str(img), st.st_ctime_ns, st.st_ino, st.st_dev, st.st_size)
+            if self.map_t is None or max(key[1], Path(map_yaml).stat().st_ctime_ns) >= self.map_t:
+                return None
+            if key != self.image_sha[0]:
+                sha = hashlib.sha256(img.read_bytes()).hexdigest()
+                st = img.stat()
+                if (st.st_ctime_ns, st.st_ino, st.st_dev, st.st_size) != key[1:]:
+                    return None                      # swapped while it was being read
+                self.image_sha = key, sha
+            return self.image_sha[1]
+        except (OSError, StopIteration):
+            return None
+
+    def on_costmap(self, m):
+        """Proof, not a promise: the planner's own costmap must block every zone."""
+        if self.nogo is None or m.header.frame_id != 'map' or self.mono() - self.nogo_seen_t < 0.9:
+            return
+        self.nogo_seen_t = self.mono()
+        age = (self.get_clock().now() - Time.from_msg(m.header.stamp)).nanoseconds * 1e-9
+        if self.nogo.active_in(m.info, m.data):
+            self.nogo_ok_t = self.mono() - max(0.0, age)
+        else:
+            self.nogo_ok_t = -math.inf
+
+    def nogo_problem(self, pose):
+        if self.nogo is None or self.nogo_error:
+            return self.nogo_error or 'nogo_missing'
+        if self.mono() - self.nogo_ok_t > COSTMAP_MAX_AGE_S:
+            return 'nogo_not_active'
+        return 'in_nogo_zone' if pose is not None and self.nogo.body_in(pose) else None
+
+    def goal_refused(self, steps):
+        """Reason a goal may not be driven to (None = fine). Malformed steps are core's to refuse."""
+        for s in steps if isinstance(steps, list) else []:
+            if isinstance(s, dict) and finite(s.get('x')) and finite(s.get('y')):
+                if self.nogo is None:
+                    return self.nogo_error or 'nogo_missing'
+                if self.nogo.near(s['x'], s['y']):
+                    return 'goal_in_nogo_zone'
+        return None
+
     def inputs(self):
         now = self.mono()
         pose, age, odom = None, math.inf, None
@@ -347,7 +434,8 @@ class NavManager(Node):
         return Inputs(px4_autonav=bool(vs and vs.nav_state == self.autonav_state) and not latched,
                       px4_armed=bool(vs and vs.arming_state == VehicleStatus.ARMING_STATE_ARMED) and not latched,
                       px4_age_s=now - self.vs_t, pose=pose, pose_age_s=age,
-                      fix_age_s=now - self.loc.fix_t, loc_problem=problem, setup_problem=self.setup_problem(),
+                      fix_age_s=now - self.loc.fix_t, loc_problem=problem,
+                      setup_problem=self.setup_problem() or self.nogo_problem(pose),
                       eph=self.eph if now - self.eph_t <= EPH_MAX_AGE_S else None,
                       poll_age_s=now - self.ka_seen)
 
@@ -394,7 +482,9 @@ class NavManager(Node):
                 self.reply(rid, {'ok': False, 'error': 'rejected', 'reason': 'kind must be goto or mission'})
             else:
                 steps = [req.get('goal')] if kind == 'goto' else req.get('steps')
-                r = self.core.load(kind, steps, now, name=req.get('name'), plan_id=req.get('plan_id'))
+                bad = self.goal_refused(steps)
+                r = {'ok': False, 'error': 'refused', 'reason': bad} if bad else \
+                    self.core.load(kind, steps, now, name=req.get('name'), plan_id=req.get('plan_id'))
                 self.reply(rid, {**r, 'status': self.core.status(now)})
         elif cmd == 'start':                        # the ONLY command that drives
             pid, seq = req.get('plan_id'), req.get('stop_seq')
@@ -504,6 +594,10 @@ class NavManager(Node):
         self.goal_gen += 1
         gen = self.goal_gen
         self.goal_t = self.mono()
+        bad = self.goal_refused([{'x': x, 'y': y}])  # the zones may have changed since the plan was loaded
+        if bad:
+            self.fail_goal(bad)
+            return
         if not self.nav.server_is_ready():
             self.fail_goal('nav2_not_ready')
             return
@@ -560,6 +654,10 @@ class NavManager(Node):
         s = req.get('start')
         if s is not None and not xy_ok(s):
             self.reply(rid, {'ok': False, 'error': 'start needs finite x, y (map metres), yaw number or null'})
+            return
+        bad = self.goal_refused([g])
+        if bad:
+            self.reply(rid, {'ok': False, 'error': 'refused', 'reason': bad})
             return
         if not self.planner.server_is_ready():
             self.reply(rid, {'ok': False, 'error': 'planner not ready (is nav2_map_nav running?)'})

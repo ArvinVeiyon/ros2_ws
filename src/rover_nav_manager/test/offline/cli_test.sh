@@ -12,9 +12,14 @@ ssh roz@10.10.10.11 'cd ~/rover_data/maps && [ ! -e house_map_v4.places.json ] &
   { echo "house_map_v4 has places/missions on ROZ-NAV2: this test would overwrite them, not running"; exit 2; }
 trap cleanup EXIT
 echo "4 1" > $W/px4
+mapdir() { # a copy of house_map_v4 with an explicit "no zones" file
+  mkdir -p $W/map; cp $HOME/map_export/house_map_v4/house_map_v4.{png,yaml} $W/map/
+  echo "{\"map\":\"house_map_v4\",\"map_sha256\":\"$(sha256sum < $W/map/house_map_v4.png | cut -d' ' -f1)\",\"zones\":[]}" > $W/map/nogo.json
+  python3 $HOME/ros2_ws/tools/nogo_mask.py $W/map; }
+mapdir
 setsid python3 $D/fake_px4.py $W/px4 >$W/px4.log 2>&1 & pids+=($!)
-setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$HOME/map_export/house_map_v4/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
-setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 >$W/mgr.log 2>&1 & pids+=($!)
+setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$W/map/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
+setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 -p nogo_file:=$W/map/nogo.json >$W/mgr.log 2>&1 & pids+=($!)
 for i in $(seq 90); do grep -q "Managed nodes are active" $W/nav2.log && break; sleep 1; done; sleep 4
 # t <what> <regex the output must match> cmd...
 F=0; t() { local w=$2 o; echo "== $1"; shift 2; o=$("$@" 2>&1); echo "   ${o:0:170}"

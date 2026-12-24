@@ -8,6 +8,7 @@ server that can stall, or ignore a cancel. Asserts; exit code = number of failur
 1 = A before Start, B setup, C while driving · 2 = D Nav2 goals, E waiting at a stop
 
 NOT covered: autonav_mode zeroing the wheels (needs PX4 registration) -> autonav_mode's gtest + wheels-up."""
+import hashlib
 import json
 import os
 import shutil
@@ -25,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rclpy                                                                    # noqa: E402
 from action_msgs.msg import GoalStatus, GoalStatusArray                         # noqa: E402
 from fake_px4 import FakeRover                                                  # noqa: E402
+from nav_msgs.msg import OccupancyGrid                                          # noqa: E402
 from nav2_msgs.action import NavigateToPose                                     # noqa: E402
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse             # noqa: E402
 from rclpy.callback_groups import ReentrantCallbackGroup                        # noqa: E402
@@ -35,7 +37,37 @@ from std_msgs.msg import Header                                                 
 
 W = tempfile.mkdtemp(prefix='nav_safety_')
 SPOOL = W + '/spool'
+MAPS = W + '/maps'
+ZONE = [[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0]]
 fails = []
+
+
+def write_zones(zones=(ZONE,), sha=None):
+    doc = {'map': 'house_map_v4', 'map_sha256': sha or hashlib.sha256(b'image').hexdigest(),
+           'zones': [{'id': str(i), 'polygon': z} for i, z in enumerate(zones)]}
+    with open(MAPS + '/new', 'w') as f:
+        json.dump(doc, f)
+    os.replace(MAPS + '/new', MAPS + '/nogo.json')
+
+
+class FakeCostmap:
+    """The planner's costmap: 10 x 10 m around (3, 3), the zones lethal while `on`."""
+    def __init__(self, node):
+        self.on = self.alive = True
+        self.node, self.pub = node, node.create_publisher(OccupancyGrid, '/global_costmap/costmap', LATCHED)
+        node.create_timer(1.0, self.send)
+
+    def send(self):
+        if not self.alive:
+            return
+        m = OccupancyGrid()
+        m.header.frame_id, m.header.stamp = 'map', self.node.get_clock().now().to_msg()
+        m.info.resolution, m.info.width, m.info.height = 0.1, 100, 100
+        m.info.origin.position.x = m.info.origin.position.y = -2.0
+        m.data = [100 if self.on and 59 <= i <= 80 and 59 <= j <= 80 else 0 for j in range(100) for i in range(100)]
+        self.pub.publish(m)
+
+
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
@@ -99,11 +131,16 @@ def check(what, ok, extra=''):
 
 
 def main():
+    os.makedirs(MAPS)
+    for n in ('house_map_v4', 'other'):
+        open(f'{MAPS}/{n}.yaml', 'w').write('image: m.png\n')
+    open(MAPS + '/m.png', 'wb').write(b'image')
+    write_zones()
     rclpy.init()
     r = FakeRover()
     r.nav, r.arm = 23, 2
     r.match = False
-    nav = FakeNav2(r.n)
+    nav, cm = FakeNav2(r.n), FakeCostmap(r.n)
     fp = r.n.create_publisher(GoalStatusArray, '/follow_path/_action/status', LATCHED)
     permits, revokes = [], []
     r.n.create_subscription(Header, '/nav_manager/motion_permit', lambda m:
@@ -113,11 +150,18 @@ def main():
         ex.add_node(n)
     threading.Thread(target=ex.spin, daemon=True).start()
     ms = rclpy.create_node('map_server')
-    ms.declare_parameter('yaml_filename', '/maps/house_map_v4.yaml')
+    ms.declare_parameter('yaml_filename', MAPS + '/house_map_v4.yaml')
     ex.add_node(ms)
+    mp = ms.create_publisher(OccupancyGrid, '/map', LATCHED)
+
+    def serve_map():
+        m = OccupancyGrid()
+        m.header.frame_id, m.header.stamp = 'map', ms.get_clock().now().to_msg()
+        mp.publish(m)
+    serve_map()
     log = open(W + '/mgr.log', 'w')
     mgr = subprocess.Popen(['ros2', 'run', 'rover_nav_manager', 'nav_manager', '--ros-args', '-p', 'spool:=' + SPOOL,
-                            '-p', 'map_name:=house_map_v4'], stdout=log, stderr=log, start_new_session=True)
+                            '-p', 'map_name:=house_map_v4', '-p', f'nogo_file:={MAPS}/nogo.json'], stdout=log, stderr=log, start_new_session=True)
 
     def driving(t=1.0):
         a = len(permits)
@@ -179,10 +223,10 @@ def main():
 
             print('B. setup')
             ready()
-            ms.set_parameters([Parameter('yaml_filename', value='/maps/other.yaml')])
+            ms.set_parameters([Parameter('yaml_filename', value=MAPS + '/other.yaml')])
             check('Nav2 has another map: refused', wait(lambda s: s['setup_problem'] == 'wrong_map', 5) and
                   cmd(cmd='start').get('reason') == 'wrong_map')
-            ms.set_parameters([Parameter('yaml_filename', value='/maps/house_map_v4.yaml')])
+            ms.set_parameters([Parameter('yaml_filename', value=MAPS + '/house_map_v4.yaml')])
             r.rt.set_parameters([Parameter('database_path', value='/maps/other.db')])
             check('RTAB-Map has another map: refused', wait(lambda s: s['setup_problem'] == 'wrong_map', 5))
             r.rt.set_parameters([Parameter('database_path', value='/maps/house_map_v4.db')])
@@ -197,6 +241,43 @@ def main():
                                       Parameter('position_wait.enabled', value=False)])
             check('position wait off: refused', wait(lambda s: s['setup_problem'] == 'position_wait_not_enabled', 5))
             r.autonav.set_parameters([Parameter('position_wait.enabled', value=True)])
+
+            print('B2. no-go zones')
+            ready()
+            check('goal in a zone: refused', cmd(cmd='load', kind='goto', goal={'x': 5, 'y': 5})['reason'] ==
+                  'goal_in_nogo_zone')
+            check('goal 0.3 m beside a zone: refused', cmd(cmd='load', kind='goto', goal={'x': 3.7, 'y': 5}).get('reason') ==
+                  'goal_in_nogo_zone')
+            check('mission with one step in a zone: refused', cmd(cmd='load', kind='mission', steps=[
+                {'x': 0, 'y': 0}, {'x': 5, 'y': 5}]).get('reason') == 'goal_in_nogo_zone')
+            os.rename(MAPS + '/nogo.json', MAPS + '/away')
+            check('no zone file: refused', wait(lambda s: s['setup_problem'] == 'nogo_missing', 3))
+            open(MAPS + '/nogo.json', 'w').write('{"zones": [')
+            check('broken zone file: refused', wait(lambda s: s['setup_problem'] == 'nogo_invalid', 3))
+            write_zones(sha='0')
+            check('zones of another map image: refused', wait(lambda s: s['setup_problem'] == 'nogo_wrong_map', 3))
+            write_zones()
+            check('right zones again: accepted', wait(lambda s: s['setup_problem'] is None, 4))
+            cm.on = False
+            check('zones not in the planner costmap: refused', wait(lambda s: s['setup_problem'] == 'nogo_not_active', 3))
+            cm.on = True
+            check('drives with the zones active', drive(), str(status()))
+            cm.alive = False
+            stops('planner costmap goes silent', 7.5, 'nogo_not_active')
+            cm.alive = True
+            check('drives', drive(), str(status()))
+            r.odom[:2] = [3.4, 5.0]                      # 0.25 m before the zone with the nose, all else healthy
+            check('  near a zone, body clear: still drives', driving() >= 7 and status()['setup_problem'] is None,
+                  str(status()['setup_problem']))
+            r.odom[0] = 3.7                              # nose at 4.045: 4.5 cm inside
+            stops('body touches a zone', 1.0, 'in_nogo_zone')
+            check('  Start refused there', cmd(cmd='start').get('reason') == 'in_nogo_zone')
+            r.odom[:2] = [-0.34, -0.56]
+            time.sleep(1)
+            os.replace(shutil.copy(MAPS + '/m.png', MAPS + '/m2.png'), MAPS + '/m.png')     # same bytes, new file
+            check('map image replaced after Nav2 loaded it: refused', wait(lambda s: s['setup_problem'] == 'nogo_wrong_map', 3))
+            serve_map()
+            check('  Nav2 reloads it: accepted', wait(lambda s: s['setup_problem'] is None, 4))
 
             print('C. while driving')
             check('drives when everything is right', drive(), str(status()))
@@ -232,9 +313,9 @@ def main():
             r.ref = 0
             stops('RTAB-Map restarts (ref_id back), first frame matches', 1.2)
             check('drives', drive())
-            ms.set_parameters([Parameter('yaml_filename', value='/maps/other.yaml')])
+            ms.set_parameters([Parameter('yaml_filename', value=MAPS + '/other.yaml')])
             stops('map swapped under Nav2', 3.0, 'wrong_map')
-            ms.set_parameters([Parameter('yaml_filename', value='/maps/house_map_v4.yaml')])
+            ms.set_parameters([Parameter('yaml_filename', value=MAPS + '/house_map_v4.yaml')])
 
             check('drives', drive())
             r.autonav.destroy_node()                     # crashed: nobody answers any more

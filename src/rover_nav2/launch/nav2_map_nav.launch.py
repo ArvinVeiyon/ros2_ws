@@ -6,7 +6,8 @@ Desk step 1 of the unified AutoNav design (2026-12-24); NOT the rover-nav2 servi
 
     ros2 launch rover_nav2 nav2_map_nav.launch.py map:=/path/<map>.yaml
 
-The map YAML/PNG is what `rover-map map-get` exports (nav2_map_server format).
+The map YAML/PNG is what `rover-map map-get` exports (nav2_map_server format). nogo_mask.yaml must be
+beside it (nogo.json -> tools/nogo_mask.py); a map that needs no zones has a nogo.json with zones [].
 """
 
 import os
@@ -14,7 +15,7 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 
@@ -28,16 +29,26 @@ def generate_launch_description():
     common = [{'use_sim_time': use_sim_time}, flat, overlay]
 
     # map_server first: the global costmap's static layer waits for /map.
-    managed = ['map_server', 'controller_server', 'planner_server', 'behavior_server',
+    # The no-go mask comes before the costmaps too. No mask file => bring-up fails: that is wanted.
+    managed = ['map_server', 'nogo_mask_server', 'nogo_filter_info', 'controller_server', 'planner_server', 'behavior_server',
                'bt_navigator', 'velocity_smoother']
 
     return LaunchDescription([
         DeclareLaunchArgument('map', description='nav2 map YAML (rover-map map-get export)'),
+        DeclareLaunchArgument('nogo', default_value=PythonExpression(
+            ["__import__('os').path.join(__import__('os').path.dirname('", LaunchConfiguration('map'), "'), 'nogo_mask.yaml')"]),
+                              description='no-go mask (tools/nogo_mask.py), beside the map'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('autostart', default_value='true'),
 
         Node(package='nav2_map_server', executable='map_server', name='map_server', output='screen',
              parameters=common + [{'yaml_filename': LaunchConfiguration('map')}]),
+
+        Node(package='nav2_map_server', executable='map_server', name='nogo_mask_server', output='screen',
+             parameters=common + [{'yaml_filename': LaunchConfiguration('nogo')}]),
+
+        Node(package='nav2_map_server', executable='costmap_filter_info_server', name='nogo_filter_info',
+             output='screen', parameters=common),
 
         Node(package='nav2_controller', executable='controller_server',
              name='controller_server', output='screen', parameters=common,
