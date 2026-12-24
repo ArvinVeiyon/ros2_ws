@@ -475,6 +475,71 @@ Edit the YAML, restart the unit.
 Unit file lives at `ros2_ws/systemd/rover-nav2.service`; `install_rover_units.sh` copies it and every
 other whole-file unit in that directory, then leaves it disabled.
 
+## C6c. `rover_nav_manager` — map-frame navigation commands *(added 2026-12-24 — ⚠️ BUILT + TESTED OFFLINE, NOT DEPLOYED)*
+
+G-Control drives map-frame AutoNav through `rover-map` (companion, `codex-work/scripts/rover_map`) →
+ssh → a file spool (`~/.nav_manager`) on ROZ-NAV2 → this node → Nav2 `navigate_to_pose`, one goal per step.
+The rules live in `rover_nav_manager/core.py`, which has no ROS in it and is unit-tested. The full
+command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rover_map_contract.md` →
+"Navigation".
+
+**Commands:**
+- `plan-preview`: a path, no driving.
+- `goto-load` / `mission-load`: store and validate only; never drives; works disarmed.
+- `nav-start`: the only command that drives.
+- `nav-stop`: stop now and keep the job.
+- `nav-cancel`: stop and drop the job.
+- `nav-status` / `nav-watch`: status, and the keep-alive.
+
+**Rules:**
+- **Start sequence (Vinoth 12-24):** arming and entering AutoNav never drive. Start needs PX4 **armed
+  AND in AutoNav**, fresh localisation on the loaded map, and `eph` ≤ 3.0 m. It fails closed. ⛔ The
+  companion never arms.
+- **Keep the plan after a stop (like PX4 Mission):**
+  - Every stop keeps the job and its current step: leaving AutoNav, disarm, link lost, position bad,
+    lost or recovered, a Nav2 failure, `nav-stop`.
+  - Start = continue: re-plan from where the rover is to the current step's goal, or restart a wait in
+    full.
+  - Never resumes by itself.
+  - The job is dropped only by a new load, `nav-cancel`, or a manager restart.
+- **Start guard (Codex R14-1):**
+  - `stop_seq` in status: +1 on every stop or cancel (no-ops too) and on every safety stop. It starts at
+    a random value per manager start.
+  - `nav-start` takes `{plan_id, stop_seq}` on stdin and refuses `stale_start` / `plan_changed`. So a
+    Stop that overtakes an older Start always wins.
+  - `plan_id` is unique per load.
+- **Keep-alive:** a `nav-status` poll ≤ 1 s, or one `nav-watch` session, one line per heartbeat. 5 s
+  without one ⇒ `holding link_lost`.
+- **Speed cap:** 0.30 m/s, through Nav2's speed limit.
+
+**Guaranteed stops live in `autonav_mode` (C6), downstream of Nav2, not here:**
+- **Motion permit** (`motion_permit.required`): `/nav_manager/motion_permit` at 10 Hz only while a leg
+  is driven. Without it, `/cmd_vel` is zeroed within 0.3 s. That covers a dead manager, a lost cancel
+  or an orphaned goal.
+- **Position wait** (`position_wait.enabled`, `position_wait.hpp`): zero output above `eph` 3.5 m, or
+  when the position is stale or invalid. Release only after ≤ 3.0 m for 3 s. PX4 drops to Land at 5 m
+  and the rover holds its last throttle (autonav_reference §10), so that throttle must already be zero.
+- **Both default OFF.** The map-frame stack must run with them ON. Deploying them is the operator's go.
+
+**Deploy prerequisites, in order:**
+1. A map, with localisation that passes (`tools/map_eval.sh`, §E1b).
+2. Operator go: the manager, map-frame Nav2 (`nav2_map_nav.launch.py`), and the permit ON.
+3. The **AutoNav stop test** (G-Control manual PXL-GC-UM-001 §2.5; formerly "throttle-drop test"),
+   wheels off the ground:
+   - a) RC → Manual · b) RC → Hold · c) manager frozen (`kill -STOP`, needs the permit) · d) disarm ·
+     e) `nav-stop` · f) Nav2 frozen (`controller_server`, stop ≤ 0.5 s through the `/cmd_vel` watchdog).
+   - Run `python3 tools/autonav_stop_test.py` on the companion throughout. It is read-only and
+     timestamps the trigger, PX4 `rover_throttle_setpoint` → 0 and all-wheels-stopped, and flags HELD
+     = FAIL.
+   - Wheels off the ground, wheel RPM is a valid stop ruler; on the floor it is not (use tape or `/scan`).
+4. Outdoor safety tests.
+
+**Tests (offline, domain 42):**
+- `test/test_core.py`: 43 tests.
+- `test/offline/integ_test.sh`: real Nav2 on house_map_v4 + `fake_px4.py`.
+- `test/offline/cli_test.sh`: through `rover-map`. ⚠️ It writes then deletes `house_map_v4` places and
+  missions on ROZ-NAV2.
+
 ## C7. `rc_control_node`
 
 Watches RC channels for operator actions — camera switch and shutdown. Parameters:

@@ -8,7 +8,7 @@
 | | Document | Answers |
 |---|---|---|
 | 📐 | **[`autonav_reference.md`](autonav_reference.md)** | *What is true, and why.* Goal · the four questions · platform + CPU budget · geometry · **calibrated constants with their methods (§5)** · odometry and heading · motion envelope · perception · mapping · known faults · **inviolable rules (§11)** · test ladder · method notes |
-| 📕 | **[`setup_manual.md`](setup_manual.md)** | *What to do.* FC firmware, calibration and the **parameter changelog (§A7)** · companion build · **node inventory (Part C)** · bring-up and verification · **arming into AutoNav (§D6)** · routine operations · what is still to be written (Part F) |
+| 📕 | **[`setup_manual.md`](setup_manual.md)** | *What to do.* **§C6c `rover_nav_manager` (map-frame nav commands, keep-plan, start guard, AutoNav stop test — 12-24, offline)** · FC firmware, calibration and the **parameter changelog (§A7)** · companion build · **node inventory (Part C)** · bring-up and verification · **arming into AutoNav (§D6)** · routine operations · what is still to be written (Part F) |
 
 🧰 **[`../TOOLS.md`](../TOOLS.md) — every script in `tools/` with its safety class (read-only · params · MOTION), host and usage.** ESC/companion tools: `codex-work/TOOLS.md`.
 
