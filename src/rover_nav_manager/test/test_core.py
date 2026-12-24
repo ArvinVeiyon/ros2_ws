@@ -87,26 +87,104 @@ def test_cancel_drops_loaded_plan():
 
 
 # ------------------------------------------------------------------ while running
-def test_leaving_autonav_cancels_and_never_resumes():
+def test_leaving_autonav_stops_keeps_plan_and_never_resumes_by_itself():
     c = running_goto()
     assert c.tick(1.0, inp(px4_autonav=False)) == [('cancel',)]
-    assert (c.state, c.reason) == ('aborted', 'px4_left_autonav')
-    assert c.tick(2.0, inp()) == [] and c.state == 'aborted'          # back in AutoNav: still stopped
-    assert c.start(2.0, inp())[0]['reason'] == 'no_plan_loaded'      # needs a new load + Start
+    assert (c.state, c.reason) == ('stopped', 'px4_left_autonav') and c.resumable()
+    assert not c.motion_permitted()
+    assert c.tick(2.0, inp()) == [] and c.state == 'stopped'          # back in AutoNav: still stopped
+    s = c.status(2.0)
+    assert s['state'] == 'waiting_start' and s['plan_loaded'] and s['resumable']
+    assert s['job']['step'] == 0 and s['job']['resume'] == 'replan_to_goal'
+    r, a = c.start(3.0, inp(pose=(0.5, 1.0, 0.0)))                    # continue = re-plan from here
+    assert r == {'ok': True, 'resumed': True, 'step': 0} and c.state == 'running'
+    assert a == [('speed_limit', 0.30), ('send_goal', 1.0, 2.0, None)]
 
 
-def test_exit_drops_a_pending_retarget_plan():
+def test_status_while_stopped_and_disarmed():
+    c = running_goto()
+    c.tick(1.0, inp(px4_autonav=False, px4_armed=False))
+    s = c.status(1.0)
+    assert s['state'] == 'stopped' and s['resumable'] and s['plan_loaded']
+
+
+def test_resume_still_checks_start_conditions_and_keeps_job():
+    c = running_goto()
+    c.tick(1.0, inp(px4_armed=False))
+    assert c.start(2.0, inp(px4_armed=False))[0]['reason'] == 'not_armed'
+    assert c.start(2.0, inp(pose=None))[0]['reason'] == 'not_localised'
+    assert c.start(2.0, inp(eph=4.0))[0]['reason'] == 'eph_too_high'
+    assert c.resumable() and c.state == 'stopped'
+    assert c.start(3.0, inp())[0]['ok']
+
+
+def test_kept_job_never_expires():
+    c = running_goto()
+    c.tick(1.0, inp(px4_autonav=False))
+    c.tick(5000.0, inp(px4_autonav=False))
+    assert c.resumable() and c.start(5000.0, inp())[0]['ok']
+
+
+def test_mission_resumes_at_current_step():
+    c = NavCore()
+    c.load('mission', [{'x': 1, 'y': 0}, {'x': 2, 'y': 0}, {'x': 3, 'y': 0}], 0.0)
+    c.start(0.0, inp())
+    assert c.nav_result(True, 5.0) == [('send_goal', 2.0, 0.0, None)]
+    c.tick(6.0, inp(px4_armed=False))
+    assert c.status(6.0)['job']['step'] == 1
+    r, a = c.start(7.0, inp())
+    assert r['step'] == 1 and ('send_goal', 2.0, 0.0, None) in a     # not back to the first point
+    assert c.nav_result(True, 9.0) == [('send_goal', 3.0, 0.0, None)]
+
+
+def test_resume_restarts_a_wait_in_full():
+    c = NavCore()
+    c.load('mission', [{'x': 1, 'y': 0, 'wait_s': 60}, {'x': 2, 'y': 0}], 0.0)
+    c.start(0.0, inp())
+    c.nav_result(True, 1.0)
+    c.tick(50.0, inp(px4_autonav=False))                              # 49 s into the 60 s wait
+    assert c.status(50.0)['job']['resume'] == 'restart_wait'
+    r, a = c.start(100.0, inp())
+    assert r['ok'] and a == [('speed_limit', 0.30)] and c.state == 'waiting'   # no goal: already there
+    assert not c.motion_permitted()
+    assert c.tick(159.0, inp()) == []
+    assert c.tick(160.0, inp()) == [('send_goal', 2.0, 0.0, None)]
+
+
+def test_cancel_drops_a_kept_job():
+    c = running_goto()
+    c.tick(1.0, inp(px4_autonav=False))
+    r, a = c.cancel()
+    assert a == [('cancel',)] and c.state == 'aborted' and not c.resumable()
+    assert c.start(2.0, inp())[0]['reason'] == 'no_plan_loaded'
+    assert c.status(2.0)['plan_loaded'] is False
+
+
+def test_new_load_replaces_a_kept_job():
+    c = running_goto()
+    c.tick(1.0, inp(px4_autonav=False))
+    assert c.load('mission', [{'x': 5, 'y': 5}, {'x': 6, 'y': 6}], 2.0)['ok']
+    assert c.state == 'loaded' and c.job is None and not c.resumable()
+    r, a = c.start(3.0, inp())
+    assert ('send_goal', 5.0, 5.0, None) in a and c.job.kind == 'mission'
+
+
+def test_exit_keeps_a_pending_retarget_which_start_prefers():
     c = running_goto()
     c.load('goto', [{'x': 3, 'y': 3}], 1.0)
     c.tick(2.0, inp(px4_autonav=False))
-    assert c.plan is None
+    assert c.plan is not None and not c.resumable()
+    c.tick(3.0, inp())                                                # back in AutoNav, armed
+    assert c.status(3.0)['state'] == 'waiting_start'
+    r, a = c.start(3.0, inp())
+    assert ('send_goal', 3.0, 3.0, None) in a and 'resumed' not in r
 
 
-def test_disarm_and_stale_px4_abort():
+def test_disarm_and_stale_px4_stop():
     c = running_goto()
-    assert c.tick(1.0, inp(px4_armed=False)) == [('cancel',)] and c.reason == 'disarmed'
+    assert c.tick(1.0, inp(px4_armed=False)) == [('cancel',)] and c.reason == 'disarmed' and c.resumable()
     c = running_goto()
-    assert c.tick(1.0, inp(px4_age_s=2.0)) == [('cancel',)] and c.reason == 'px4_status_stale'
+    assert c.tick(1.0, inp(px4_age_s=2.0)) == [('cancel',)] and c.reason == 'px4_status_stale' and c.resumable()
 
 
 def test_keepalive_lapse_holds():
@@ -114,7 +192,9 @@ def test_keepalive_lapse_holds():
     assert c.tick(1.0, inp(poll_age_s=4.9)) == []
     assert c.tick(2.0, inp(poll_age_s=5.1)) == [('cancel',)]
     assert (c.state, c.reason) == ('holding', 'link_lost')
-    assert c.tick(3.0, inp()) == [] and c.state == 'holding'
+    assert c.tick(3.0, inp()) == [] and c.state == 'holding' and c.resumable()
+    assert c.status(3.0)['state'] == 'waiting_start'
+    assert c.start(4.0, inp())[0]['resumed']
 
 
 def test_position_bad_waits_then_holds_or_aborts():
@@ -125,6 +205,8 @@ def test_position_bad_waits_then_holds_or_aborts():
     c = running_goto()
     c.tick(1.0, inp(pose=None))
     assert c.tick(40.0, inp(pose=None)) == [('cancel',)] and c.reason == 'position_lost'
+    assert c.resumable() and c.start(41.0, inp(pose=None))[0]['reason'] == 'not_localised'
+    assert c.status(41.0)['state'] == 'waiting_position' and c.status(41.0)['resumable']
     c = running_goto()
     assert c.tick(1.0, inp(eph=None)) == [('cancel',)] and c.state == 'waiting_position'
 
@@ -149,10 +231,10 @@ def test_waiting_still_guarded():
     assert c.tick(2.0, inp(px4_autonav=False)) == [('cancel',)] and c.reason == 'px4_left_autonav'
 
 
-def test_nav2_failure_aborts():
+def test_nav2_failure_stops_and_keeps_job():
     c = running_goto()
     c.nav_result(False, 1.0, code=104)
-    assert (c.state, c.reason) == ('aborted', 'nav2_failed:104')
+    assert (c.state, c.reason) == ('stopped', 'nav2_failed:104') and c.resumable()
 
 
 def test_retarget_goto_needs_load_plus_start_and_keeps_clock():
@@ -183,6 +265,7 @@ def test_mission_time_limit():
     c.load('goto', G, 0.0)
     c.start(0.0, inp())
     assert c.tick(11.0, inp()) == [('cancel',)] and c.reason == 'max_mission_time'
+    assert c.start(12.0, inp())[0]['ok'] and c.tick(21.0, inp()) == []   # each Start gets the full budget
 
 
 def test_cancel_running():
@@ -213,3 +296,4 @@ def test_status_shape():
     assert s['state'] == 'running' and s['pos_source'] == 'map' and s['origin_id'] is None
     assert s['job']['goal'] == {'x': 1.0, 'y': 2.0, 'yaw': None, 'place': None}
     assert s['limits']['max_speed'] == 0.30 and s['plan'] is None
+    assert s['plan_loaded'] is False and s['resumable'] is False and s['job']['resume'] is None

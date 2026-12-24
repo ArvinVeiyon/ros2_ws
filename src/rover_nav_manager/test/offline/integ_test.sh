@@ -10,7 +10,7 @@ C="python3 $HOME/codex-work/scripts/rover_map/nav_spool.py"
 cleanup() { for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null; done; sleep 3; for p in "${pids[@]}"; do kill -9 -- "-$p" 2>/dev/null; done; }
 trap cleanup EXIT
 px4() { echo "$*" > $W/px4; }
-st() { $C status | python3 -c "import json,sys; s=json.load(sys.stdin); print('   status:', s.get('state'), s.get('reason'), 'pos_src', s.get('pos_source'), 'px4', s.get('px4'), 'dist', (s.get('job') or {}).get('distance_remaining'))"; }
+st() { $C status | python3 -c "import json,sys; s=json.load(sys.stdin); print('   status:', s.get('state'), s.get('reason'), 'resumable', s.get('resumable'), 'step', (s.get('job') or {}).get('step'), 'pos_src', s.get('pos_source'), 'px4', s.get('px4'), 'dist', (s.get('job') or {}).get('distance_remaining'))"; }
 poll() { for i in $(seq $1); do $C status >/dev/null; sleep 1; done; }
 px4 4 1
 setsid ros2 run tf2_ros static_transform_publisher --frame-id map --child-frame-id odom >$W/tf1.log 2>&1 & pids+=($!)
@@ -31,7 +31,10 @@ echo "5 nav-start while PX4 in Manual is refused:"; px4 4 2; sleep 1; $C cmd '{"
 echo "6 nav-start in AutoNav + armed:"; px4 23 2; sleep 1; $C cmd '{"cmd":"start"}' | cut -c1-70; poll 2; st; permits
 echo "   /speed_limit msgs: $(grep -c 'speed_limit: 0.3' $W/speed.log)"
 echo "7 PX4 leaves AutoNav (Hold):"; px4 4 2; sleep 1; st
-px4 23 2; poll 2; echo "   back in AutoNav (must NOT resume, plan gone):"; st; permits; $C cmd '{"cmd":"start"}' | cut -c1-90
+px4 23 2; poll 2; echo "   back in AutoNav (must NOT resume by itself; plan KEPT, waiting_start resumable):"; st; permits
+echo "7b nav-start = continue the kept plan:"; $C cmd '{"cmd":"start"}' | cut -c1-90; poll 2; st; permits
+echo "7c disarm while driving, re-arm in AutoNav: still kept, no motion:"; px4 23 1; sleep 1; st; px4 23 2; poll 2; st; permits
+$C cmd '{"cmd":"cancel"}' | cut -c1-60; echo "   after nav-cancel (dropped):"; st
 echo "8 load + start, then G-Control stops polling (link lost):"; $C cmd "$L" >/dev/null; $C cmd '{"cmd":"start"}' | cut -c1-60; poll 2; sleep 6.5
 python3 -c "import json; s=json.load(open('$NAV_SPOOL/status.json')); print('   status:', s['state'], s['reason'])"; permits
 echo "9 mission load + start, then nav-cancel:"; $C cmd '{"cmd":"load","kind":"mission","name":"t","steps":[{"x":0.71,"y":1.29,"wait_s":5},{"x":-0.34,"y":-0.56}]}' | cut -c1-60; $C cmd '{"cmd":"start"}' | cut -c1-60; poll 2; st
