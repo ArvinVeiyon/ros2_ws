@@ -792,6 +792,19 @@ tools/reloc_check.sh ~/rover_data/maps/house_map_v6.db <reloc_test bag dir>   # 
 ```
 `reloc_check.sh` counts acceptances from RTAB-Map's own `/info`, never from `map→odom` moving.
 
+To compare relocalization setups in one go (2026-12-24, on ROZ-NAV2 where the bags are, rover idle):
+```bash
+tools/map_eval.sh ~/rover_data/maps/house_map_v6.db <reloc_test bag dir> --self <map bag dir>
+#   variants vis (camera only) · icp (camera + D500 ICP) · visicp (Reg/Strategy 2); one table at the end
+```
+- Columns: fixes and fix ratio, time to the first fix, longest gap, and **jumps** (each fix vs the
+  previous one carried by odometry: the ruler a relocalization bag has with no ground truth).
+- With `--self`: accuracy vs the map's **optimised** poses (`rtabmap-export`, never `Node.pose`).
+- **Agreement** between variants: camera-only and ICP use different sensors, so close agreement is
+  evidence both are right.
+- Raw numbers only; the pass rule is the operator's (`RELOC_MIN_ACCEPT_RATIO`).
+- Runtime ≈ (reloc bag + map bag) × number of variants, plus ~35 s per run.
+
 ## E2. Replay-mapping
 
 ```bash

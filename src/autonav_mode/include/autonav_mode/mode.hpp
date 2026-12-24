@@ -6,13 +6,17 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+
+#include "autonav_mode/position_wait.hpp"
 
 static const std::string kModeName = "AutoNav";
 
@@ -33,6 +37,10 @@ static constexpr double kCmdVelTimeout = 0.5;  // [s]
 // the map-frame stack (nav2_map_nav + manager) must run with it ON.
 static constexpr double kPermitTimeout = 0.3;    // [s] 3 missed permits at 10 Hz
 static constexpr double kPermitMaxSpeed = 0.35;  // [m/s] hard cap while the permit is required
+
+// POSITION WAIT (2026-12-24): zero output while PX4's eph is near COM_POS_FS_EPH, so the throttle PX4
+// holds after its Land fallback is zero. Logic + rationale: position_wait.hpp. Default OFF (deploying it
+// is the operator's go): indoors eph can sit between 3.5 and 5 m, where AutoNav runs today.
 
 // Reflex collision-stop defaults (overridable via ROS params, "collision.*").
 // This is the last line of defence: it sits inside the executor — the single
@@ -292,6 +300,30 @@ class AutoNavMode : public px4_ros2::ModeBase {
           _permit_timeout, _permit_max_speed);
     }
 
+    _pos_wait_enabled = node.declare_parameter<bool>("position_wait.enabled", false, readOnly());
+    autonav_mode::PositionWaitConfig pw;
+    pw.eph_stop = node.declare_parameter<double>("position_wait.eph_stop", pw.eph_stop, readOnly(1.0, 4.8));
+    pw.eph_release = node.declare_parameter<double>("position_wait.eph_release", pw.eph_release,
+        readOnly(0.5, 4.5));
+    pw.release_hold = node.declare_parameter<double>("position_wait.release_hold", pw.release_hold,
+        readOnly(0.0, 30.0));
+    pw.timeout = node.declare_parameter<double>("position_wait.timeout", pw.timeout, readOnly(0.1, 2.0));
+    if (!(pw.eph_release < pw.eph_stop)) {
+      throw std::invalid_argument("position_wait.eph_release must be < position_wait.eph_stop");
+    }
+    _pos_wait = std::make_unique<autonav_mode::PositionWait>(pw);
+    if (_pos_wait_enabled) {
+      _lpos_sub = node.create_subscription<px4_msgs::msg::VehicleLocalPosition>(
+          "/fmu/out/vehicle_local_position_v1", rclcpp::SensorDataQoS(),
+          [this](px4_msgs::msg::VehicleLocalPosition::UniquePtr m) {
+            _eph = m->eph;
+            _xy_valid = m->xy_valid;
+            _last_lpos_time = _steady.now();
+          });
+      RCLCPP_INFO(_node.get_logger(), "position wait ON: zero above eph %.2f m, release below %.2f m for %.1f s",
+          pw.eph_stop, pw.eph_release, pw.release_hold);
+    }
+
     _cmd_vel_sub = node.create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel", rclcpp::QoS(1),
         [this](geometry_msgs::msg::Twist::UniquePtr msg) {
@@ -421,6 +453,25 @@ class AutoNavMode : public px4_ros2::ModeBase {
       }
       speed = std::clamp(speed, -static_cast<float>(_permit_max_speed),
                          static_cast<float>(_permit_max_speed));
+    }
+
+    // Position wait (see position_wait.hpp): evaluated every tick, so it tracks eph while idle too.
+    if (_pos_wait_enabled) {
+      const double age = _last_lpos_time.nanoseconds() > 0 ? (_steady.now() - _last_lpos_time).seconds() : -1.0;
+      const bool was = _pos_wait->holding();
+      const bool hold = _pos_wait->update(_steady.now().seconds(), age, _eph, _xy_valid);
+      if (hold != was) {
+        RCLCPP_WARN(_node.get_logger(), "position wait %s (eph %.2f m, xy_valid %d, age %.2f s)",
+            hold ? "HOLDING ZERO" : "released", _eph, _xy_valid ? 1 : 0, age);
+      }
+      if (hold) {
+        if (speed != 0.f || yaw_rate != 0.f) {
+          RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000,
+              "position wait: /cmd_vel (%.2f m/s, %.2f rad/s) zeroed -- eph %.2f m", speed, yaw_rate, _eph);
+        }
+        speed = 0.f;
+        yaw_rate = 0.f;
+      }
     }
 
     // Second NaN guard at the funnel itself, independent of where the value came from.
@@ -821,6 +872,12 @@ class AutoNavMode : public px4_ros2::ModeBase {
   double _permit_timeout{kPermitTimeout};
   double _permit_max_speed{kPermitMaxSpeed};
   rclcpp::Time _last_permit_time{0, 0, RCL_STEADY_TIME};
+  rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr _lpos_sub;
+  bool _pos_wait_enabled{false};
+  std::unique_ptr<autonav_mode::PositionWait> _pos_wait;
+  double _eph{std::numeric_limits<double>::quiet_NaN()};
+  bool _xy_valid{false};
+  rclcpp::Time _last_lpos_time{0, 0, RCL_STEADY_TIME};
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr _scan_sub;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr _lidar_sub;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr _odom_sub;

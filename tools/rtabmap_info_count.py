@@ -14,6 +14,7 @@ import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from rclpy.node import Node
 from rtabmap_msgs.msg import Info
+from tf2_msgs.msg import TFMessage
 
 
 class Count(Node):
@@ -30,6 +31,12 @@ class Count(Node):
         self.pw = csv.writer(self.pf)
         self.pw.writerow(['stamp', 'x', 'y', 'yaw'])
         self.create_subscription(PoseWithCovarianceStamped, '/localization_pose', self.on_pose, 50)
+        # Wheel odometry (odom->base_link from the bag's /tf): lets tools/map_eval.py check every fix
+        # against odometry -- the only ruler a relocalization bag (no ground truth) has.
+        self.of = open(path.replace('.csv', '_odom.csv'), 'w', newline='')
+        self.ow = csv.writer(self.of)
+        self.ow.writerow(['stamp', 'x', 'y', 'yaw'])
+        self.create_subscription(TFMessage, '/tf', self.on_tf, 200)
 
     def on_info(self, m):
         self.n += 1
@@ -46,9 +53,17 @@ class Count(Node):
                           m.pose.pose.position.y,
                           math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))])
 
+    def on_tf(self, m):
+        for t in m.transforms:
+            if t.header.frame_id == 'odom' and t.child_frame_id == 'base_link':
+                q, p = t.transform.rotation, t.transform.translation
+                self.ow.writerow([t.header.stamp.sec + t.header.stamp.nanosec * 1e-9, p.x, p.y,
+                                  math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))])
+
     def summary(self):
         self.f.close()
         self.pf.close()
+        self.of.close()
         return (f'frames {self.n} | ACCEPTED loop closures {self.loops} | '
                 f'accepted proximity closures {self.prox}')
 
