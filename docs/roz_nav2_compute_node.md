@@ -19,6 +19,12 @@ The companion (`Vind-Roz`, `10.10.10.10`) was carrying flight-controller links, 
 the depth camera, both scan converters and Nav2 on one Pi 5. The camera pipeline and Nav2 are the
 two heaviest loads on it (`autonav_reference.md` §6). ROZ-NAV2 takes those two off the companion.
 
+**Where the code lives (2026-12-26):** no separate Nav2 repository. Nav2 itself is the Ubuntu/ROS package (`ros-jazzy-nav2-*`); our settings and launch files
+(`src/rover_nav2`) and the manager (`src/rover_nav_manager`) are in **`ros2_ws`**, the same repository as the companion. ROZ-NAV2 runs branch `map-create`. The commands
+G-Control calls (`rover-map`) are in **`codex-work`** (`scripts/rover_map`). ROZ-NAV2 has no internet: push to it from the companion
+(`git push ssh://roz@10.10.10.11/home/roz/ros2_ws map-create:refs/remotes/origin/map-create`), there `git merge --ff-only origin/map-create`.
+⚠️ `rover_nav_manager` is copied at install, not linked: afterwards `colcon build --packages-select rover_nav_manager`, then restart the position.
+
 **Split of responsibilities:**
 
 | Function | Companion `Vind-Roz` 10.10.10.10 | ROZ-NAV2 10.10.10.11 |

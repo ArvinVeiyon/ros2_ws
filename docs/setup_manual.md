@@ -316,19 +316,21 @@ yaml is live.
 
 ## C1. Service summary
 
+**Two computers (2026-12-26): the complete list for both is in [`../README.md`](../README.md) → Services.** The camera and scan units run on ROZ-NAV2.
+
 | Service | State | Purpose |
 |---|---|---|
-| `rover-camera` | ✅ enabled | Orbbec Gemini 336L wrapper — depth, colour, IMU, point cloud |
-| `rover-scan` | ✅ enabled | depth image → `/scan` **and** the `base_link→camera_link` TF |
-| `rover-scan-3d` | enabled, **inactive** | height-aware `/scan_3d`, runs *alongside* `rover-scan` |
+| `rover-camera` | ✅ enabled on ROZ-NAV2, disabled on the companion | Orbbec Gemini 336L wrapper — depth, colour, IMU, point cloud |
+| `rover-scan` | ✅ enabled on ROZ-NAV2, disabled on the companion | depth image → `/scan` **and** the `base_link→camera_link` TF |
+| `rover-scan-3d` | ✅ enabled on ROZ-NAV2, disabled on the companion | height-aware `/scan_3d`, runs *alongside* `rover-scan` |
 | `rover-odometry` | ✅ enabled | VESC eRPM → `/odom` + `odom→base_link` TF |
 | `rover-autonav-mode` | ✅ enabled | PX4 custom mode "AutoNav" + the collision reflex |
-| `rover-nav2` | **disabled on purpose** | the six Nav2 servers — this is what publishes `/cmd_vel`, i.e. what MOVES the rover. Manual start per run (C6b) |
+| `rover-nav2` | **disabled on purpose** | the six Nav2 servers — this is what publishes `/cmd_vel`, i.e. what MOVES the rover. Older start by hand (C6b); for drives on a saved map `rover-loc-auto` on ROZ-NAV2 starts Nav2 |
 | `rc_control_node` | ✅ enabled | RC-channel actions: camera switch, shutdown |
 | `microxrce-agent` | ✅ enabled | uXRCE-DDS bridge on `ttyAMA4` |
 | `mavlink.router` | ✅ enabled | MAVLink fan-out, incl. `tcp:5760` |
-| `vision_streaming` | enabled, **inactive** | FPV H.264 stream |
-| `rover-ekf-bridge` | **disabled on purpose** | EV → PX4; wheels-up limit-cycle hazard |
+| `vision_streaming` | ✅ enabled, running | FPV H.264 stream |
+| `rover-ekf-bridge` | ✅ enabled since 2026-12-26, **silent until the floor is confirmed** (C10.3) | EV → PX4; wheels-up limit-cycle hazard |
 | `tfmini` | **disabled** | ⚠️ **must be enabled for the DRONE** |
 
 ## C2. `rover-camera`
@@ -450,7 +452,7 @@ Six stock Nav2 C++ servers, launched by `rover_nav2/nav2_forward.launch.py`: `co
 (DWB), `planner_server`, `behavior_server`, `bt_navigator`, `velocity_smoother` and
 `lifecycle_manager`. Numbered C6b rather than C7 so the existing C7-C10 references stay valid.
 
-⛔ **Not enabled at boot, deliberately — same policy as `rover-ekf-bridge`.** This unit is what
+⛔ **Not enabled at boot, deliberately** (`rover-ekf-bridge` is since 2026-12-26, but silent: C10.3). This unit is what
 publishes `/cmd_vel`, so it is what moves the rover. Start it for a run and stop it after:
 
 ```
@@ -807,7 +809,7 @@ config.position_enabled           = false;
 > enforced. QGroundControl shows it as a **navigation error**.
 
 **Where the velocity estimate comes from indoors:** nowhere, unless **`rover-ekf-bridge`** is
-running. There is no GPS indoors, and the bridge is the only external-vision velocity source.
+sending (since 2026-12-26: only after the floor confirmation, see below). There is no GPS indoors, and the bridge is the only external-vision velocity source.
 
 ```bash
 # the check that tells you which situation you are in
@@ -820,15 +822,23 @@ ros2 topic echo /fmu/out/failsafe_flags --once | grep -E "local_velocity_invalid
 Bridge started → `false` within seconds → AutoNav engaged, held, drove, and S1 passed. The 2026-07-22
 floor test recorded the same thing: *"rover-ekf-bridge started → v_xy_valid true → AutoNav arms."*
 
-> 🆕 **2026-12-25 (branch `map-create`; in force once installed on the companion):** the bridge starts at boot but sends **nothing** until
+> ✅ **INSTALLED 2026-12-26 00:23, both Pis:** the bridge starts at boot but sends **nothing** until
 > the operator confirms in G-Control that Terra stands on the floor (`rover-map nav-floor`), per loaded goal, disarmed, with a
 > valid map position. `nav-status` → `bridge` = `off` / `getting_ready` / `ready_to_arm` / `in_use` + reason. It ends 60 s after a disarm,
 > on a cancel while disarmed, or unused for 10 min. Wheels that swing, slip against the map or stop reporting, or a dead bridge
 > program, disarm the rover (~2 s in the simulator). Look: `ros2 topic echo /rover_ekf_bridge/state`. Rules: `rover_ekf_bridge/gate.hpp`,
-> `rover_nav_manager/bridge.py`; tests: `autonav_mode/test/sitl/bridge_test.py`. Until then the text below holds: start by hand.
+> `rover_nav_manager/bridge.py`; tests: `autonav_mode/test/sitl/bridge_test.py`. Nobody starts it by hand any more.
+>
+> **Measured on Terra 2026-12-26:** disarmed floor test passed (`ready_to_arm` 1 s after the word; uncertainty 0.71 m after 3 min standing, starts low again at
+> the next word; silent at once after a cancel). Armed 25 s in AutoNav without Start: wheels 0 rpm. ⛔ **Not shown: anything while driving.**
+>
+> ⛔ **NO SELF-DRIVEN GOAL YET (Codex NO GO, `~/pxlabs_docs/codex/20261226_010534.md`), although G-Control may offer Start.** Written, unit-tested, ⬜ simulator runs open,
+> **NOT installed** (branch `map-create`): Start only when PX4 really uses the wheel speed (`wheel_speed_not_used`, `bridge_not_running`); `speed_guard.hpp` (overspeed,
+> rolling back, not stopping → zero speed, then disarm); no backwards command; 0.15 m/s for the first drives; `nav-status` → `last_fault`, and a new floor
+> confirmation after every safety stop. ⬜ Then stop tests of about 0.3 m: kill switch, RC to Manual, Stop in G-Control; then 1 m, then 2 m.
 
 ⛔ **Start the bridge on the FLOOR only.** Wheels-up + bridge + closed loop is a self-sustaining
-limit cycle that only a disarm stops. **Stop it again afterwards.**
+limit cycle that only a disarm stops. The floor confirmation in G-Control is that rule now: **never confirm it on the stands.**
 
 ### C10.4 Mode lifecycle hooks
 
@@ -861,7 +871,7 @@ commands `/cmd_vel` can bypass it**, whether that is a test script, Nav2 or a jo
 
 | Symptom | Cause | Action |
 |---|---|---|
-| `nav_state` stays 0 **armed**, works disarmed | mode requirement unmet — almost always `local_velocity_invalid` | start `rover-ekf-bridge` (C10.3) |
+| `nav_state` stays 0 **armed**, works disarmed | mode requirement unmet — almost always `local_velocity_invalid` | load a goal, confirm the floor in G-Control, wait for `ready_to_arm` (C10.3) |
 | `Timeout, no request received from FMU` → exit 250 | FC stopped polling the arming check; normal on FC reboot | systemd restarts it; check it settles |
 | Restart every ~12 s, forever | **TRAP 1c** — the FC is holding a stale external-mode slot. A stop-and-wait does **not** clear it | **stop the service, reboot the FC, then start the service** — in that order |
 | `Registration failed` / api version mismatch | `px4-ros2-interface-lib` and PX4 firmware out of step | match the lib branch to the firmware |
@@ -966,9 +976,9 @@ live stdout, so "arm on cue" is unreliable; **arm first** is the intended flow.
 > requirements when disarmed and enforces them when armed, so this looks like a broken mode and
 > is not one.
 >
-> **Step 0 of the procedure above: start `rover-ekf-bridge` and confirm `v_xy_valid`.**
+> **Step 0 of the procedure above: load a goal, confirm the floor in G-Control, wait for `ready_to_arm`** (until 2026-12-25: start `rover-ekf-bridge` by hand).
 > ⛔ **ON THE FLOOR ONLY.** The limit-cycle hazard is wheels-UP: bridge + closed loop + wheels off
-> the ground is self-sustaining and only a disarm stops it. Stop the bridge again afterwards.
+> the ground is self-sustaining and only a disarm stops it.
 
 ---
 
