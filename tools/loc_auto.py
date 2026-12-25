@@ -35,7 +35,7 @@ SENSORS = ('camera', 'lidar', 'wheels')
 CLOCK_S = 1.0            # wheel data is stamped by the companion: further apart than this, nothing can be matched
 WAIT = {'recording_running': 'recording', 'build_running': 'building', 'rtabmap_running': 'map_tool_running',
         'nav_manager_running': 'navigation_running', 'busy': 'busy'}      # refusals that pass by themselves
-MIN_RATIO, MIN_FRAMES = 0.95, 100        # the operator's pass rule, as in rover_map.py reloc_report()
+MIN_RATIO, MIN_FRAMES = 0.80, 100        # the operator's pass rule (12-25), as in map_job.py why() and rover_map.py
 
 
 def load(path):
@@ -59,7 +59,8 @@ def candidates(maps=None, export=None):
         try:
             st = os.stat(f'{maps}/{n}.db')
             ok = r.get('operator_accepted_utc') and r.get('mode') == 'visicp' and r.get('db_size') == st.st_size \
-                and runs and all((x.get('total') or 0) >= MIN_FRAMES and x['accepted'] / x['total'] >= MIN_RATIO for x in runs) \
+                and runs and all((x.get('total') or 0) >= MIN_FRAMES and x['accepted'] / x['total'] >= MIN_RATIO
+                                 and not x.get('position_jumps') for x in runs) \
                 and (meta['db_size'], meta['db_mtime']) == (st.st_size, int(st.st_mtime))
             if ok:
                 found.append((n, meta['result']['sha256'], st.st_size, int(st.st_mtime)))

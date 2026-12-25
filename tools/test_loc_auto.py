@@ -198,7 +198,7 @@ def test_candidates_need_everything(tmp_path):
     maps.mkdir()
     good = {'mode': 'visicp', 'db_size': 3, 'operator_accepted_utc': 'x', 'runs': [{'test_bag': 't', 'accepted': 99, 'total': 100}]}
     cases = {'ok': good, 'not_yes': {**good, 'operator_accepted_utc': None}, 'weak': {**good, 'runs': [{'test_bag': 't', 'accepted': 9, 'total': 100}]},
-             'own_bag': {**good, 'runs': [{'test_bag': 'own', 'accepted': 99, 'total': 100}]}, 'rebuilt': {**good, 'db_size': 4}}
+             'lost': {**good, 'runs': [{'test_bag': 't', 'accepted': 99, 'total': 100, 'position_jumps': 1}]}, 'own_bag': {**good, 'runs': [{'test_bag': 'own', 'accepted': 99, 'total': 100}]}, 'rebuilt': {**good, 'db_size': 4}}
     (maps / '.gcontrol_maps').write_text('\n'.join([*cases, 'missing']))
     for n, r in cases.items():
         (maps / f'{n}.db').write_text('abc')

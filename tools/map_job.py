@@ -45,7 +45,8 @@ MIN_BAG_S = 20.0
 TEST_EXTRA_S = 60                               # judging = the drive itself + start, drain, scoring
 ATTEMPTS = 3                                    # a job that takes the computer down each time must end
 RESUME_S = 300.0                                # after a boot: the service has started by then
-MIN_RATIO, MIN_FRAMES = 0.95, 100               # the operator's pass rule, as in rover_map.py
+MIN_RATIO, MIN_FRAMES = 0.80, 100               # the operator's pass rule (eased 12-25), as in rover_map.py and loc_auto.py;
+                                                # and the live rules (localisation.py) never lost the position on the way
 NAME = re.compile(r'^[A-Za-z0-9_-]{1,80}$')
 
 
@@ -124,6 +125,16 @@ def missing(good):
     return None if any(abs(x['start_yaw_diff_deg'] or 0) > 90 for x in good) else 'other_direction'
 
 
+def why(x):
+    """Reason a stored drive does not pass, or None. Worked out on each read, so the rule can change without a new drive."""
+    n, ok = x.get('total') or 0, x.get('accepted') or 0
+    if x.get('reason') in ('never_matched', 'too_few_frames'):
+        return x['reason']
+    if n < MIN_FRAMES:
+        return 'too_few_frames'
+    return 'too_many_lost' if ok / n < MIN_RATIO else 'position_lost' if x.get('position_jumps') else None
+
+
 def tests(name, j):
     r = J.read(f'{MAPS}/{name}.reloc.json')
     out = []
@@ -133,7 +144,7 @@ def tests(name, j):
                 continue
             n, ok = x.get('total') or 0, x.get('accepted') or 0
             out.append({'bag': x.get('test_bag'), 'accepted': ok, 'total': n, 'start_dist_m': x.get('start_dist_m'),
-                        'passed': n >= MIN_FRAMES and ok / n >= MIN_RATIO, 'reason': x.get('reason'),
+                        'passed': why(x) is None, 'reason': why(x),
                         'start_yaw_diff_deg': x.get('start_yaw_diff_deg'), 'counts': k == 'runs'})
     t = j.get('test') or {}
     if t and t['state'] != 'done' and not testing(t):      # not judged: the same recording can be judged again
@@ -400,18 +411,18 @@ class Judge(Worker):
         r = {'operator_accepted_utc': None, **r, 'mode': 'visicp', 'db_size': size, 'db_sha256': sha, 'checked_utc': utc()}
         for k in ('runs', 'other', 'older'):
             r[k] = [o for o in r.get(k) or [] if o.get('test_bag') != self.bag]
-        ok = x['reason'] is None
+        x['reason'] = why(x)
         r['other' if x['reason'] == 'too_few_frames' else 'runs'].append(x)
-        if not ok and x['reason'] != 'too_few_frames':
+        if x['reason'] not in (None, 'too_few_frames'):
             r['operator_accepted_utc'] = None
-        bad = [i for i, o in enumerate(r['runs']) if o.get('reason')]
+        bad = [i for i, o in enumerate(r['runs']) if why(o)]
         if bad and len(r['runs']) - bad[-1] > 2:
             r['older'], r['runs'] = r['older'] + r['runs'][:bad[-1] + 1], r['runs'][bad[-1] + 1:]
         J.write(f, r)
 
 
 def verdict(r):
-    """The operator's rule (12-24) on one replay: >= 95 % recognised after the first match, >= 100 pictures there."""
+    """What counts on one replay: the pictures after the first match, at least 100 of them. why() has the pass rule."""
     n, ok = r['frames_after_first'], r['fixes']
     before = r['frames'] - n
     if not ok:
@@ -420,7 +431,7 @@ def verdict(r):
         return {'accepted': ok, 'total': n, 'reason': 'too_few_frames'}
     if n < MIN_FRAMES:                           # long enough, but not recognised for most of it: that is the map's fault
         return {'accepted': ok, 'total': r['frames'], 'reason': 'too_many_lost'}
-    return {'accepted': ok, 'total': n, 'reason': None if ok / n >= MIN_RATIO else 'too_many_lost'}
+    return {'accepted': ok, 'total': n, 'reason': None}
 
 
 def start_pose(E, d):

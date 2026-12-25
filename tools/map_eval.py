@@ -120,8 +120,8 @@ def score_run(d, gt):
     r['fixes'] = len(fixes)
     r['fix_ratio'] = round(len(fixes) / len(info), 3)
     r['first_fix_s'] = round(fixes[0] - t[0], 1) if fixes else None
-    # Operator's rule (12-24), per relocalization bag, on visicp: matched / total AFTER the first fix >= 0.95
-    # with >= 100 frames there. It counts ACCEPTED matches: read `losses` for wrong ones.
+    # Operator's rule (12-24), per relocalization bag, on visicp: matched / total AFTER the first fix >= 0.80
+    # (0.95 until 12-25) with >= 100 frames there, and the live rules never lost the position. It counts ACCEPTED matches: read `losses` for wrong ones.
     r['frames_after_first'] = sum(x >= fixes[0] for x in t) if fixes else 0
     r['ratio_after_first'] = len(fixes) / r['frames_after_first'] if fixes else None
     r['gap_after_first_s'] = round(max(b - a for a, b in zip(fixes, fixes[1:] + [t[-1]])), 1) if fixes else None
@@ -217,11 +217,11 @@ def main():
             agree[f'{bag}:{a}-{b}'] = s
             print(f'agreement {bag:5} {a:6} vs {b:6}: xy m median {f(s)}  p90 {f(s, "p90")}  max {f(s, "max")}'
                   f'  (n={s["n"] if s else 0})')
-    print('PASS RULE per run (matched / total after the first fix >= 0.95, >= 100 frames; decided on visicp, '
+    print('PASS RULE per run (matched / total after the first fix >= 0.80, >= 100 frames, position never lost by the live rules; decided on visicp, '
           'reloc bags only):')
     for (bag, var), r in runs.items():
         n, q = r.get('frames_after_first', 0), r.get('ratio_after_first')
-        r['rule_met'] = None if bag == 'self' else bool(q is not None and q >= 0.95 and n >= 100)
+        r['rule_met'] = None if bag == 'self' else bool(q is not None and q >= 0.80 and n >= 100 and not r.get('lost_at_s'))
         print(f'  {bag:6} {var:8} {r.get("fixes", 0)}/{n} {"-" if q is None else f"{q:.3f}"}  '
               f'{"never counts" if bag == "self" else "MET" if r["rule_met"] else "NOT MET"}  gap after first {r.get("gap_after_first_s")} s | live rules: '
               f'localised after {r.get("localised_s")} s, lost at {r.get("lost_at_s") or "none"}')

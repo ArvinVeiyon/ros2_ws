@@ -83,7 +83,7 @@ def test_whole_job(tmp_path):
     run = lambda b, n, yaw: {'test_bag': b, 'accepted': n, 'total': 100, 'start_yaw_diff_deg': yaw}      # noqa: E731
     put = lambda acc, *runs: json.dump({'runs': runs, 'operator_accepted_utc': acc}, open(h.maps + '/m.reloc.json', 'w'))  # noqa: E731
     for runs, want in (([run('t1', 99, 5), run('t2', 99, 20)], 'needs_test_drive'), ([run('t1', 99, 5), run('b1', 99, 170)], 'needs_test_drive'),
-                       ([run('t1', 99, 5), run('t2', 90, 170)], 'needs_test_drive'), ([run('t1', 99, 5), run('t2', 95, -170)], 'ready')):
+                       ([run('t1', 99, 5), run('t2', 79, 170)], 'needs_test_drive'), ([run('t1', 99, 5), run('t2', 80, -170)], 'ready')):
         put(None, *runs); assert h.c('status')['stage'] == want
     put('x', *runs); assert h.c('status')['stage'] == 'accepted'
 

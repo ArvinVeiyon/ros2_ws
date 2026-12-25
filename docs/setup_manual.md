@@ -961,7 +961,11 @@ tools/map_eval.sh ~/rover_data/maps/house_map_v6.db <reloc_test bag dir> --self 
 - With `--self`: accuracy vs the map's **optimised** poses (`rtabmap-export`, never `Node.pose`).
 - **Agreement** between variants: camera-only and ICP use different sensors, so close agreement is
   evidence both are right.
-- **PASS RULE lines (operator, 12-24):** on visicp, EVERY relocalization bag has matched / total ≥ 0.95 after the
+- 🔄 **Eased 12-25 at the operator's request: ≥ 0.80 instead of ≥ 0.95, AND the live rules never lose the position on the
+  way** (`position_lost`; for example no match for > 5 s, where the rover would stop). No standard gives a percentage (ISO 18646-2 describes
+  tests, and is not for safety). Reference: Labbé & Michaud 2022, RTAB-Map in a flat at changing light: 58-89 % of pictures on
+  a one-drive map, 87-94 % on two merged ones (classic features). Code: `map_job.py why()`, `loc_auto.py`, `rover_map.py`.
+- **PASS RULE lines (operator, 12-24; the number is now 0.80):** on visicp, EVERY relocalization bag has matched / total ≥ 0.95 after the
   first fix with ≥ 100 frames after it. No fix = fail; the map's own bag never counts. ⚠️ It counts ACCEPTED
   matches; the same line shows where the live rules would have seen the position jump.
 - `inputs.sha256` in the result folder records which map and settings files were judged.
