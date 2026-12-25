@@ -630,15 +630,15 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   (`UserModeIntention.cpp:64`) and the rover stays in AutoNav. Indoors stop with G-Control Stop, RC → Manual (sticks in the middle) or the kill ch12.
   So "Hold when the position is lost" (operator's idea, 12-25) has to be our own wait, ⬜ to build: (1) zero speed at once, already live
   (position wait, 0.55 s disarmed); (2) not back after N seconds (proposal 3), or PX4 fell to Land / Descend by itself: companion switches to Manual
-  while the sticks are in the middle, which needs no position and gives throttle 0; (3) the root fix, firmware, operator's go: rover_differential
-  stops the motors in Land / Descend / Termination instead of keeping the last throttle.
+  while the sticks are in the middle, which needs no position and gives throttle 0; (3) a firmware fix (motors to zero in Land / Descend /
+  Termination) was proposed and ⛔ declined by the operator 12-25: the FC firmware is not to be changed.
 - 🔴 **The companion hangs while driving (operator's question 12-25; read in `a52c38b07d`, ⬜ not tried armed; part A froze only the sender, not
   `autonav_mode`):** the companion sends a SPEED, the FC makes the throttle. `DifferentialSpeedControl.cpp` has no timeout: it keeps the last
   speed. PX4 calls the mode unresponsive after 4 missed checks of 300 ms (`externalChecks.cpp:256-278`), ~1.2-1.5 s (≈ 0.45 m at 0.30 m/s). Then the
   fallback: Hold and Return need a position, else Land / Descend, where `DifferentialActControl` may keep the last throttle with no end. No
   companion code can help here. G-Control Stop goes through the companion too: only RC → Manual (sticks in the middle) or kill ch12 stop it.
-  ⬜ **Firmware fix = blocker for AutoNav (operator's go to flash):** speed setpoint older than ~0.5 s → motors zero; Land / Descend / Termination on a
-  rover → motors zero. ROZ-NAV2 hanging is covered: `autonav_mode` goes to zero within 0.3 s.
+  ⛔ **A firmware fix was declined by the operator 12-25 (FC firmware stays as it is), so this risk stays open:** AutoNav only with a person holding the
+  transmitter, kill ch12 ready. ROZ-NAV2 hanging is covered: `autonav_mode` goes to zero within 0.3 s.
 - **Both default OFF.** The map-frame stack must run with them ON: `autonav_mode/config/map_nav.yaml`, not loaded
   by the `rover-autonav-mode` service yet. Deploying it is the operator's go.
 - ⛔ Never `colcon build` `autonav_mode` in `~/ros2_ws` to try something: the live service runs that very file.
