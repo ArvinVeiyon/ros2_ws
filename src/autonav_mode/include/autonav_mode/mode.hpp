@@ -6,7 +6,10 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <px4_msgs/msg/offboard_control_mode.hpp>
+#include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <algorithm>
@@ -17,6 +20,7 @@
 #include <stdexcept>
 
 #include "autonav_mode/motion_permit.hpp"
+#include "autonav_mode/disarm_guard.hpp"
 #include "autonav_mode/position_wait.hpp"
 
 static const std::string kModeName = "AutoNav";
@@ -212,8 +216,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
   // disarmed, so the brake can be validated against a REAL setpoint with the
   // wheels physically unable to turn. Disarmed setpoints reach no actuator.
   explicit AutoNavMode(rclcpp::Node& node)
-      : ModeBase(node, px4_ros2::ModeBase::Settings{kModeName}
-                           .activateEvenWhileDisarmed(true)),
+      : ModeBase(node, makeSettings(node)),
         _node(node)
   {
     _rover_setpoint = std::make_shared<px4_ros2::RoverSpeedRateSetpointType>(*this);
@@ -321,6 +324,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
       throw std::invalid_argument("position_wait.eph_release must be < position_wait.eph_stop");
     }
     _pos_wait = std::make_unique<autonav_mode::PositionWait>(pw);
+    setupDisarmGuard();
     if (_pos_wait_enabled) {
       _lpos_sub = node.create_subscription<px4_msgs::msg::VehicleLocalPosition>(
           "/fmu/out/vehicle_local_position_v1", rclcpp::SensorDataQoS(),
@@ -479,6 +483,18 @@ class AutoNavMode : public px4_ros2::ModeBase {
         speed = 0.f;
         yaw_rate = 0.f;
       }
+      if (_guard) {
+        _guard->updatePosition(_steady.now().seconds(), !hold, _pos_wait->bad());
+      }
+    }
+    if (_guard) {
+      if (_guard->wantDisarm()) {
+        speed = 0.f;
+        yaw_rate = 0.f;
+      }
+      if (_guard->heartbeatFromLoop()) {
+        publishHeartbeat();
+      }
     }
 
     // Second NaN guard at the funnel itself, independent of where the value came from.
@@ -521,6 +537,82 @@ class AutoNavMode : public px4_ros2::ModeBase {
   }
 
  private:
+  // Disarm guard (disarm_guard.hpp). Read here because it decides the registration: in the place of Offboard,
+  // PX4 applies its offboard signal check to AutoNav.
+  static px4_ros2::ModeBase::Settings makeSettings(rclcpp::Node & node)
+  {
+    px4_ros2::ModeBase::Settings s{kModeName};
+    s.activateEvenWhileDisarmed(true);
+    if (node.declare_parameter<bool>("disarm_guard.enabled", false, readOnly())) {
+      s.replaceInternalMode(px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD);
+    }
+    return s;
+  }
+
+  void setupDisarmGuard()
+  {
+    autonav_mode::DisarmGuardConfig c;
+    c.position_lost_s = _node.declare_parameter<double>("disarm_guard.position_lost_s", c.position_lost_s,
+        readOnly(0.5, 30.0));
+    if (!_node.get_parameter("disarm_guard.enabled").as_bool()) {
+      return;
+    }
+    if (!_pos_wait_enabled) {
+      throw std::invalid_argument("disarm_guard.enabled needs position_wait.enabled");
+    }
+    _guard = std::make_unique<autonav_mode::DisarmGuard>(c);
+    _heartbeat_pub = _node.create_publisher<px4_msgs::msg::OffboardControlMode>(
+        "/fmu/in/offboard_control_mode", rclcpp::QoS(1).best_effort());
+    _command_pub = _node.create_publisher<px4_msgs::msg::VehicleCommand>(
+        "/fmu/in/vehicle_command", rclcpp::QoS(1).best_effort());
+    _status_sub = _node.create_subscription<px4_msgs::msg::VehicleStatus>(
+        "/fmu/out/vehicle_status_v1", rclcpp::SensorDataQoS(),
+        [this](px4_msgs::msg::VehicleStatus::UniquePtr m) {
+          _armed = m->arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
+          _chosen = m->nav_state_user_intention == id();
+          _running = m->nav_state == id();
+          guardTick();
+        });
+    _guard_timer = _node.create_wall_timer(std::chrono::milliseconds(100), [this]() {
+        guardTick();
+        if (_guard->heartbeatFromTimer()) {
+          publishHeartbeat();
+        }
+      });
+    RCLCPP_INFO(_node.get_logger(), "disarm guard ON: position lost %.1f s => disarm; silent companion => PX4 "
+        "disarms ONLY if COM_OBL_RC_ACT = 7", c.position_lost_s);
+  }
+
+  void guardTick()
+  {
+    const double now = _steady.now().seconds();
+    _guard->updateStatus(now, _armed, _chosen, _running);
+    if (!_guard->wantDisarm() || now - _last_disarm_cmd < 0.2) {
+      return;
+    }
+    _last_disarm_cmd = now;
+    RCLCPP_ERROR(_node.get_logger(), "DISARM: %s",
+        _guard->reason() == autonav_mode::DisarmGuard::Reason::PositionLost ? "position lost" : "PX4 left AutoNav");
+    px4_msgs::msg::VehicleCommand c{};
+    c.timestamp = 0;   // PX4 sets it
+    c.command = px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM;
+    c.param1 = 0.f;    // disarm, not forced: PX4 always allows it for a ground vehicle
+    c.target_system = 0;
+    c.target_component = 0;
+    c.source_system = 1;
+    c.source_component = 1;
+    c.from_external = true;
+    _command_pub->publish(c);
+  }
+
+  void publishHeartbeat()
+  {
+    px4_msgs::msg::OffboardControlMode m{};
+    m.timestamp = 0;                // PX4 sets it
+    m.thrust_and_torque = true;     // the only kind that needs no position: this is a sign of life, nothing more
+    _heartbeat_pub->publish(m);
+  }
+
   static rcl_interfaces::msg::ParameterDescriptor readOnly()
   {
     rcl_interfaces::msg::ParameterDescriptor d;
@@ -882,6 +974,15 @@ class AutoNavMode : public px4_ros2::ModeBase {
   rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr _lpos_sub;
   bool _pos_wait_enabled{false};
   std::unique_ptr<autonav_mode::PositionWait> _pos_wait;
+  std::unique_ptr<autonav_mode::DisarmGuard> _guard;
+  rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr _heartbeat_pub;
+  rclcpp::Publisher<px4_msgs::msg::VehicleCommand>::SharedPtr _command_pub;
+  rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr _status_sub;
+  rclcpp::TimerBase::SharedPtr _guard_timer;
+  bool _armed{false};
+  bool _chosen{false};
+  bool _running{false};
+  double _last_disarm_cmd{-1.0};
   double _eph{std::numeric_limits<double>::quiet_NaN()};
   bool _xy_valid{false};
   rclcpp::Time _last_lpos_time{0, 0, RCL_STEADY_TIME};

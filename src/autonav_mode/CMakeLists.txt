@@ -32,6 +32,7 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_position_wait test/test_position_wait.cpp)
   ament_add_gtest(test_motion_permit test/test_motion_permit.cpp)
+  ament_add_gtest(test_disarm_guard test/test_disarm_guard.cpp)
 endif()
 
 ament_package()

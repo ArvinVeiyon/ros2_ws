@@ -40,6 +40,7 @@ public:
     const bool fresh = msg_age_s >= 0.0 && msg_age_s < _c.timeout;
     const bool bad = !fresh || !xy_valid || !std::isfinite(eph) || eph > _c.eph_stop;
     const bool good = fresh && xy_valid && std::isfinite(eph) && eph <= _c.eph_release;
+    _bad = bad;
     if (bad) {
       _holding = true;
       _good_since = -1.0;
@@ -57,10 +58,12 @@ public:
   }
 
   bool holding() const {return _holding;}
+  bool bad() const {return _bad;}   // unusable at the last update, without the release delay
 
 private:
   PositionWaitConfig _c;
   bool _holding{true};
+  bool _bad{true};
   double _good_since{-1.0};
 };
 
