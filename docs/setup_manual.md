@@ -638,8 +638,9 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - 🔴 **Found on the way: `/odom` did not reach other programs on the companion** (0 messages over shared memory, 232 in 5 s over UDP), so
   `rover_ekf_bridge` got nothing and AutoNav would have been refused. Cause: `RemoveIPC=yes` (systemd-logind default) and no linger for
   `roz`: when the last login ends (10:09:52 and 10:18:21 that day; every G-Control command is a login), logind deletes `/dev/shm/fastrtps_*`
-  of the running services. Seen as `(deleted)` in `/proc/<pid>/maps`. Fix: `sudo loginctl enable-linger roz`, then restart the
-  services (ROZ-NAV2 has linger already). ⬜ needs the operator's go. Until then: `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` for a program that must hear them.
+  of the running services. Seen as `(deleted)` in `/proc/<pid>/maps`. ✅ Fixed 12-25 13:50 (operator's go): `loginctl enable-linger` as `roz`
+  (no sudo needed), then the three services restarted: 329 `/odom` messages in 6 s over shared memory. ROZ-NAV2 has linger already. ⬜ Look
+  again after the next power-on: `loginctl show-user roz -p Linger`, and `/odom` with a local subscriber.
 - `test/offline/cli_test.sh`: through `rover-map`. ⚠️ It writes then deletes `house_map_v4` places and
   missions on ROZ-NAV2.
 
