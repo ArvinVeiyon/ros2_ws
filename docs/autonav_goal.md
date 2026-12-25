@@ -141,8 +141,8 @@ Operator:
 | See the rover live on it | ✅ starts by itself at power-on, remembers its last place (12-25) | first use of "Terra is here" (`loc-here`) |
 | Remove false obstacles | ✅ automatic step of `map-create` (12-25, tried on one house: body shrunk 8 cm, one pass) | a second place |
 | Mark glass / no-go zones | ❌ by Claude | `zones-get` / `zones-put` live 12-25 12:30; WSL's drawing screen is ready |
-| Prove the map finds its position | ❌ by Claude (`map_eval.sh`) | automatic from a normal drive, pass rule unchanged |
-| Accept the map | ❌ | `map-accept` live 12-25 12:30; needs the test-drive judging first |
+| Prove the map finds its position | ❌ by Claude (`map_eval.sh`) | built 12-25 (`map_job.py test`), not installed; first real test drive |
+| Accept the map | ❌ | `map-accept` live 12-25 12:30; needs the judging above installed |
 
 **Acceptance test:** the operator maps a place never mapped before, from G-Control only, and ends with an accepted map.
 
@@ -150,5 +150,5 @@ Operator:
 test → (4) stopping distance and a slow AutoNav drive in the large room (closed door, cardboard box) → (5) outdoor:
 trusted heading, boundary, GPS goals, roads.
 
-**Status 12-25 noon:** (1) map job built and live, zone drawing and test-drive judging still to build · AutoNav Start checks
+**Status 12-25 noon:** (1) map job, zones and accept live; test-drive judging built, not installed · AutoNav Start checks
 (`epoch`, `sha256`) installed 12:16 · AutoNav stays NO-GO until (3).

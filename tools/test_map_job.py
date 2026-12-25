@@ -34,7 +34,7 @@ class H:
             "print(json.dumps(dict(ok=True,png=f'{d}/{n}.png',yaml=f'{d}/{n}.yaml',sha256='raw',width=80,height=80,resolution=.05,"
             "origin=[-2.,-2.,0.],frame='map',cells=dict(free=6398,occupied=2,unknown=0))))\n")
         self.env = {**os.environ, 'HOME': self.h, 'LOC_DIR': self.h + '/loc', 'JOB_BUILD': self.h + '/build',
-                    'JOB_EXPORTER': self.h + '/exp.py', 'JOB_POSES': self.h + '/poses'}
+                    'JOB_EXPORTER': self.h + '/exp.py', 'JOB_POSES': self.h + '/poses', 'JOB_EVAL': self.h + '/eval'}
         self.bag('b1')
 
     def exe(self, n, body):

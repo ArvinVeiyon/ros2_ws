@@ -4,16 +4,22 @@
     map_job.py start <bag> <map> | stop | status [<map>] | stages      ONE JSON line on stdout
     map_job.py accept <map> < {"sha256"}      the operator's yes: only for a map that is `ready`
     map_job.py resume       at boot (user service rover-map-job): continue a job that a power cut interrupted
-    map_job.py run <map>    the worker itself, detached; not for hand use
+    map_job.py test <bag> <map>      judge a test drive on a finished map (starts by itself after record-stop --purpose test)
+    map_job.py run|judge <map>       the workers themselves, detached; not for hand use
 
 Contract: ~/pxlabs_docs/codex/outbox/2026-12-25_map_create_contract{,_final}.md
 Job file: MAPS/<map>.job.json. The worker holds MAPS/.build.pid, so a recording, another build, map-get and nav-start are
 refused and the live position pauses, exactly as for build-start. The map appears as MAPS/<map>.db only when complete.
-The recording is never changed. Image in EXPORT/<map>/: <map>.png (cleaned; its sha256 never changes again),
+The recording is never changed.
+Test drives (MAPS/<map>.reloc.json, also read by loc_auto.py and `rover-map list`): `runs` = the drives that count, ALL of
+them must pass. A drive that says nothing about the map (too short) goes to `other`. After a real failure the operator's yes
+is void, and the failure moves to `older` once two later drives have passed.
+ Image in EXPORT/<map>/: <map>.png (cleaned; its sha256 never changes again),
 <map>_raw.png (before cleaning), <map>.yaml, meta.json (as map-get writes it).
 """
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -33,8 +39,10 @@ PID, LAST = MAPS + '/.build.pid', MAPS + '/.last_job'
 BUILD = os.environ.get('JOB_BUILD', HERE + '/lidar_map_build.sh')
 EXPORTER = os.environ.get('JOB_EXPORTER', HERE + '/map_export.py')
 POSES = os.environ.get('JOB_POSES', 'rtabmap-export')
+EVAL, EVALS = os.environ.get('JOB_EVAL', HERE + '/map_eval.sh'), J.HOME + '/rover_data/map_eval'
 RATE, OVERHEAD_S, AFTER_S = 0.3, 60, 40        # playback rate (setup_manual E2); start + drain; clean + export
 MIN_BAG_S = 20.0
+TEST_EXTRA_S = 60                               # judging = the drive itself + start, drain, scoring
 ATTEMPTS = 3                                    # a job that takes the computer down each time must end
 RESUME_S = 300.0                                # after a boot: the service has started by then
 MIN_RATIO, MIN_FRAMES = 0.95, 100               # the operator's pass rule, as in rover_map.py
@@ -104,16 +112,34 @@ def zones_id(name):
         return None
 
 
+def testing(t):
+    """A drive is being judged, or will go on by itself right after this boot."""
+    return bool(t) and t['state'] == 'running' and (alive(t) or t.get('boot') != J.boot() and uptime() < RESUME_S)
+
+
+def missing(good):
+    """What the operator still has to drive: 'drives', 'other_direction' or None."""
+    if len(good) < 2:
+        return 'drives'
+    return None if any(abs(x['start_yaw_diff_deg'] or 0) > 90 for x in good) else 'other_direction'
+
+
 def tests(name, j):
     r = J.read(f'{MAPS}/{name}.reloc.json')
     out = []
-    for x in r.get('runs') or []:
-        if x.get('test_bag') == j['bag']:
-            continue
-        n, ok = x.get('total') or 0, x.get('accepted') or 0
-        out.append({'bag': x.get('test_bag'), 'accepted': ok, 'total': n, 'start_dist_m': x.get('start_dist_m'),
-                    'passed': n >= MIN_FRAMES and ok / n >= MIN_RATIO, 'reason': x.get('reason'),
-                    'start_yaw_diff_deg': x.get('start_yaw_diff_deg')})
+    for k in ('older', 'other', 'runs'):
+        for x in r.get(k) or []:
+            if x.get('test_bag') == j['bag']:
+                continue
+            n, ok = x.get('total') or 0, x.get('accepted') or 0
+            out.append({'bag': x.get('test_bag'), 'accepted': ok, 'total': n, 'start_dist_m': x.get('start_dist_m'),
+                        'passed': n >= MIN_FRAMES and ok / n >= MIN_RATIO, 'reason': x.get('reason'),
+                        'start_yaw_diff_deg': x.get('start_yaw_diff_deg'), 'counts': k == 'runs'})
+    t = j.get('test') or {}
+    if t and t['state'] != 'done' and not testing(t):      # not judged: the same recording can be judged again
+        out.append({'bag': t['bag'], 'accepted': 0, 'total': 0, 'start_dist_m': None, 'passed': False, 'counts': False,
+                    'reason': 'stopped' if t['state'] == 'stopped' else 'check_died', 'start_yaw_diff_deg': None})
+    out.sort(key=lambda x: str(x['bag']))                  # the names start with date and time
     return out, r.get('operator_accepted_utc') if r.get('accepted_zones', zones_id(name)) == zones_id(name) else None
 
 
@@ -128,11 +154,13 @@ def stage(name, j):
         return 'failed', 'build_died' if j.get('boot') == J.boot() else 'power_lost'
     if s != 'done':
         return s, j.get('reason')
+    if testing(j.get('test')):
+        return 'testing', None
     if not zones_ok(name, j['sha256']):
         return 'needs_zones', None
     t, accepted = tests(name, j)
-    good = [x for x in t if x['passed']]
-    if len(good) < 2 or not any(abs(x['start_yaw_diff_deg'] or 0) > 90 for x in good):
+    t = [x for x in t if x['counts']]
+    if not all(x['passed'] for x in t) or missing(t):
         return 'needs_test_drive', None
     return ('accepted' if accepted else 'ready'), None
 
@@ -142,29 +170,40 @@ def status(name=None):
     j = J.read(jf(name)) if name else {}
     if not j:
         return dict(ok=True, running=False, map=name, bag=None, started_utc=None, stage=None, reason=None, progress=None,
-                    eta_s=None, sha256=None, cleaned=None, tests=[])
+                    eta_s=None, sha256=None, cleaned=None, tests=[], test_needs=None)
     st, why = stage(name, j)
-    run = st in ('building', 'cleaning', 'exporting')
+    run = st in ('building', 'cleaning', 'exporting', 'testing')
     prog = eta = None
-    if run:
+    if st == 'testing':
+        total = j['test']['bag_s'] + TEST_EXTRA_S
+        gone = min(max(0.0, time.time() - j['test']['step_t']), total - 2)
+        prog, eta = round(gone / total, 3), round(total - gone)
+    elif run:
         total = j['bag_s'] / RATE + OVERHEAD_S + AFTER_S
         # A step's own clock starts with the step: a build restarted after a power cut starts at 0 again.
         gone = min(max(0.0, time.time() - j['step_t']), total - AFTER_S) if st == 'building' else total - AFTER_S / (
             1 if st == 'cleaning' else 4)
         prog, eta = round(min(gone / total, 0.99), 3), round(total - gone)
+    t = tests(name, j)[0]
     return dict(ok=st != 'failed', running=run, map=name, bag=j['bag'], started_utc=j['started_utc'], stage=st, reason=why,
-                progress=prog, eta_s=eta, sha256=j.get('sha256'), cleaned=j.get('cleaned'), tests=tests(name, j)[0])
+                progress=prog, eta_s=eta, sha256=j.get('sha256'), cleaned=j.get('cleaned'), tests=t,
+                test_needs=missing([x for x in t if x['counts'] and x['passed']]) if j['state'] == 'done' else None)
 
 
 # ---- the worker ---------------------------------------------------------------------------------------------------
 
 class Worker:
+    FIRST = 'building'
+
     def __init__(self, name):
         self.name, self.j, self.child = name, J.read(jf(name)), None
         self.tmp = f'{MAPS}/.job_{name}.db'
 
+    def rec(self):
+        return self.j
+
     def save(self, **kw):
-        self.j.update(kw)
+        self.rec().update(kw)
         J.write(jf(self.name), self.j)
 
     def step(self, s):
@@ -266,9 +305,18 @@ class Worker:
         finally:
             shutil.rmtree(t, ignore_errors=True)
 
+    def work(self):
+        self.build()
+        sha, cleaned = self.image()
+        with open(MAPS + '/.gcontrol_maps', 'a+') as f:
+            f.seek(0)
+            if self.name not in f.read().split():
+                f.write(self.name + '\n')
+        return dict(state='done', sha256=sha, cleaned=cleaned)
+
     def run(self):
         me = (os.getpid(), J.stat(os.getpid())[1])
-        self.save(boot=J.boot(), proc=me, attempts=self.j.get('attempts', 0) + 1, step='building', step_t=time.time())
+        self.save(boot=J.boot(), proc=me, attempts=self.rec().get('attempts', 0) + 1, step=self.FIRST, step_t=time.time())
         open(PID, 'w').write(str(os.getpid()))
         end = {}
 
@@ -277,15 +325,9 @@ class Worker:
         signal.signal(signal.SIGINT, halt)
         signal.signal(signal.SIGTERM, halt)
         try:
-            if self.j['attempts'] > ATTEMPTS:
+            if self.rec()['attempts'] > ATTEMPTS:
                 raise Fail('power_lost')
-            self.build()
-            sha, cleaned = self.image()
-            end = dict(state='done', sha256=sha, cleaned=cleaned)
-            with open(MAPS + '/.gcontrol_maps', 'a+') as f:
-                f.seek(0)
-                if self.name not in f.read().split():
-                    f.write(self.name + '\n')
+            end = self.work()
         except KeyboardInterrupt:
             for s in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(s, signal.SIG_IGN)
@@ -303,6 +345,96 @@ class Worker:
             if os.path.exists(PID):
                 os.remove(PID)
             subprocess.run([sys.executable, HERE + '/loc_job.py', 'release'], stdout=subprocess.DEVNULL)
+
+
+class Judge(Worker):
+    """Replays a test drive against a copy of the map (tools/map_eval.sh, live settings) and stores the verdict."""
+    FIRST = 'testing'
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.bag = self.j['test']['bag']
+        self.out = f'{EVALS}/test_{name}_{self.bag}'
+        self.tmp = self.out + '/reloc_visicp/map.db'       # the copy: goes with us if we are interrupted
+
+    def rec(self):
+        return self.j['test']
+
+    def work(self):
+        db = f'{MAPS}/{self.name}.db'
+        shutil.rmtree(self.out, ignore_errors=True)        # ours by name: an unfinished try at this same drive
+        self.sh([sys.executable, HERE + '/loc_job.py', 'hold', 'building'], 60, stdout=subprocess.DEVNULL)
+        log = open(f'{MAPS}/{self.name}.job.log', 'a')
+        rc, _ = self.sh([EVAL, db, f'{FIELD}/{self.bag}', '--variants', 'visicp', '--out', self.out],
+                        self.rec()['bag_s'] * 1.5 + 400, stdout=log, stderr=subprocess.STDOUT)
+        r = (J.read(self.out + '/summary.json').get('runs') or {}).get('reloc_visicp') or {}
+        if rc != 0 or not r.get('frames'):
+            raise Fail('check_died')
+        x = {'test_bag': self.bag, **verdict(r), 'first_fix_s': r['first_fix_s'], 'longest_gap_s': r['gap_after_first_s'],
+             'position_jumps': len(r.get('lost_at_s') or []), 'checked_utc': utc(), **self.where()}
+        self.store(x, open(self.out + '/inputs.sha256').readline().split()[0], os.path.getsize(db))
+        return dict(state='done')
+
+    def where(self):
+        """Where this drive began, seen from the start of the mapping drive."""
+        import map_eval as E
+        no = {'start_dist_m': None, 'start_yaw_diff_deg': None}
+        gt = self.out + '/gt'
+        os.makedirs(gt, exist_ok=True)
+        shutil.copy(f'{MAPS}/{self.name}.db', gt + '/map.db')            # a copy: the tool may write to what it opens
+        self.sh([POSES, '--poses', '--poses_format', '11', '--output_dir', gt, gt + '/map.db'], 240,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.remove(gt + '/map.db')
+        a, b = E.load_gt(self.out), start_pose(E, self.out + '/reloc_visicp')
+        if a is None or not a.r or b is None:
+            return no
+        _, x, y, yaw = a.r[0]
+        return {'start_dist_m': round(math.hypot(b[0] - x, b[1] - y), 2),
+                'start_yaw_diff_deg': round(math.degrees(E.wrap(b[2] - yaw)), 1)}
+
+    def store(self, x, sha, size):
+        f = f'{MAPS}/{self.name}.reloc.json'
+        r = J.read(f)
+        if r.get('db_sha256') != sha or r.get('mode') != 'visicp':       # says nothing about this map file
+            r = {}
+        r = {'operator_accepted_utc': None, **r, 'mode': 'visicp', 'db_size': size, 'db_sha256': sha, 'checked_utc': utc()}
+        for k in ('runs', 'other', 'older'):
+            r[k] = [o for o in r.get(k) or [] if o.get('test_bag') != self.bag]
+        ok = x['reason'] is None
+        r['other' if x['reason'] == 'too_few_frames' else 'runs'].append(x)
+        if not ok and x['reason'] != 'too_few_frames':
+            r['operator_accepted_utc'] = None
+        bad = [i for i, o in enumerate(r['runs']) if o.get('reason')]
+        if bad and len(r['runs']) - bad[-1] > 2:
+            r['older'], r['runs'] = r['older'] + r['runs'][:bad[-1] + 1], r['runs'][bad[-1] + 1:]
+        J.write(f, r)
+
+
+def verdict(r):
+    """The operator's rule (12-24) on one replay: >= 95 % recognised after the first match, >= 100 pictures there."""
+    n, ok = r['frames_after_first'], r['fixes']
+    before = r['frames'] - n
+    if not ok:
+        return {'accepted': 0, 'total': r['frames'], 'reason': 'never_matched' if r['frames'] >= MIN_FRAMES else 'too_few_frames'}
+    if n < MIN_FRAMES and before < MIN_FRAMES:
+        return {'accepted': ok, 'total': n, 'reason': 'too_few_frames'}
+    if n < MIN_FRAMES:                           # long enough, but not recognised for most of it: that is the map's fault
+        return {'accepted': ok, 'total': r['frames'], 'reason': 'too_many_lost'}
+    return {'accepted': ok, 'total': n, 'reason': None if ok / n >= MIN_RATIO else 'too_many_lost'}
+
+
+def start_pose(E, d):
+    """(x, y, yaw) in the map at the start of a drive: each of the first ten matches carried back by the wheels, and of
+    those the one that the others agree with best, so a single wrong match does not decide."""
+    odom = E.Track(E.read(d + '/info_odom.csv'))
+    poses = E.Track(E.read(d + '/info_pose.csv'))
+    fix = sorted(float(x['stamp']) for x in E.read(d + '/info.csv')
+                 if int(float(x['loop_closure_id'])) > 0 or int(float(x['proximity_detection_id'])) > 0)[:10]
+    if not odom.r:
+        return None
+    m = [E.carry(p, odom, odom.t[0]) for p in (poses.near(t, 1e-3) for t in fix) if p is not None]
+    c = [E.xya(x) for x in m if x is not None]
+    return min(c, key=lambda a: sum(math.hypot(a[0] - b[0], a[1] - b[1]) + abs(E.wrap(a[2] - b[2])) for b in c)) if c else None
 
 
 # ---- commands -----------------------------------------------------------------------------------------------------
@@ -333,18 +465,57 @@ def start(bag, name):
                        'step': 'building', 'step_t': time.time(), 'attempts': 0, 'boot': J.boot(), 'proc': None})
     J.write(f'{MAPS}/{name}.source.json', {'bag': bag, 'built_utc': utc()})      # its own bag is never an honest test
     open(LAST, 'w').write(name)
-    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), 'run', name], stdin=subprocess.DEVNULL,
-                         stdout=open(f'{MAPS}/{name}.job.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+    launch('run', name)
+
+
+def launch(what, name):
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), what, name], stdin=subprocess.DEVNULL,
+                         stdout=open(f'{MAPS}/{name}.job.log', 'w' if what == 'run' else 'a'), stderr=subprocess.STDOUT,
+                         start_new_session=True)
     end = time.time() + 10
-    while time.time() < end and p.poll() is None and not alive(J.read(jf(name))):
+    while time.time() < end and p.poll() is None and not alive(now(J.read(jf(name)))):
         time.sleep(0.1)
     r = status(name)
     J.say(0 if r['ok'] else 1, **r)
 
 
+def now(j):
+    """The record of what runs, or ran last, for this map: the job itself or its test drive."""
+    return j['test'] if j.get('test') and j['state'] == 'done' else j
+
+
+def test(bag, name):
+    if not NAME.match(bag) or not NAME.match(name):
+        J.say(2, ok=False, error='map-test needs <bag> <map> of [A-Za-z0-9_-]')
+    why = J.busy()
+    if why:
+        refuse({'recording': 'recording_running', 'building': 'build_running'}[why])
+    j = J.read(jf(name))
+    if not j:
+        refuse('unknown_map')
+    if j['state'] != 'done':
+        refuse('not_ready', stage=stage(name, j)[0])
+    if bag == j['bag']:
+        refuse('own_recording')                  # a map always recognises the drive it was made from
+    if any(x['bag'] == bag and x['reason'] not in ('stopped', 'check_died') for x in tests(name, j)[0]):
+        refuse('already_judged')                 # not again and again until it passes
+    dur, why = bag_info(bag)
+    if why:
+        refuse(why)
+    if shutil.disk_usage(MAPS).free < 2e9:
+        refuse('disk_full')
+    if os.path.exists(MAPS + '/.job_stop'):
+        os.remove(MAPS + '/.job_stop')
+    J.write(jf(name), {**j, 'test': {'bag': bag, 'bag_s': dur, 'state': 'running', 'step_t': time.time(), 'attempts': 0,
+                                     'boot': J.boot(), 'proc': None}})
+    open(LAST, 'w').write(name)
+    launch('judge', name)
+
+
 def stop():
     name = last()
-    j = J.read(jf(name)) if name else {}
+    whole = J.read(jf(name)) if name else {}
+    j = now(whole) if whole else {}
     if not j or j['state'] != 'running':
         J.say(0, was_running=False, **status(name))
     open(MAPS + '/.job_stop', 'w').close()
@@ -354,10 +525,11 @@ def stop():
         except ProcessLookupError:
             pass
         end = time.time() + 20                   # rtabmap may need longer to close; the status shows it
-        while time.time() < end and alive(J.read(jf(name))):
+        while time.time() < end and alive(now(J.read(jf(name)))):
             time.sleep(0.2)
     else:
-        J.write(jf(name), {**j, 'state': 'stopped'})
+        j['state'] = 'stopped'                   # part of `whole`
+        J.write(jf(name), whole)
     J.say(0, was_running=True, **status(name))
 
 
@@ -390,17 +562,22 @@ def main(cmd, *a):
         J.say(0, **{f[:-9]: stage(f[:-9], J.read(f'{MAPS}/{f}'))[0] for f in os.listdir(MAPS) if f.endswith('.job.json')})
     if cmd == 'start':
         start(*a)
+    if cmd == 'test':
+        test(*a)
     if cmd == 'stop':
         stop()
     if cmd == 'run':
         Worker(a[0]).run()
+    if cmd == 'judge':
+        Judge(a[0]).run()
     if cmd == 'resume':
         name = last()
-        j = J.read(jf(name)) if name else {}
+        whole = J.read(jf(name)) if name else {}
+        j = now(whole) if whole else {}
         if j.get('state') != 'running' or alive(j) or os.path.exists(MAPS + '/.job_stop'):
             return
         print('continuing', name, 'after a power cut', flush=True)
-        Worker(name).run()
+        (Worker if j is whole else Judge)(name).run()
 
 
 if __name__ == '__main__':

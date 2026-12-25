@@ -50,6 +50,7 @@ cleanup() { for p in "${pids[@]}"; do kill -INT -- "-$p" 2>/dev/null; done
             for _ in $(seq 150); do pgrep -x rtabmap >/dev/null || break; sleep 1; done
             for p in "${pids[@]}"; do kill -9 -- "-$p" 2>/dev/null; done; pids=(); }
 trap cleanup EXIT
+trap 'exit 130' INT TERM     # else bash goes on with the next step after an interrupted replay
 
 run() {   # run <variant> <bag> <tag>
   local v="$1" bag="$2" w="$out/$3_$1" info params topics remaps

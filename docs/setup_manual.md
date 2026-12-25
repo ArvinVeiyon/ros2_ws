@@ -542,7 +542,16 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   the old position was saved once more before its job stopped. Checked live: `start_from: operator`.
 - **Live for G-Control since 12-25 12:00:** `loc-here`, `nav-watch` with `hb` (the beat's number comes back, so a late status
   cannot pass as fresh), `map-create`, `map-create-status`, `map-create-stop`, `record-start --purpose map|test`. ⬜ A real
-  recording with a purpose. ✅ 12:30: `rover-map-job.service` (continue after a power cut) enabled, `zones-get/put`, `map-accept`. ⬜ test-drive judging.
+  recording with a purpose. ✅ 12:30: `rover-map-job.service` (continue after a power cut) enabled, `zones-get/put`, `map-accept`.
+- **Test-drive judging (12-25, `map_job.py test`, ⬜ built and tried on real recordings, NOT installed):** starts by itself
+  after `record-stop` of a recording made with `--purpose test --map <map>`; by hand `rover-map map-test <bag> <map>`. Stage
+  `testing` ≈ the length of the drive + 45 s; the live position pauses meanwhile. It is `map_eval.sh` on `visicp`, so the PASS RULE below
+  is unchanged. `ready` = two passed drives, one of them started > 90° turned from the mapping drive.
+  - **All counting drives must pass** (`runs` in `<map>.reloc.json`, the same list `loc_auto.py` uses). A failure
+    (`never_matched`, `too_many_lost`) voids the operator's yes; it is healed by two later passes (then moved to `older`).
+  - Too short to judge (`too_few_frames`, `other`) or a replay that died / was stopped does not count against the map.
+  - A judged recording is not judged again (`already_judged`); the map's own recording never counts (`own_recording`).
+  - Results stay in `~/rover_data/map_eval/test_<map>_<bag>/`. Tests: `tools/test_map_drive.py`.
 - **Wheel odometry restart (12-25):** a step the rover cannot make, or a gap > 1 s, voids the matches at once
   (`odometry_reset`). Before, the pose moved by metres and stayed `valid` until the next match.
 - **No-go zones (12-25, `nogo.py`; the balcony door is GLASS, the lidar can't see it):** `nogo.json` beside the map
