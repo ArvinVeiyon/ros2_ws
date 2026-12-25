@@ -550,6 +550,12 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   = none needed. Three layers: a KeepoutFilter before inflation in BOTH costmaps (`nav2_map_overlay.yaml`); the manager
   refuses Start unless the planner's own costmap shows every zone, and goals within 0.46 m; the body touching a zone
   stops the drive (`in_nogo_zone`: drive out in Manual). ⚠️ All of it relies on localisation being right.
+- **Zones from G-Control (12-25, `tools/map_zones.py`, ⬜ tested on the desk, NOT installed):** `rover-map zones-get <map>` /
+  `zones-put <map>` read and save `nogo.json` on ROZ-NAV2 and make the mask (same code as `nogo_mask.py`; same mask for the
+  four approved zones). Refused, nothing changed: picture changed (`sha_mismatch`), crossing or outside the picture
+  (`bad_polygon`), on a cell the rover drove over (`zone_on_cleaned_cell`), a drive in progress (`navigation_running`), no zones
+  without "no glass here" (`no_glass_needed`). `rover-map map-accept <map>`: the operator's yes, only from `ready`. A zone edit
+  puts an accepted map back to `ready`, but the live position keeps working: zones do not change how a place is recognised.
 - **No motion before Nav2 accepts the goal:** the permit starts only then, and only while that is the ONLY
   live goal on Nav2's own status topic (another client's goal withdraws it too). After a goal ends, the next one
   waits 2 s (`QUIET_S`): Nav2's smoother still sends the old speed for up to 1.6 s. So a mission pauses ~2 s per stop. An old goal that will not end ⇒ `goal_not_settled` after 3 s, no motion.

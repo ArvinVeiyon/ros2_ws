@@ -140,9 +140,9 @@ Operator:
 | See the map | ✅ G-Control | — |
 | See the rover live on it | ✅ starts by itself at power-on, remembers its last place (12-25) | first use of "Terra is here" (`loc-here`) |
 | Remove false obstacles | ✅ automatic step of `map-create` (12-25, tried on one house: body shrunk 8 cm, one pass) | a second place |
-| Mark glass / no-go zones | ❌ by Claude | drawing in G-Control, `zones-get` / `zones-put` |
+| Mark glass / no-go zones | ❌ by Claude | `zones-get` / `zones-put` built 12-25, not installed; WSL's drawing screen is ready |
 | Prove the map finds its position | ❌ by Claude (`map_eval.sh`) | automatic from a normal drive, pass rule unchanged |
-| Accept the map | ❌ | operator's final yes in G-Control |
+| Accept the map | ❌ | `map-accept` built 12-25, not installed; needs the test-drive judging first |
 
 **Acceptance test:** the operator maps a place never mapped before, from G-Control only, and ends with an accepted map.
 
