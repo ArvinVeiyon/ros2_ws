@@ -542,7 +542,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   the old position was saved once more before its job stopped. Checked live: `start_from: operator`.
 - **Live for G-Control since 12-25 12:00:** `loc-here`, `nav-watch` with `hb` (the beat's number comes back, so a late status
   cannot pass as fresh), `map-create`, `map-create-status`, `map-create-stop`, `record-start --purpose map|test`. ⬜ A real
-  recording with a purpose. ⬜ `rover-map-job.service` (continue after a power cut) not enabled. ⬜ zones, test drive, accept.
+  recording with a purpose. ✅ 12:30: `rover-map-job.service` (continue after a power cut) enabled, `zones-get/put`, `map-accept`. ⬜ test-drive judging.
 - **Wheel odometry restart (12-25):** a step the rover cannot make, or a gap > 1 s, voids the matches at once
   (`odometry_reset`). Before, the pose moved by metres and stayed `valid` until the next match.
 - **No-go zones (12-25, `nogo.py`; the balcony door is GLASS, the lidar can't see it):** `nogo.json` beside the map
@@ -550,7 +550,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   = none needed. Three layers: a KeepoutFilter before inflation in BOTH costmaps (`nav2_map_overlay.yaml`); the manager
   refuses Start unless the planner's own costmap shows every zone, and goals within 0.46 m; the body touching a zone
   stops the drive (`in_nogo_zone`: drive out in Manual). ⚠️ All of it relies on localisation being right.
-- **Zones from G-Control (12-25, `tools/map_zones.py`, ⬜ tested on the desk, NOT installed):** `rover-map zones-get <map>` /
+- **Zones from G-Control (`tools/map_zones.py`, ✅ installed 12-25 12:30; ⬜ first zone drawn in G-Control):** `rover-map zones-get <map>` /
   `zones-put <map>` read and save `nogo.json` on ROZ-NAV2 and make the mask (same code as `nogo_mask.py`; same mask for the
   four approved zones). Refused, nothing changed: picture changed (`sha_mismatch`), crossing or outside the picture
   (`bad_polygon`), on a cell the rover drove over (`zone_on_cleaned_cell`), a drive in progress (`navigation_running`), no zones
@@ -582,7 +582,9 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
     `not_synchronised` until wheel poses arrive. Words from before a reboot
     are not used. `loc_job.py` no longer accepts a position without a map identity.
 - **Keep-alive:** a `nav-status` poll ≤ 1 s, or one `nav-watch` session, one line per heartbeat. 5 s
-  without one ⇒ `holding link_lost`.
+  without one ⇒ `holding link_lost`. Beat `<hb>:<ack>` (✅ 12-25 12:30): renews only if `ack` is an answer of this
+  connection that left less than 3 s ago, so a beat held up on the link cannot keep the rover driving. ⬜ When G-Control has
+  changed over: `nav-status` and beats without a colon must stop renewing.
 - **Speed cap:** 0.30 m/s, through Nav2's speed limit.
 
 **Guaranteed stops live in `autonav_mode` (C6), downstream of Nav2, not here:**
