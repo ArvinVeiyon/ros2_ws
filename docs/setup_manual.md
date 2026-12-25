@@ -635,17 +635,24 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - 🔴 **The companion hangs while driving (operator's question 12-25; read in `a52c38b07d`, ⬜ not tried armed; part A froze only the sender, not
   `autonav_mode`):** the companion sends a SPEED, the FC makes the throttle. `DifferentialSpeedControl.cpp` has no timeout: it keeps the last
   speed. PX4 calls the mode unresponsive after 4 missed checks of 300 ms (`externalChecks.cpp:256-278`), ~1.2-1.5 s (≈ 0.45 m at 0.30 m/s). Then the
-  fallback: Hold and Return need a position, else Land / Descend, where `DifferentialActControl` may keep the last throttle with no end. No
-  companion code can help here. G-Control Stop goes through the companion too: only RC → Manual (sticks in the middle) or kill ch12 stop it.
+  fallback: Hold and Return need a position, else Land / Descend, where `DifferentialActControl` keeps the last throttle. ✅ **Corrected by the
+  simulator 12-25: not without end.** The rover counts as landed in Land / Descend and PX4 disarms after `COM_DISARM_LAND` (2 s): 3.3-3.4 s from the
+  last command to motors off (≈ 1 m at 0.30 m/s, plus rolling out). G-Control Stop goes through the companion too: only RC → Manual (sticks in the middle) or kill ch12 stop it.
   ⛔ **A firmware fix was declined by the operator 12-25 (FC firmware stays as it is), so this risk stays open:** AutoNav only with a person holding the
   transmitter, kill ch12 ready. ROZ-NAV2 hanging is covered: `autonav_mode` goes to zero within 0.3 s.
-- ⬜ **Candidate without a firmware change: PX4 disarms by itself when the companion goes silent** (operator prefers disarm, 12-25; read in
-  `a52c38b07d`, not built, not tried). AutoNav registers with `replaceInternalMode(OFFBOARD)`, so PX4's intended mode is Offboard
-  (`ModeManagement.cpp:462-471`) and its signal check applies (`mode_requirements.cpp:158`, `offboardCheck.cpp`); the companion sends
-  `/fmu/in/offboard_control_mode` as heartbeat. Silent for `COM_OF_LOSS_T` (1 s) with `COM_OBL_RC_ACT` = 7 → forced disarm (`failsafe.cpp:661-670`,
-  `Commander.cpp:2376`) → `stopVehicle()`. The heartbeat must come from the control loop itself, not from a separate timer. `COM_OBL_RC_ACT` was 0
-  in the 09-14 backup; writing it needs the operator's yes. ⚠️ On a drone it would disarm in the air. Position lost: zero at once, disarm command
-  after ~3 s (works in Land too). Not covered: G-Control or RC lost in Manual. After a disarm the rover rolls out, there is no brake.
+- ⬜ **Disarm guard (`disarm_guard.hpp`; built 12-25, simulator passed, OFF by default, NOT installed): PX4 disarms ~1.1 s after the companion goes
+  silent**, no firmware change (operator prefers disarm). AutoNav registers with `replaceInternalMode(OFFBOARD)`, so PX4's offboard signal check applies
+  to it; the control loop sends `/fmu/in/offboard_control_mode` after each finished cycle. Silent for `COM_OF_LOSS_T` (1 s) with `COM_OBL_RC_ACT` = 7
+  → disarm. The guard withholds the heartbeat when the position is bad for `disarm_guard.position_lost_s` (3 s; output zero from the first
+  moment), when PX4 leaves AutoNav by itself or drops the mode, and when `vehicle_status` is > 2 s old. It sends no disarm command, so it cannot hit a pilot who
+  has just taken Manual. ⚠️ Needs BOTH `disarm_guard.enabled` + `position_wait.enabled` here and `COM_OBL_RC_ACT` = 7 on the FC (0 in the 09-14 backup;
+  the operator's yes). Never on a drone: it would disarm in the air. ⚠️ Residual: only the speed messages lost while the heartbeat arrives.
+  - **Simulator (`~/sim`, README there; scripts `src/autonav_mode/test/sitl`), PX4 a52c38b07d unchanged, last drive command or beat → motors off:** program frozen,
+    killed, link dead, link away 3 s, mode dropped by PX4, transmitter lost, GPS or odometry lost: 1.0-1.1 s (today's version 3.3-3.4 s; position
+    lost: zero at once, disarm 1.1 s instead of 2.0 s later). 0.5 s pause: drives on. Manual before or after a freeze: stays armed. Restart of the program: stays disarmed.
+    ⬜ Not shown: real serial link, wheels, stopping distance → stand test.
+- 🔴 **Manual, transmitter signal lost (simulator 12-25, today's settings, no position):** `NAV_RCL_ACT` = 1 → Hold refused → Land: the last throttle stays on, motors
+  off after ~2.3 s (`COM_DISARM_LAND`). The kill ch12 cannot reach the FC then. On the real rover it also depends on what the receiver sends on signal loss, ⬜ not tested.
 - **Both default OFF.** The map-frame stack must run with them ON: `autonav_mode/config/map_nav.yaml`, not loaded
   by the `rover-autonav-mode` service yet. Deploying it is the operator's go.
 - ⛔ Never `colcon build` `autonav_mode` in `~/ros2_ws` to try something: the live service runs that very file.

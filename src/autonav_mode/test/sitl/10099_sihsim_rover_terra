@@ -1,0 +1,47 @@
+#!/bin/sh
+# @name SIH Rover Differential (Terra-like, disarm guard tests)
+# @type Rover
+# @class Rover
+# rover_differential drives SIH's ackermann body with the steering unused: straight ahead only. Enough for modes,
+# failsafes and "do the motors stop". NOT Terra's speed, coasting or tuning.
+. ${R}etc/init.d/rc.rover_differential_defaults
+PX4_SIMULATOR=${PX4_SIMULATOR:=sihsim}
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=rover_terra}
+param set-default SIH_VEHICLE_TYPE 5
+param set-default PWM_MAIN_FUNC1 0
+param set-default PWM_MAIN_FUNC2 101
+param set-default SIH_MASS 20
+param set-default SIH_IXX 0.4333
+param set-default SIH_IYY 1.6833
+param set-default SIH_IZZ 2.0833
+param set-default SIH_IXZ 0
+param set-default SIH_KDV 50
+param set-default SIH_KDW 10
+param set-default SENS_EN_GPSSIM 1
+param set-default SENS_EN_BAROSIM 1
+param set-default SENS_EN_MAGSIM 1
+# SIH needs ~15 % throttle to overcome its rolling friction
+param set-default RO_MAX_THR_SPEED 1.5
+param set-default RO_SPEED_LIM 0.7
+param set-default RO_SPEED_P 0.5
+param set-default RO_SPEED_I 0.1
+param set-default RO_SPEED_TH 0.1
+param set-default RO_ACCEL_LIM -1
+param set-default RO_DECEL_LIM 3
+param set-default RO_YAW_P 2
+param set-default RO_YAW_RATE_P 0.08
+param set-default RO_YAW_RATE_LIM 85.9
+param set-default RD_WHEEL_TRACK 0.31
+# failsafe settings as on Terra (backup 09-14 + NAV_DLL_ACT later); no GCS in here
+param set-default NAV_DLL_ACT 0
+param set-default NAV_RCL_ACT 1
+param set-default COM_RC_IN_MODE 3
+param set-default COM_RCL_EXCEPT 0
+param set-default COM_FAIL_ACT_T 5
+param set-default COM_OF_LOSS_T 1
+param set-default COM_OBL_RC_ACT 0
+param set-default COM_POS_FS_EPH 5
+param set-default COM_DISARM_PRFLT -1
+param set-default SYS_FAILURE_EN 1
+param set-default CBRK_SUPPLY_CHK 894281
+param set-default SDLOG_MODE 2
