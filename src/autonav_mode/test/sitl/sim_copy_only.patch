@@ -29,7 +29,7 @@ index d6227ed4fa..43dab15461 100644
  		M_z = _sih_izz.get() * psi_dot_dot; // [Nm] Yaw moment
  	}
 diff --git a/src/modules/uxrce_dds_client/dds_topics.yaml b/src/modules/uxrce_dds_client/dds_topics.yaml
-index b284acb8e3..44b4d4b7c0 100644
+index b284acb8e3..4301af0848 100644
 --- a/src/modules/uxrce_dds_client/dds_topics.yaml
 +++ b/src/modules/uxrce_dds_client/dds_topics.yaml
 @@ -105,6 +105,9 @@ publications:
@@ -41,4 +41,14 @@ index b284acb8e3..44b4d4b7c0 100644
 +
    - topic: /fmu/out/esc_status
      type: px4_msgs::msg::EscStatus
+ 
+@@ -148,6 +151,9 @@ subscriptions:
+   - topic: /fmu/in/distance_sensor
+     type: px4_msgs::msg::DistanceSensor
+ 
++  - topic: /fmu/in/action_request
++    type: px4_msgs::msg::ActionRequest
++
+   - topic: /fmu/in/manual_control_input
+     type: px4_msgs::msg::ManualControlSetpoint
  

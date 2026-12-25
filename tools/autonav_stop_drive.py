@@ -3,16 +3,20 @@
 
 ⛔ MOVES THE ROVER, up to ~1 m straight ahead at 0.15 m/s. Only after the operator's go for THIS case. It never arms and never selects a mode.
 Two processes that watch each other: this one (watcher) sees every sensor and disarms; its child (sender) drives, and only while the watcher's
-"ok" is younger than 0.25 s. Sender frozen: the permit runs out in autonav_mode (0.3 s) and the watcher disarms. Watcher dead or frozen: the
-sender withdraws. Disarm command without effect for 0.4 s: autonav_mode is frozen, so PX4 disarms by itself (disarm guard).
-Every case ends DISARMED, and only then is a frozen program woken or ended: a woken sender could open the permit again.
-Raw data and result: ~/rover_data/stop_drive/<time>_<case>/ . Exit 0 = counted and passed.
+authorization for THIS run is younger than 0.25 s by its own stamp. Sender frozen: the permit runs out in autonav_mode (0.3 s) and the watcher
+disarms. Watcher dead or frozen: the sender withdraws for good. Disarm command without effect for 0.4 s: autonav_mode is frozen, so PX4 disarms
+by itself (disarm guard). The authorization ends at the latest when the stop's time limit is over: nothing can start the rover again.
+A frozen program is NEVER woken, only ended (SIGKILL): a woken one could go on with old commands. systemd starts autonav_mode again.
+Every case ends DISARMED. Raw data and result: ~/rover_data/stop_drive/<time>_<case>/ . Exit 0 = counted and passed.
+On the rover only the cases in CLEARED run; the others wait for their own review.
 """
 import argparse
 import csv
 import json
 import math
 import os
+import queue
+import secrets
 import signal
 import subprocess
 import sys
@@ -27,13 +31,14 @@ from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Header
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from stop_drive_logic import AUTONAV, CASES, MANUAL, REST_HOLD, WHEELS, Watch, wall_ahead  # noqa: E402
+from stop_drive_logic import AUTONAV, CASES, MANUAL, REST_HOLD, STREAMS, WHEELS, Watch, judge, wall_ahead  # noqa: E402
 
 QOS = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
 SPEED, ERPM_TO_MS, KILL_CH, KILL_US = 0.15, 0.0039, 12, 1700
 LIDAR_FORWARD = math.pi / 2                      # /scan_lidar_raw is mounted at yaw -90 deg
 GAP = 0.25                                       # s without a message = the stream has ended
 MIN_WALL, MAX_WALL = 2.5, 6.0
+CLEARED = ('kill',)
 now = time.monotonic
 
 
@@ -41,13 +46,50 @@ class Bad(Exception):
     pass
 
 
-def sender():
-    """Stand-in for Nav2 + nav manager. Drives only while the watcher says ok. One word per line on stdin."""
+LINES = queue.SimpleQueue()
+
+
+def out(text):
+    """Printing never holds up the watcher, whatever the terminal does."""
+    LINES.put(text)
+
+
+def printer():
+    while True:
+        print(LINES.get(), flush=True)
+
+
+def born(pid):
+    """Start time of a process: together with the pid its identity. None = gone."""
+    try:
+        return open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def freeze(pid, start):
+    """SIGSTOP, and never a wake-up: a helper of its own ENDS that very process after 10 s, also if this script dies."""
+    if born(pid) != start:
+        return
+    subprocess.Popen(['bash', '-c', f'sleep 10; [ "$(cut -d" " -f22 /proc/{pid}/stat 2>/dev/null)" = "{start}" ] && kill -KILL {pid}'],
+                     start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.kill(pid, signal.SIGSTOP)
+
+
+def sender(token):
+    """Stand-in for Nav2 + nav manager. Drives only on a fresh authorization of this run. One word per line on stdin."""
     rclpy.init()
     n = rclpy.create_node('stop_drive_sender')
     cmd, per = n.create_publisher(Twist, '/cmd_vel', 1), n.create_publisher(Header, '/nav_manager/motion_permit', 1)
     st = dict(cmd=True, permit=True, ok=-1e9, started=False, end=False)
-    n.create_subscription(Header, '/stop_drive/watch', lambda m: st.__setitem__('ok', now()) if m.frame_id == 'ok' else st.__setitem__('end', True), QOS)
+
+    def on_ok(m):
+        age = n.get_clock().now().nanoseconds / 1e9 - (m.stamp.sec + m.stamp.nanosec / 1e9)
+        if m.frame_id == 'end:' + token:
+            st['end'] = True
+        elif m.frame_id == 'ok:' + token and -0.05 < age < 0.25:
+            st['ok'] = now() - max(age, 0.0)
+    n.create_subscription(Header, '/stop_drive/watch', on_ok, QOS)
     permit = lambda what: per.publish(Header(stamp=n.get_clock().now().to_msg(), frame_id=what))
 
     def listen():
@@ -60,16 +102,17 @@ def sender():
                 st[w] = False
         st['end'] = True
     threading.Thread(target=listen, daemon=True).start()
-    k, me = 0, f'stopdrive-{os.getpid()}'
+    k, me, born_t = 0, f'stopdrive-{os.getpid()}', None
     while not st['end']:
         end = now() + 0.05
         while now() < end:
             rclpy.spin_once(n, timeout_sec=max(0.0, end - now()))
         fresh = now() - st['ok'] < 0.25
-        if st['started'] and not fresh:
+        if st['started'] and (not fresh or now() - born_t > 25.0):
             break
         if not fresh:
             continue
+        born_t = born_t or now()
         st['started'] = True
         if st['permit'] and k % 2 == 0:
             permit(me)
@@ -85,17 +128,23 @@ def sender():
 
 
 class Drive:
-    def __init__(self, a, out):
-        self.a, self.case, self.w, self.out = a, CASES[a.case], Watch(a.case), out
+    def __init__(self, a, out_dir):
+        self.a, self.case, self.w, self.dir = a, CASES[a.case], Watch(a.case), out_dir
+        self.token = secrets.token_hex(6)
         self.n = rclpy.create_node('stop_drive_watch')
-        self.raw = csv.writer(open(f'{out}/raw.csv', 'w', newline=''))
-        self.raw.writerow(['t', 'source', 'a', 'b', 'c', 'd'])
-        self.kill = None
+        self.raw = []                             # written to disk only at the end
+        self.kill = None                          # None = never heard
         self.last = {}                            # stream -> last receipt
-        self.events = {}                          # event -> time
+        self.events = {}                          # event -> time it happened, first time only
+        self.asked = None                         # when the script caused the stop
+        self.withdrawn = None                     # when the authorization ended
+        self.reason = None                        # PX4's reason of the last disarm
         self.foreign = None
         self.sender = None
-        self.pid = None
+        self.pid = self.start = None
+        self.owned = False                        # True once READY was said for a DISARMED rover: only then this run may disarm or freeze
+        self.froze = False
+        self.pub_t, self.permit_pubs = 0.0, 0
         S = lambda t, k, f: self.n.create_subscription(t, k, f, QOS)
         S(VehicleStatus, '/fmu/out/vehicle_status_v1', self.on_status)
         S(EscStatus, '/fmu/out/esc_status', self.on_esc)
@@ -109,68 +158,99 @@ class Drive:
         S(OffboardControlMode, '/fmu/in/offboard_control_mode', lambda m: self.last.__setitem__('beat', now()))
         self.ok_pub = self.n.create_publisher(Header, '/stop_drive/watch', QOS)
         self.vc = self.n.create_publisher(VehicleCommand, '/fmu/in/vehicle_command', QOS)
-        self.pos_ok, self.stick, self.sysid = False, 0.0, 1
+        self.pos_ok, self.sysid = False, 1
 
     # ---- inputs
     def row(self, *x):
-        self.raw.writerow([f'{now():.3f}', *x])
+        self.raw.append((round(now(), 3), *x))
 
     def event(self, k, t=None):
         if self.w.t0 is not None and k not in self.events:
             self.events[k] = t or now()
-            self.row('event', k, f'{self.events[k]:.3f}')
+            self.row('event', k, round(self.events[k], 3))
+
+    def young(self, us, limit=0.3):
+        """A message counts by ITS stamp, not by its arrival: delayed data is old data."""
+        slack = 2.0 if self.a.sim else 0.0        # the simulated flight controller's clock wanders; on the rover data is < 0.03 s old (12-25)
+        return -0.2 - slack < time.time() - us / 1e6 < limit + slack
 
     def on_status(self, m):
+        if not self.young(m.timestamp, 1.0):
+            return
         armed = bool(m.arming_state == VehicleStatus.ARMING_STATE_ARMED)
+        nav = int(m.nav_state)
         if self.w.armed and not armed:
+            self.reason = int(m.latest_disarming_reason)
             self.event('disarmed')
-        if self.w.nav == AUTONAV and m.nav_state != AUTONAV:
-            self.event('left_autonav')
-        if (armed, m.nav_state) != (self.w.armed, self.w.nav):
-            print(f'  PX4: {"ARMED" if armed else "disarmed"}, mode {({23: "AutoNav", 0: "Manual"}).get(m.nav_state, m.nav_state)}', flush=True)
+        if self.w.armed is False and armed:
+            self.event('armed_again')
+        if self.w.nav is not None and nav != self.w.nav:
+            self.event('to_manual' if nav == MANUAL and self.w.nav == AUTONAV else 'left_autonav' if self.w.nav == AUTONAV else 'mode_changed')
+        if (armed, nav) != (self.w.armed, self.w.nav):
+            out(f'  PX4: {"ARMED" if armed else "disarmed"}, mode {({23: "AutoNav", 0: "Manual"}).get(nav, nav)}')
         self.sysid = m.system_id
-        self.w.status(now(), armed, m.nav_state)
-        self.row('status', armed, m.nav_state, m.latest_disarming_reason)
+        self.w.status(now(), armed, nav)
+        self.row('status', armed, nav, m.latest_disarming_reason)
 
     def on_esc(self, m):
+        if not self.young(m.timestamp):
+            return
         for i, e in enumerate(m.esc[:m.esc_count]):
             if e.timestamp and (m.esc_online_flags >> i) & 1:
                 self.w.wheel(now(), e.esc_address, e.timestamp / 1e6, e.esc_rpm * ERPM_TO_MS)
         self.row('esc', *[round(self.w.w.get(a, (0, math.nan))[1], 3) for a in WHEELS])
 
     def on_scan(self, m):
+        if not self.young((m.header.stamp.sec + m.header.stamp.nanosec / 1e9) * 1e6, 0.35):
+            return
         wall, near = wall_ahead(m.angle_min, m.angle_increment, m.ranges, LIDAR_FORWARD)
         self.w.scan(now(), wall, near)
         self.row('scan', wall, near)
 
     def on_att(self, m):
+        if not self.young(m.timestamp):
+            return
         q = m.q
         self.w.attitude(now(), math.atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] ** 2 + q[3] ** 2)))
 
     def on_pos(self, m):
-        self.pos_ok = m.xy_valid and m.v_xy_valid and m.eph < 1.0
+        if not self.young(m.timestamp):
+            return
+        self.pos_ok = bool(m.xy_valid and m.v_xy_valid and m.eph < 1.0)
         self.w.velocity(now(), math.hypot(m.vx, m.vy) if m.v_xy_valid else math.nan)
         self.row('pos', round(m.vx, 3), round(m.vy, 3), round(m.eph, 2))
 
     def on_rc(self, m):
-        kill = bool(m.channel_count >= KILL_CH and m.values[KILL_CH - 1] > KILL_US)      # numpy bool: "is False" would never be true
-        if kill and self.kill is False:
+        if not self.young(m.timestamp):
+            return
+        if m.channel_count < KILL_CH:
+            self.kill = None                      # not heard is not "off"
+            return
+        kill = bool(m.values[KILL_CH - 1] > KILL_US)      # bool: a numpy bool is never "is False"
+        if self.kill is False and kill:
             self.event('kill')
+        if self.kill is True and not kill:
+            self.event('kill_released')
         if kill != self.kill:
             self.row('kill', kill)
         self.kill = kill
-        self.w.rc(now(), not bool(m.rc_lost or m.rc_failsafe), self.stick)
+        self.w.rc(now(), not bool(m.rc_lost or m.rc_failsafe))
 
     def on_stick(self, m):
-        self.stick = max(abs(m.throttle), abs(m.roll), abs(m.yaw)) if m.valid else 0.0
+        x = max(abs(m.throttle), abs(m.roll), abs(m.yaw))
+        if m.valid and math.isfinite(x) and self.young(m.timestamp):      # anything else counts as "no sticks heard"
+            self.w.sticks(now(), x)
+            if self.w.t0 is None or x > 0.05:
+                self.row('stick', round(x, 3))
 
     def on_permit(self, m):
-        mine = self.sender and m.frame_id == f'stopdrive-{self.sender.pid}'
-        if m.frame_id == 'revoke':
-            self.event('revoke')
-        elif not mine:
-            self.foreign = f'permit of someone else: {m.frame_id}'
-        self.last['permit'] = now()
+        if self.withdrawn is None:
+            if m.frame_id == 'revoke':
+                self.event('revoke')
+            elif not self.sender or m.frame_id != f'stopdrive-{self.sender.pid}':
+                self.foreign = f'permit of someone else: {m.frame_id}'
+        if m.frame_id != 'revoke':
+            self.last['permit'] = now()
         self.row('permit', m.frame_id)
 
     def on_cmd(self, m):
@@ -186,36 +266,61 @@ class Drive:
             rclpy.spin_once(self.n, timeout_sec=max(0.0, min(0.01, end - now())))
 
     def streams(self):
-        for k, name in (('permit', 'permit_lost'), ('cmd', 'cmd_lost'), ('beat', 'beat_lost')):
-            if k in self.last and now() - self.last[k] > GAP:
-                self.event(name, self.last[k])
+        for k, name in STREAMS.items():
+            if self.withdrawn is not None and k != 'beat':
+                continue                          # we ended these ourselves
+            if now() - self.last.get(k, self.w.t0 + 0.5) > GAP:
+                self.event(name, self.last.get(k, self.w.t0))
+
+    def owners(self):
+        """Exactly one source each, all the time. (G-Control's own Offboard signal comes over MAVLink and is not visible here.)"""
+        if now() - self.pub_t < 0.5:
+            return
+        self.pub_t = now()
+        c = self.n.count_publishers
+        if c('/cmd_vel') != 1 or c('/nav_manager/motion_permit') != self.permit_pubs + 1:
+            raise Bad('another program can send /cmd_vel or a permit')
+        if c('/fmu/in/offboard_control_mode') != 1:
+            raise Bad('not exactly one source of the "still alive" signal')
+        if born(self.pid) != self.start:
+            raise Bad('autonav_mode was restarted')
 
     def say(self, word):
-        try:
-            self.sender.stdin.write(word + '\n')
-            self.sender.stdin.flush()
-        except (OSError, ValueError):
-            pass
+        self.asked = now()
+        self.sender.stdin.write(word + '\n')
+        self.sender.stdin.flush()
 
-    def publish_ok(self, ok):
-        self.ok_pub.publish(Header(stamp=self.n.get_clock().now().to_msg(), frame_id='ok' if ok else 'end'))
+    def authorize(self, ok):
+        self.ok_pub.publish(Header(stamp=self.n.get_clock().now().to_msg(), frame_id=('ok:' if ok else 'end:') + self.token))
+
+    def is_disarmed(self):
+        return self.w.armed is False and now() - self.w.t.get('status', -1e9) < 1.5
 
     def disarm(self):
-        """Commands first; without effect for 0.4 s freeze autonav_mode, so that PX4's own signal check disarms."""
-        t0, frozen = now(), False
-        self.publish_ok(False)
-        while self.w.armed and now() - t0 < 5.0:
-            if not self.a.sim_no_disarm:
-                v = VehicleCommand(command=VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=0.0, param2=21196.0, target_system=self.sysid,
-                                   target_component=1, source_system=1, source_component=1, from_external=True)
-                v.timestamp = self.n.get_clock().now().nanoseconds // 1000
-                self.vc.publish(v)
-            if not frozen and now() - t0 > 0.4:
-                print('⚠️  NOT DISARMED YET: KILL SWITCH', flush=True)
-                os.kill(self.pid, signal.SIGSTOP)
-                frozen = True
-            self.spin(0.05)
-        return "command; autonav_mode frozen as well" if frozen else "command"
+        """Commands first; without effect for 0.4 s freeze autonav_mode, so that PX4's own signal check disarms. No step can stop the next."""
+        t0 = now()
+        while not self.is_disarmed() and now() - t0 < 10.0:
+            try:
+                if not self.a.sim_no_disarm:
+                    v = VehicleCommand(command=VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=0.0, param2=21196.0, target_system=self.sysid,
+                                       target_component=1, source_system=1, source_component=1, from_external=True)
+                    v.timestamp = self.n.get_clock().now().nanoseconds // 1000
+                    self.vc.publish(v)
+            except Exception as e:
+                out(f'disarm command failed: {e!r}')
+            if not self.froze and now() - t0 > 0.4:
+                self.froze = True
+                out('⚠️  NOT DISARMED YET: KILL SWITCH')
+                try:
+                    freeze(self.pid, self.start)
+                except OSError as e:
+                    out(f'freeze failed: {e!r}')
+            try:
+                self.spin(0.05)
+            except Exception as e:                # a broken message must not end the disarming
+                out(f'{e!r}')
+                time.sleep(0.01)
+        return 'command; autonav_mode frozen as well' if self.froze else 'command'
 
     # ---- the run
     def preflight(self):
@@ -225,13 +330,17 @@ class Drive:
         if len(pids) != 1:
             raise Bad(f'expected one autonav_mode, found {pids}')
         self.pid = pids[0]
+        self.start = born(self.pid)
         if not self.a.sim:
             self.live_checks()
         self.spin(3.0)
-        if self.w.armed is not False:
+        if not self.is_disarmed():
             raise Bad('Terra is armed, or no status: disarm first')
         if self.n.count_publishers('/cmd_vel'):
             raise Bad('something else publishes /cmd_vel')
+        if self.n.count_publishers('/fmu/in/offboard_control_mode') != 1:
+            raise Bad('not exactly one source of the "still alive" signal')
+        self.permit_pubs = self.n.count_publishers('/nav_manager/motion_permit')
         self.still_ready()
 
     def live_checks(self):
@@ -239,7 +348,7 @@ class Drive:
         if exe != os.path.realpath(os.path.expanduser('~/ros2_ws/install/autonav_mode/lib/autonav_mode/autonav_mode')) or '(deleted)' in os.readlink(f'/proc/{self.pid}/exe'):
             raise Bad(f'autonav_mode is not the installed one: {exe}')
         log = subprocess.run(['journalctl', f'_PID={self.pid}', '--no-pager', '-o', 'cat'], capture_output=True, text=True).stdout
-        for need in ('motion permit REQUIRED', 'disarm guard ON', 'position wait ON', 'collision-stop ON', 'collision-stop LIDAR ON'):
+        for need in ('motion permit REQUIRED', 'disarm guard ON: position lost 3.0 s', 'position wait ON', 'collision-stop ON', 'collision-stop LIDAR ON'):
             if need not in log:
                 raise Bad(f'autonav_mode did not report "{need}"')
         import struct
@@ -252,7 +361,7 @@ class Drive:
                 end = now() + 1.5
                 while now() < end and got is None:
                     x = m.recv_match(type='PARAM_VALUE', blocking=True, timeout=0.3)
-                    if x and x.param_id == name:
+                    if x and x.param_id == name and (x.get_srcSystem(), x.get_srcComponent()) == (1, 1):
                         got = struct.unpack('<i', struct.pack('<f', x.param_value))[0] if x.param_type == 6 else x.param_value
                 if got is not None:
                     break
@@ -263,9 +372,10 @@ class Drive:
     def still_ready(self):
         w = self.w
         s = w.stale(now())
-        for bad, why in ((s, s), (self.foreign, self.foreign), (not self.pos_ok, 'position not good'), (self.kill, 'the kill switch is on'),
-                         (not w.rc_ok, 'no transmitter'), (abs(self.stick) > 0.05, 'a stick is not centred'),
+        for bad, why in ((s, s), (self.foreign, self.foreign), (not self.pos_ok, 'position not good'), (self.kill is not False, 'the kill switch is on or not heard'),
+                         (not w.rc_ok, 'no transmitter'), (w.stick > 0.05, 'a stick is not centred'),
                          (w.wheel_speed() > 0.02, 'a wheel turns'), (now() - self.last.get('beat', -1e9) > 0.5, 'no "still alive" signal of autonav_mode'),
+                         (born(self.pid) != self.start, 'autonav_mode was restarted'),
                          (w.wall is None or not MIN_WALL < w.wall < MAX_WALL, f'the wall ahead must be {MIN_WALL}-{MAX_WALL} m away, is {w.wall}'),
                          (w.near is None or w.near < MIN_WALL - 0.1, f'only {w.near} m free ahead')):
             if bad:
@@ -276,7 +386,7 @@ class Drive:
         if self.a.check:
             return dict(ok=True, why=[], checked_only=True, wall=round(self.w.wall, 2), free=round(self.w.near, 2))
         # started now, not at the drive: a program start takes processor time from the sensors
-        self.sender = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--sender'], stdin=subprocess.PIPE, text=True, start_new_session=True)
+        self.sender = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--sender', self.token], stdin=subprocess.PIPE, text=True, start_new_session=True)
         end = now() + 6.0
         while self.n.count_publishers('/cmd_vel') == 0 or self.n.count_subscribers('/stop_drive/watch') == 0:
             self.spin(0.05)
@@ -284,77 +394,109 @@ class Drive:
                 raise Bad('the sender did not start')
         self.spin(2.0)
         self.still_ready()
-        print(f'READY for "{self.a.case}": select AutoNav and arm. 5 s later Terra drives ahead.', flush=True)
+        self.owners()
+        if not self.is_disarmed():
+            raise Bad('armed too early: disarm, then start again')
+        self.owned = True
+        out(f'READY for "{self.a.case}": select AutoNav and arm. 5 s later Terra drives ahead.')
         end, good = now() + self.a.wait, None
         while good is None or now() - good < 5.0:
             self.spin(0.05)
             if self.w.armed and self.w.nav == AUTONAV:
                 self.still_ready()
+                self.owners()
                 good = good or now()
             elif good or now() > end:
                 raise Bad('disarmed again or nobody armed: nothing done')
         self.last.pop('permit', None)
         self.last.pop('cmd', None)
         self.w.begin(now())
-        print('DRIVING', flush=True)
-        done = False
+        out('DRIVING')
+        return self.drive()
+
+    def drive(self):
+        c = self.case
         while True:
-            self.publish_ok(True)
+            t = now()
+            if self.withdrawn is None and self.w.tt is not None and t - self.w.tt >= c.stop_s:
+                for k in c.goes_on:               # still flowing? else its end would be the reason of the stop
+                    if STREAMS[k] in self.events or t - self.last.get(k, -1e9) > GAP:
+                        raise Bad(f'{k} did not go on: does not prove this stop')
+                self.withdrawn = t
+            self.authorize(self.withdrawn is None)
             self.spin(0.02)
             self.streams()
+            if self.withdrawn is None:
+                self.owners()
             t = now()
-            why = self.w.check(t) or (self.foreign if self.w.tt is None else None)
+            why = self.w.check(t) or self.foreign
             if why:
                 raise Bad(why)
-            first = min(self.events, key=self.events.get) if self.events else None
-            if self.w.tt is None and first:
-                # both streams of a frozen sender end together, whichever is noticed first
-                if self.case.trigger not in self.events and not (first in ('permit_lost', 'cmd_lost') and t - self.events[first] < 0.5):
-                    raise Bad(f'{first} came first: does not count')
-                if self.case.trigger in self.events:
-                    self.w.trigger(self.events[self.case.trigger])
-                    print(f'STOP seen: {self.case.trigger}', flush=True)
-            if self.w.tt is not None:
-                if self.case.who == 'script' and ({'kill', 'left_autonav'} & set(self.events)) and self.a.case != 'program_frozen':
-                    raise Bad('the operator stepped in: does not count')
-                if t - self.w.tt > self.case.stop_s + REST_HOLD + 0.5:
-                    break
-            if self.case.who == 'script' and not done and self.w.rolling():
-                done = True
+            tt, why = judge(self.a.case, self.events, self.asked)
+            if why:
+                raise Bad(why)
+            if tt is not None and self.w.tt is None:
+                self.w.trigger(tt)
+                out(f'STOP seen: {c.trigger}')
+            if self.w.tt is not None and t - self.w.tt > c.stop_s + REST_HOLD + 0.5:
+                break
+            if c.who == 'script' and self.asked is None and self.w.rolling():
                 if self.a.case == 'sender_frozen':
-                    os.kill(self.sender.pid, signal.SIGSTOP)
+                    self.asked = now()
+                    freeze(self.sender.pid, born(self.sender.pid))
                 elif self.a.case == 'program_frozen':
-                    os.kill(self.pid, signal.SIGSTOP)
-                    subprocess.Popen(['bash', '-c', f'sleep 12; kill -CONT {self.pid}'], start_new_session=True, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)      # if this script dies
+                    self.asked, self.froze = now(), True
+                    freeze(self.pid, self.start)
                 else:
                     self.say({'revoke': 'revoke', 'permit_silent': 'permit', 'cmd_silent': 'cmd'}[self.a.case])
-        return self.w.result(now())
+        res = self.w.result(now())
+        extra = [f'{k} did not happen' for k in c.need if k not in self.events]
+        if self.a.case == 'kill' and self.kill is not True:
+            extra.append('the kill switch was not held')
+        if self.a.case == 'disarm' and self.reason not in ((3, 4) if self.a.sim else (4,)):
+            extra.append(f'not disarmed by a command (reason {self.reason})')
+        if self.a.case == 'program_frozen' and self.reason != 14:
+            extra.append(f'not disarmed by the failsafe (reason {self.reason})')
+        res['why'] += extra
+        res['ok'] = not res['why']
+        res['stop_at'] = round(self.w.tt, 3)
+        return res
 
     def finish(self, res):
-        res['armed_after_stop'] = bool(self.w.armed)
-        if self.w.armed:
-            res['disarmed_by'] = self.disarm()
-        res['disarmed'] = not self.w.armed
-        self.publish_ok(False)
-        if self.sender and self.w.armed is False:
-            self.sender.kill()                    # a frozen sender is never woken
-            self.sender.wait()
-        if self.pid and self.w.armed is False:
+        """Every step for itself: none may keep the next from running."""
+        def step(f):
             try:
-                os.kill(self.pid, signal.SIGCONT)
-            except ProcessLookupError:
-                pass
+                return f()
+            except Exception as e:
+                res.setdefault('cleanup', []).append(repr(e))
+        res['armed_after_stop'] = bool(self.w.armed)
+        if self.withdrawn is None:
+            self.withdrawn = now()
+        for _ in range(2):
+            step(lambda: self.authorize(False))
+        if self.owned and not self.is_disarmed():
+            res['disarmed_by'] = step(self.disarm)
+        if self.sender:                           # ended, not woken, armed or not
+            step(self.sender.kill)
+            step(lambda: self.sender.wait(2))
+        if self.froze and self.is_disarmed() and born(self.pid) == self.start:
+            step(lambda: os.kill(self.pid, signal.SIGKILL))
+        res['disarmed'] = self.is_disarmed()
         res['events'] = {k: round(v - (self.w.tt or self.w.t0 or v), 2) for k, v in self.events.items()}
-        if self.w.armed:
-            res.update(ok=False, why=res.get('why', []) + ['STILL ARMED'])
-            print('⛔ STILL ARMED: KILL SWITCH', flush=True)
+        if self.owned and not res['disarmed']:
+            res.update(ok=False, why=res.get('why', []) + ['NOT CONFIRMED DISARMED'])
+            out('⛔ NOT CONFIRMED DISARMED: KILL SWITCH')
+
+    def save(self, res):
+        with open(f'{self.dir}/raw.csv', 'w', newline='') as f:
+            csv.writer(f).writerows([('t', 'source', 'a', 'b', 'c', 'd'), *self.raw])
+        json.dump(res, open(f'{self.dir}/result.json', 'w'), indent=1)
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('case', nargs='?', choices=list(CASES))
-    p.add_argument('--sender', action='store_true')
+    p.add_argument('--sender', default=None)
     p.add_argument('--wait', type=float, default=90.0)
     p.add_argument('--out', default=None)
     p.add_argument('--check', action='store_true', help='only the checks before a drive; nothing is sent')
@@ -363,16 +505,19 @@ def main():
     p.add_argument('--sim-no-disarm', action='store_true')
     a = p.parse_args()
     if a.sender:
-        return sender()
+        return sender(a.sender)
     if not a.case:
         p.error('CASE missing')
     if a.sim != (os.environ.get('ROS_DOMAIN_ID', '0') != '0') or ((a.mode_pid or a.sim_no_disarm) and not a.sim):
         p.error('--sim belongs to a ROS domain of its own, and the --sim options only to --sim')
-    out = a.out or os.path.expanduser(f'~/rover_data/stop_drive/{time.strftime("%Y%m%d_%H%M%S")}_{a.case}')
-    os.makedirs(out, exist_ok=True)
+    if not a.sim and a.case not in CLEARED:
+        p.error(f'"{a.case}" is not cleared for the rover yet, only: {CLEARED}')
+    out_dir = a.out or os.path.expanduser(f'~/rover_data/stop_drive/{time.strftime("%Y%m%d_%H%M%S")}_{a.case}')
+    os.makedirs(out_dir, exist_ok=True)
+    threading.Thread(target=printer, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     rclpy.init(signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
-    d, res = Drive(a, out), dict(ok=False, why=['interrupted'])
+    d, res = Drive(a, out_dir), dict(ok=False, why=['interrupted'])
     try:
         res = d.run()
     except Bad as e:
@@ -384,8 +529,9 @@ def main():
     finally:
         d.finish(res)
     res = dict(case=a.case, **res)
-    json.dump(res, open(f'{out}/result.json', 'w'), indent=1)
-    print(('PASS ' if res['ok'] else 'DOES NOT COUNT ') + json.dumps(res), flush=True)
+    d.save(res)
+    out(('PASS ' if res['ok'] else 'DOES NOT COUNT ') + json.dumps(res))
+    time.sleep(0.2)                               # let the printer finish
     return 0 if res['ok'] else 1
 
 

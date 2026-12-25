@@ -13,8 +13,11 @@ REST_HOLD = 3.0           # s of uninterrupted rest
 
 @dataclass
 class Case:
-    trigger: str          # the event that must start the stop; any other one before it = the case does not count
+    trigger: str          # the event that must start the stop and be the FIRST one
     who: str              # 'script' or 'operator'
+    then: tuple = ()      # events that may follow by themselves; any other one = somebody or something else took part
+    need: tuple = ()      # events that MUST follow
+    goes_on: tuple = ()   # streams that must still flow until the authorization is withdrawn (else they would be the reason of the stop)
     stop_s: float = 1.0
     stop_m: float = 0.30
     drive_m: float = 0.60
@@ -22,15 +25,36 @@ class Case:
 
 
 CASES = {
-    'kill': Case('kill', 'operator', drive_m=1.2, drive_s=14.0),
-    'manual': Case('left_autonav', 'operator', drive_m=1.2, drive_s=14.0),
-    'disarm': Case('disarmed', 'operator', drive_m=1.2, drive_s=14.0),
-    'revoke': Case('revoke', 'script'),                        # Stop
-    'permit_silent': Case('permit_lost', 'script'),            # the permit ends, /cmd_vel goes on
-    'sender_frozen': Case('permit_lost', 'script'),            # both end
-    'cmd_silent': Case('cmd_lost', 'script'),                  # /cmd_vel ends, the permit goes on
-    'program_frozen': Case('beat_lost', 'script', stop_s=2.0, stop_m=0.45),   # autonav_mode hangs: PX4 disarms after ~1.1 s
+    'kill': Case('kill', 'operator', then=('disarmed',), goes_on=('permit', 'cmd', 'beat'), drive_m=1.2, drive_s=14.0),
+    'manual': Case('to_manual', 'operator', goes_on=('permit', 'cmd'), drive_m=1.2, drive_s=14.0),
+    'disarm': Case('disarmed', 'operator', goes_on=('permit', 'cmd'), drive_m=1.2, drive_s=14.0),
+    'revoke': Case('revoke', 'script', then=('permit_lost',), goes_on=('cmd', 'beat')),                         # Stop
+    'permit_silent': Case('permit_lost', 'script', goes_on=('cmd', 'beat')),                                     # the permit ends, /cmd_vel goes on
+    'sender_frozen': Case('sender_lost', 'script', then=('permit_lost', 'cmd_lost'), goes_on=('beat',)),         # both end
+    'cmd_silent': Case('cmd_lost', 'script', goes_on=('permit', 'beat')),                                        # /cmd_vel ends, the permit goes on
+    'program_frozen': Case('beat_lost', 'script', then=('left_autonav', 'disarmed'), need=('disarmed',), goes_on=('permit', 'cmd'),
+                           stop_s=2.0, stop_m=0.45),                                                             # autonav_mode hangs: PX4 disarms after ~1.1 s
 }
+STREAMS = dict(permit='permit_lost', cmd='cmd_lost', beat='beat_lost')
+
+
+def judge(case, events, asked=None):
+    """events: name -> time it HAPPENED (first time). Returns (trigger time or None, why it does not count or None).
+    asked: when the script caused the stop itself; an event before that is not its effect."""
+    c, ev = CASES[case], dict(events)
+    if case == 'sender_frozen' and {'permit_lost', 'cmd_lost'} <= set(ev):
+        if abs(ev['permit_lost'] - ev['cmd_lost']) > 0.25:
+            return None, 'the two streams did not end together'
+        ev['sender_lost'] = min(ev['permit_lost'], ev['cmd_lost'])
+    t = ev.get(c.trigger)
+    for k, x in ev.items():
+        if k == c.trigger or (case == 'sender_frozen' and k in c.then):
+            continue
+        if k not in c.then or t is None or x < t:
+            return None, f'{k} came first or does not belong here: does not count'
+    if t is not None and c.who == 'script' and (asked is None or t < asked - 0.25):
+        return None, f'{c.trigger} came before the script asked for it'
+    return t, None
 
 
 @dataclass
@@ -44,7 +68,7 @@ class Limits:
     age: dict = None
 
     def __post_init__(self):
-        self.age = self.age or dict(status=1.5, wheel=0.3, wall=0.35, yaw=0.3, vel=0.3, rc=0.5)
+        self.age = self.age or dict(status=1.5, wheel=0.3, wall=0.35, yaw=0.3, vel=0.3, rc=0.5, stick=0.5)
 
 
 def wall_ahead(angle_min, inc, ranges, forward, half=math.radians(5), corridor=0.28, bumper=0.014):
@@ -74,6 +98,7 @@ class Watch:
         self.t = {}                                   # source -> receipt time of the last NEW sample
         self.w = {}                                   # wheel -> (stamp, m/s, receipt time)
         self.way = {a: 0.0 for a in WHEELS}
+        self.path = {a: 0.0 for a in WHEELS}
         self.wall = self.near = self.yaw = self.vel = None
         self.rc_ok, self.stick = False, 0.0
         self.t0 = self.wall0 = self.yaw0 = None       # begin of the drive
@@ -90,15 +115,21 @@ class Watch:
         old = self.w.get(addr)
         if addr not in WHEELS or not math.isfinite(mps) or (old and stamp == old[0]):
             return                                    # a repeated sample is no news
-        if old and self.t0 is not None:
-            self.way[addr] += mps * min(max(stamp - old[0], 0.0), 0.5)
+        if old and stamp < old[0]:
+            return                                    # a clock running backwards: the age rule ends it
+        if old and self.t0 is not None:               # the faster end of each step, so braking is never understated
+            dt = min(stamp - old[0], 0.5)
+            self.way[addr] += max(old[1], mps, key=abs) * dt
+            self.path[addr] += max(abs(old[1]), abs(mps)) * dt      # never shrinks: rolling back is a way too
         self.w[addr] = (stamp, mps, t)
-        self.hist_wheel.append((t, addr, mps, self.way[addr]))
+        self.hist_wheel.append((t, addr, mps, self.path[addr]))
 
     def scan(self, t, wall, near):
+        if near is not None:
+            self.near = near                          # something in the way counts, also without a wall to measure from
         if wall is None:
             return                                    # no trustworthy wall: the age rule ends the drive
-        self.wall, self.near, self.t['wall'] = wall, near, t
+        self.wall, self.t['wall'] = wall, t
         self.hist_wall.append((t, wall))
 
     def attitude(self, t, yaw):
@@ -109,13 +140,17 @@ class Watch:
         if math.isfinite(v):
             self.vel, self.t['vel'] = v, t
 
-    def rc(self, t, ok, stick):
-        self.rc_ok, self.stick, self.t['rc'] = ok, stick, t
+    def rc(self, t, ok):
+        self.rc_ok, self.t['rc'] = ok, t
+
+    def sticks(self, t, stick):
+        self.stick, self.t['stick'] = stick, t
 
     # ---- phases
     def begin(self, t):
         self.t0, self.wall0, self.yaw0 = t, statistics.median(w for _, w in self.hist_wall[-5:]), self.yaw
         self.way = {a: 0.0 for a in WHEELS}
+        self.path = {a: 0.0 for a in WHEELS}
 
     def trigger(self, t):
         """t = when it HAPPENED; a silent stream is noticed later, so everything is looked up at t."""
@@ -123,6 +158,7 @@ class Watch:
         self.wall_t = next((x for a, x in reversed(self.hist_wall) if a <= t), self.wall)
         at = {k: next(((v, d) for a, addr, v, d in reversed(self.hist_wheel) if addr == k and a <= t), (0.0, 0.0)) for k in WHEELS}
         self.way_t, self.speed_t = {k: x[1] for k, x in at.items()}, max(abs(x[0]) for x in at.values())
+        self.before = (max(self.way_t.values()), self.wall0 - self.wall_t)
 
     def wheel_speed(self):
         return max((abs(v) for _, v, _ in self.w.values()), default=0.0)
@@ -158,8 +194,8 @@ class Watch:
             return s
         if not self.rc_ok:
             return 'transmitter lost'
-        if self.nav == MANUAL and abs(self.stick) > 0.05:
-            return None                               # the operator drives
+        if self.stick > 0.05:
+            return 'a stick was moved'
         v = max(self.wheel_speed(), abs(self.vel))
         self.fast_since = (self.fast_since or t) if v > l.speed else None
         if v > 1.5 * l.speed or (self.fast_since and t - self.fast_since > 0.15):
@@ -179,7 +215,7 @@ class Watch:
             if t - self.t0 > l.no_motion and max(a, abs(b)) < 0.05:
                 return 'does not move'
         else:
-            d = max(max(abs(self.way[k] - self.way_t[k]) for k in WHEELS), abs(self.wall_t - self.wall))
+            d = max(max(self.path[k] - self.way_t[k] for k in WHEELS), abs(self.wall_t - self.wall))
             if d > c.stop_m + 0.05:
                 return f'rolled {d:.2f} m after the stop'
             if t - self.tt > c.stop_s + 0.5 and self.wheel_speed() > REST_MS:
@@ -187,14 +223,19 @@ class Watch:
         return None
 
     def result(self, t):
-        """After the measurement: numbers and what is wrong with them. No evidence = no pass."""
+        """After the measurement: numbers and what is wrong with them. No evidence = no pass. The stop time of each ruler is its first
+        sample of the final rest, never earlier than a real sample; a hole in the data while it may still move = no pass."""
         bad = []
         W = [(a, x) for a, x in self.hist_wall if a >= self.tt]
-        if len(W) < 20 or W[-1][0] < t - 0.5:
+        if len(W) < 20:
             return dict(ok=False, why=['too little lidar data'])
+        T = [self.tt] + [a for a, _ in W] + [t]
+        if max(b - a for a, b in zip(T, T[1:])) > self.l.age['wall']:
+            bad.append('hole in the lidar data')
         end = statistics.median(x for _, x in W[-10:])
         moved = [a for a, x in W if abs(x - end) > REST_M]
         stop_l = (next((a for a, _ in W if a > moved[-1]), t) if moved else W[0][0]) - self.tt
+        way_l = max(abs(self.wall_t - x) for _, x in W)
         stop_w = 0.0
         for k, n in WHEELS.items():
             H = [(a, v) for a, addr, v, _ in self.hist_wheel if addr == k and a >= self.tt]
@@ -203,17 +244,20 @@ class Watch:
                 continue
             if abs(H[-1][1]) > REST_MS:
                 bad.append(f'wheel {n} not seen at rest')
-            turning = [a for a, v in H if abs(v) > REST_MS]
-            if turning:
-                stop_w = max(stop_w, next((a for a, _ in H if a > turning[-1]), t) - self.tt)
+            P = [(self.tt, 1.0)] + H                  # at the stop it was turning
+            if any(abs(v) > REST_MS and b - a > self.l.age['wheel'] for (a, v), (b, _) in zip(P, P[1:])):
+                bad.append(f'hole in the data of wheel {n} while it turned')
+            last = max(a for a, v in P if abs(v) > REST_MS)
+            stop_w = max(stop_w, next((a for a, _ in H if a > last), t) - self.tt)
         stop = max(stop_l, stop_w)
-        way_w = max(abs(self.way[k] - self.way_t[k]) for k in WHEELS)
-        way_l = self.wall_t - end
+        way_w = max(self.path[k] - self.way_t[k] for k in WHEELS)
         if self.speed_t < 0.08:
             bad.append('was not driving at the stop')
+        if min(self.before) < 0.12:
+            bad.append(f'had driven too little before the stop: {min(self.before):.2f} m')
         if stop > self.c.stop_s:
             bad.append(f'stopped too late: {stop:.2f} s')
-        if max(way_w, abs(way_l)) > self.c.stop_m:
+        if max(way_w, way_l) > self.c.stop_m:
             bad.append('rolled too far')
         if t - self.tt - stop < REST_HOLD:
             bad.append('not 3 s at rest')

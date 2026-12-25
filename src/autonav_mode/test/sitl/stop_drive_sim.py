@@ -13,10 +13,13 @@ CASES = {  # name: (case, fault, autonav parameters, must pass, text expected in
     'manual': ('manual', 'manual', {}, True, ''), 'disarm': ('disarm', 'disarm', {}, True, ''), 'kill': ('kill', 'kill', {}, True, ''),
     'x_ignores_stop': ('revoke', None, DEAF, False, 'after the stop'),                    # autonav_mode does not obey: the watcher must
     'x_ignores_stop_and_disarm': ('revoke', 'no_disarm', DEAF, False, 'after the stop'),  # and the disarm command is lost too
-    'x_wheel_dead': ('kill', 'wheel_dead', {}, False, 'wheel RR'), 'x_scan_dead': ('kill', 'scan_dead', {}, False, 'wall'),
+    'x_wheel_dead': ('kill', 'wheel_dead', {}, False, 'wheel RR'), 'x_old_wheels': ('kill', 'old_wheels', {}, False, 'wheel'), 'x_scan_dead': ('kill', 'scan_dead', {}, False, 'wall'),
     'x_slip': ('kill', 'slip', {}, False, 'wheels say'), 'x_person': ('kill', 'person', {}, False, 'free ahead'), 'x_rc_lost': ('kill', 'rc_lost', {}, False, 'transmitter'),
     'x_nobody_stops': ('kill', None, {}, False, 'without the stop'), 'x_watcher_killed': ('kill', 'watcher_kill', {}, False, None),
-    'x_watcher_frozen': ('kill', 'watcher_stop', {}, False, None), 'x_kill_in_revoke': ('revoke', 'kill_early', {}, False, 'came first'),
+    'x_watcher_frozen': ('kill', 'watcher_stop', {}, False, None), 'x_kill_released': ('kill', 'kill_release', {}, False, 'kill_released'), 'x_stick': ('manual', 'manual_stick', {}, False, 'stick was moved'),
+    'x_manual_and_back': ('manual', 'manual_back', {}, False, 'mode_changed'), 'x_second_beat': ('kill', 'second_beat', {}, False, 'one source'),
+    'x_already_armed': ('kill', 'armed_before', {}, False, 'is armed'),
+    'x_kill_in_revoke': ('revoke', 'kill_early', {}, False, 'came first'),
 }
 
 
@@ -38,24 +41,26 @@ def run(name, inst):
     status = lambda: sh('listener', 'vehicle_status', '-n', '1')
     text_of = lambda: open(f'{d}/watch.log').read()
     os.makedirs(d + '/fault'); say = lambda w: open(f'{d}/fault/{w}', 'w').close()
-    speed = lambda: abs(float(field(sh('listener', 'vehicle_local_position_groundtruth', '-n', '1'), 'vx') or 0)) + abs(float(field(sh('listener', 'vehicle_local_position_groundtruth', '-n', '1'), 'vy') or 0))
+    speed = lambda: abs(float(field(sh('listener', 'vehicle_local_position_groundtruth', '-n', '1'), 'vx') or 'nan')) + abs(float(field(sh('listener', 'vehicle_local_position_groundtruth', '-n', '1'), 'vy') or 'nan'))
     err = res = None; end = {}
     try:
         start('agent', ['MicroXRCEAgent', 'udp4', '-p', str(port)])
         start('px4', [f'{B}/bin/px4', '-i', str(inst), '-d', f'{B}/etc'], cwd=d + '/root')
         wait('px4 up', lambda: 'nav_state' in status(), 25)
         for k, v in (('COM_OBL_RC_ACT', 7), ('COM_RC_IN_MODE', 1)): sh('param', 'set', k, str(v)); assert f': {v}' in sh('param', 'show', k), k
+        if fault == 'second_beat': say('second_beat')
         start('world', ['python3', f'{HERE}/stop_world.py', d + '/fault'])
         q = {'motion_permit.required': 'true', 'motion_permit.max_speed': '0.3', 'position_wait.enabled': 'true', 'collision.enabled': 'false', 'disarm_guard.enabled': 'true'} | par
         start('mode', [f'{SIM}/ros/install/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', f'{k}:={v}'] for k, v in q.items()), []))
         wait('AutoNav registered', lambda: 'AutoNav' in sh('commander', 'status'), 25)
         wait('position', lambda: field(sh('listener', 'vehicle_local_position', '-n', '1'), 'xy_valid') == 'True', 40)
         time.sleep(3)
-        start('watch', ['python3', TOOL, case, '--sim', '--mode-pid', str(procs['mode'].pid), '--wait', '30', '--out', d] + (['--sim-no-disarm'] if fault == 'no_disarm' else []))
-        wait('READY', lambda: 'READY' in text_of() or procs['watch'].poll() is not None, 20)
         def arm():
             sh('commander', 'mode', 'ext1'); time.sleep(.3); sh('commander', 'arm'); time.sleep(.3)
             s = status(); return field(s, 'arming_state') == '2' and field(s, 'nav_state') == '23'
+        if fault == 'armed_before': wait('armed', arm, 20)
+        start('watch', ['python3', TOOL, case, '--sim', '--mode-pid', str(procs['mode'].pid), '--wait', '30', '--out', d] + (['--sim-no-disarm'] if fault == 'no_disarm' else []))
+        wait('READY', lambda: 'READY' in text_of() or procs['watch'].poll() is not None, 20)
         if procs['watch'].poll() is None: wait('armed', arm, 20)
         wait('DRIVING', lambda: 'DRIVING' in text_of() or procs['watch'].poll() is not None, 25)
         if fault and fault != 'no_disarm' and procs['watch'].poll() is None:
@@ -64,7 +69,9 @@ def run(name, inst):
                 wait('rolling', lambda: speed() > 0.1, 6); time.sleep(1.2 if must else 0.5)
                 if fault == 'manual': sh('commander', 'mode', 'manual')
                 elif fault == 'disarm': sh('commander', 'disarm', '-f')
-                elif fault == 'kill': say('kill'); time.sleep(.1); sh('commander', 'disarm', '-f')
+                elif fault == 'kill_release': say('kill'); time.sleep(0.6); say('kill_off')
+                elif fault == 'manual_stick': sh('commander', 'mode', 'manual'); time.sleep(0.4); say('stick')
+                elif fault == 'manual_back': sh('commander', 'mode', 'manual'); time.sleep(0.5); sh('commander', 'mode', 'ext1')
                 elif fault == 'watcher_kill': os.kill(procs['watch'].pid, signal.SIGKILL)
                 elif fault == 'watcher_stop': os.kill(procs['watch'].pid, signal.SIGSTOP)
                 else: say(fault)
@@ -85,14 +92,24 @@ def run(name, inst):
         r = subprocess.run([f'{SIM}/venv/bin/python', f'{SIM}/scripts/read_log.py', u], capture_output=True, text=True); L = json.loads(r.stdout) if r.returncode == 0 else {'error': r.stderr[-200:]}
     why = [err] if err else []
     if not err:
-        if end['speed'] > 0.02: why.append(f'STILL MOVING {end}')
+        if not end['speed'] <= 0.02: why.append(f'STILL MOVING {end}')
+        armed_ok = fault == 'armed_before'                       # a rover that was armed before: the watcher must keep its hands off
         if text is not None:
-            if end['armed']: why.append('still armed')
+            if end['armed'] != armed_ok: why.append(f'armed: {end["armed"]}')
             if not res: why.append('no result')
             elif res['ok'] != must: why.append(f'result ok={res["ok"]}')
             elif text not in ' '.join(res['why']): why.append('another reason than expected')
-        if fault != 'kill_early' and max((abs(float(l.split(',')[2])) for l in open(f'{d}/raw.csv') if ',esc,' in l and 'nan' not in l), default=0) < 0.1 and 'slip' not in name: why.append('did not drive')
-    return name, not why, why, res, end, {k: L.get(k) for k in ('last_drive_cmd', 'disarm', 'speed_before', 'way_after_cmd', 'stood_still', 'error') if k in L}
+        if 'error' in L: why.append('no usable PX4 log')
+        T = [tuple(map(float, l.split(','))) for l in open(f'{d}/truth.csv') if l.count(',') == 2 and l.endswith('\n')]
+        if res and res.get('stop_at') and must:                    # the true motion decides whether the watcher measured right
+            t0 = res['stop_at']; A = [x for x in T if x[0] >= t0]
+            last = max((x[0] for x in A if abs(x[2]) > 0.03), default=t0) - t0; way = max(abs(x[1] - A[0][1]) for x in A)
+            L['truth'] = dict(stop_s=round(last, 2), way_m=round(way, 3))
+            if res['stop_s'] < last - 0.12: why.append('the watcher saw the stop too early')
+            if max(res['way_wheels_m'], res['way_lidar_m']) < way - 0.02: why.append('the watcher measured the way too short')
+            if last > 2.0 or way > 0.45: why.append('really not a good stop')
+        if fault not in ('kill_early', 'second_beat', 'armed_before') and max((x[2] for x in T), default=0) < 0.1: why.append('did not drive')
+    return name, not why, why, res, end, {k: L.get(k) for k in ('last_drive_cmd', 'disarm', 'speed_before', 'way_after_cmd', 'stood_still', 'error', 'truth') if k in L}
 
 
 if __name__ == '__main__':

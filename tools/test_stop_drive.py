@@ -1,6 +1,6 @@
 import math
 import pytest
-from stop_drive_logic import AUTONAV, MANUAL, WHEELS, Limits, Watch, wall_ahead
+from stop_drive_logic import AUTONAV, CASES, WHEELS, Watch, judge, wall_ahead
 
 
 class World:
@@ -23,7 +23,7 @@ class World:
         if dead != 'status' and self.k % 50 == 0: w.status(t, self.armed, self.nav)
         if dead != 'yaw': w.attitude(t, 0.0 + f.get('turn', 0.0))
         if dead != 'vel': w.velocity(t, f.get('vel', self.v))
-        if dead != 'rc' and self.k % 10 == 0: w.rc(t, self.rc and not f.get('rc_lost'), self.stick)
+        if dead != 'rc' and self.k % 10 == 0: w.rc(t, self.rc and not f.get('rc_lost')); w.sticks(t, self.stick)
         if self.k % 4 == 0:
             for a in WHEELS:
                 if dead == 'wheel' and a == 12: continue
@@ -81,10 +81,9 @@ def test_stands_although_asked():
     assert r == 'does not move'
 
 
-def test_operator_driving_in_manual_is_left_alone_but_neutral_stick_is_watched():
-    s = World('manual', stop_after=99); s.settle(); s.until(2.0)
-    s.nav, s.stick = MANUAL, 0.3; s.w.status(s.t, True, MANUAL); s.w.rc(s.t, True, 0.3); assert s.until(1.0) is None
-    s.stick = 0.0; assert s.until(9) is not None
+def test_a_moved_stick_ends_the_test():
+    s = World('manual'); s.settle(); s.until(2.0)
+    s.stick = 0.3; assert s.until(1.0) == 'a stick was moved'
 
 
 def test_wheel_asleep_after_a_real_zero_is_fine_but_after_motion_not():
@@ -123,3 +122,45 @@ def test_a_stop_noticed_late_is_measured_from_when_it_happened():
     for _ in range(25): s.step()
     s.w.trigger(s.trig); assert s.until(5.0) is None
     r = s.w.result(s.t); assert 0.35 < r['stop_s'] < 0.55 and 0.05 < r['way_wheels_m'] < 0.075, r
+
+
+def test_codex_late_zeros_and_a_still_lidar_are_no_pass():
+    """Codex 17:31: moving right before the stop, lidar still, first wheel zeros only at +1.4 s; was a pass with 0.0 s."""
+    w = Watch('kill'); w.status(0, True, AUTONAV)
+    for a in WHEELS: w.wheel(0.0, a, 0.0, 0.0)
+    w.scan(0.0, 4.0, 3.9); w.attitude(0, 0.0); w.begin(0.0)
+    for i in range(1, 31):
+        for a in WHEELS: w.wheel(i * .04, a, i * .04, 0.15)
+        w.scan(i * .04, 4.0 - i * .006, 3.0)
+    w.trigger(1.2); x = w.wall
+    for i in range(1, 50): w.scan(1.2 + i * .1, x, 3.0)
+    for i in range(80):
+        for a in WHEELS: w.wheel(2.6 + i * .04, a, 2.6 + i * .04, 0.0)
+    r = w.result(6.1); assert not r['ok'] and r['stop_wheels_s'] >= 1.39 and any('hole' in x for x in r['why']), r
+
+
+def test_rolling_back_counts_as_way_and_clock_running_backwards_is_no_data():
+    w = Watch('kill'); w.t0 = 0.0
+    for i in range(101): w.wheel(i * .01, 10, i * .01, 0.2 if i < 50 else -0.2)
+    assert w.path[10] > 0.19 and abs(w.way[10]) < 0.02
+    w.wheel(1.02, 10, 0.5, 0.0); assert w.w[10][2] == 1.0
+
+
+def test_something_in_the_way_counts_without_a_wall():
+    w = Watch('kill'); w.scan(1.0, None, 0.4); assert w.near == 0.4 and 'wall' not in w.t
+
+
+@pytest.mark.parametrize('case', CASES)
+def test_only_the_right_event_first(case):
+    c, ask = CASES[case], 5.0 if CASES[case].who == 'script' else None
+    good = {'permit_lost': 5.0, 'cmd_lost': 5.05} if case == 'sender_frozen' else {c.trigger: 5.0}
+    assert judge(case, good, ask) == (5.0, None) and judge(case, {}, ask) == (None, None)
+    for other in ('kill', 'to_manual', 'left_autonav', 'disarmed', 'revoke', 'permit_lost', 'cmd_lost', 'beat_lost', 'kill_released', 'armed_again', 'mode_changed'):
+        if other in good: continue
+        assert judge(case, {**good, other: 4.5}, ask)[1], (case, other, 'before')
+        assert bool(judge(case, {**good, other: 5.6}, ask)[1]) == (other not in c.then or case == 'sender_frozen' and other in good), (case, other, 'after')
+    if ask: assert judge(case, good, 9.0)[1] and judge(case, good, None)[1]
+
+
+def test_frozen_sender_needs_both_ends_together():
+    assert judge('sender_frozen', {'permit_lost': 5.0, 'cmd_lost': 5.6}, 5.0)[1]
