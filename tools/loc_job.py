@@ -282,7 +282,8 @@ def start(name, sha, db_size, db_mtime, seed=None):
                         f'{EXPORT}/{name}/{name}.yaml', SPOOL + '/status.json']
     j = {'drive': drive, 'display_why': why, 'map': name, 'sha256': sha, 'db': [int(db_size), int(db_mtime)], 'boot': boot(), 'started_t': time.time(), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'procs': {}}
     for n, c in cmds.items():
-        p = subprocess.Popen(['nice', '-n', '5', *c], stdin=subprocess.DEVNULL, stdout=open(f'{DIR}/{n}.log', 'w'),
+        # The position first: at low priority anything else on this Pi starved RTAB-Map for up to 7 s and the position was lost (12-25).
+        p = subprocess.Popen(['nice', '-n', '10' if n == 'nav2' else '0', *c], stdin=subprocess.DEVNULL, stdout=open(f'{DIR}/{n}.log', 'w'),
                              stderr=subprocess.STDOUT, start_new_session=True, cwd=DIR)
         j['procs'][n] = (p.pid, (stat(p.pid) or (None, None))[1])
         write(JOB, j)                                  # after EACH start: nothing we started can get lost

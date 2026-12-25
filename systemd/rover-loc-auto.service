@@ -12,7 +12,7 @@ ExecStart=/bin/bash -lc 'source /opt/ros/jazzy/setup.bash && source %h/ros2_ws/i
 Restart=always
 RestartSec=5
 KillMode=process
-Nice=5
+# No Nice= here: RTAB-Map inherits it, and a user process cannot take it back.
 
 [Install]
 WantedBy=default.target
