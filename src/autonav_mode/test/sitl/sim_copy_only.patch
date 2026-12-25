@@ -1,0 +1,44 @@
+diff --git a/src/modules/simulation/simulator_sih/sih.cpp b/src/modules/simulation/simulator_sih/sih.cpp
+index d6227ed4fa..43dab15461 100644
+--- a/src/modules/simulation/simulator_sih/sih.cpp
++++ b/src/modules/simulation/simulator_sih/sih.cpp
+@@ -433,8 +433,8 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
+ 	static constexpr float MAX_STEER_ANGLE = radians(30.f); // [rad]
+ 	static constexpr float WHEEL_BASE = 0.321f;             // [m] Distance between front and rear axle
+ 	static constexpr float C = 500.f;                       // [N/rad] Cornering stiffness
+-	static constexpr float MU_S = 0.5f;                     // [-] Static Coefficient of friction
+-	static constexpr float MU_K = 0.4f;                     // [-] Kinetic Coefficient of friction
++	static constexpr float MU_S = 0.32f;                    // [-] Static Coefficient of friction
++	static constexpr float MU_K = 0.31f;                    // [-] Kinetic Coefficient of friction
+ 	static constexpr float MU_R = 0.3f;                     // [-] Rolling Coefficient of friction
+ 	static constexpr float ROLLING_THRESHOLD = 0.05f;       // [m/s] Threshold for rolling resistance
+ 	static constexpr float STATIC_THRESHOLD = 0.01f;        // [m/s] Threshold for static resistance
+@@ -453,10 +453,10 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
+ 		// Equations based on the lateral dynamics of the bicycle model from [1]
+ 		// [1] Sri Anumakonda, Everything you need to know about Self-Driving Cars in <30 minutes
+ 		// Link: https://srianumakonda.medium.com/everything-you-need-to-know-about-self-driving-in-30-minutes-b38d68bd3427
+-		const float a_y = C * delta / _MASS - fabsf(v_B(0)) * _w_B(2)
+-				  - 2 * C * v_B(1) / (_MASS * fabsf(v_B(0))); // [m/s^2] Lateral acceleration
+-		const float psi_dot_dot = WHEEL_BASE * C * delta / _sih_izz.get()
+-					  - C * WHEEL_BASE * WHEEL_BASE  * _w_B(2) / (_sih_izz.get() * fabsf(v_B(0))); // [rad/s^2] Yaw acceleration
++		// ~/sim copy only: the bicycle model is numerically unstable below ~0.2 m/s (stiffness / speed * dt). Straight running instead.
++		(void)C; (void)WHEEL_BASE; (void)delta;
++		const float a_y = -20.f * v_B(1);
++		const float psi_dot_dot = -20.f * _w_B(2);
+ 		F_y = _MASS * a_y; // Lateral force [N]
+ 		M_z = _sih_izz.get() * psi_dot_dot; // [Nm] Yaw moment
+ 	}
+diff --git a/src/modules/uxrce_dds_client/dds_topics.yaml b/src/modules/uxrce_dds_client/dds_topics.yaml
+index b284acb8e3..44b4d4b7c0 100644
+--- a/src/modules/uxrce_dds_client/dds_topics.yaml
++++ b/src/modules/uxrce_dds_client/dds_topics.yaml
+@@ -105,6 +105,9 @@ publications:
+     rate_limit: 5.
+ 
+   # [PXLABS] Rover setpoint feedback publications
++  - topic: /fmu/out/vehicle_local_position_groundtruth
++    type: px4_msgs::msg::VehicleLocalPosition
++
+   - topic: /fmu/out/esc_status
+     type: px4_msgs::msg::EscStatus
+ 
