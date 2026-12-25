@@ -136,6 +136,9 @@ Healthy 212 pkt/s produced no false trip over 75 s.
 
 ### 2.3 `vision_config_manager` — the operator's writer
 
+> **Second caller:** `rc_control_node` runs `vision_config_manager /dev/video0` each time the transmitter comes on or the
+> camera switch moves. Since v2.2.4 this keeps the operator's resolution (§7, 12-25). It still restarts the video.
+
 A **separate program** at `/usr/local/bin/vision_config_manager`, not part of this ROS package. QGC
 drives it: `G-Control.exe → pxlabs_cli.exe → SSH relay:2222 → companion:22`.
 
@@ -293,6 +296,7 @@ appends the line as resolution/fps/format already do. **Do not hand-edit the con
 | 07-30 | LG proven unrecoverable in software (§3.2); See3CAM swapped onto the same port and worked immediately. |
 | 07-31 | Soak: **41.8 min clean**, 99.99% delivered at the relay. |
 | 08-01 | **Throughput-floor watchdog** added and verified live — `a5fb348`. |
+| 12-25 | **`vision_config_manager` v2.2.4: the resolution now persists.** `rc_control_node` selects the front camera whenever the transmitter comes on; the tool then saved the mode the camera reported at that moment over the operator's. Until ffmpeg has set the camera (~7 s after the video starts) that is its default 1920×1080. Log 12-25: 10:09:01 video at 640×360, 10:09:08 tool, 10:09:11 video at 1920×1080. Fix: selecting the camera that is already configured keeps resolution, fps and format; another camera is still probed. Tests: `codex-work/scripts/vision_tests`. Old tool: `/usr/local/bin/vision_config_manager.bak.20261225-v2.2.3`. ⬜ To be seen at the next power-on. |
 | 12-25 | **Late-video watchdog** (`LateGuard`, §2.2) — `ad7585e`, installed 11:34, rebuilt and restarted 11:40. ffmpeg command line unchanged. |
 
 ---
