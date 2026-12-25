@@ -9,6 +9,7 @@ server that can stall, or ignore a cancel. Asserts; exit code = number of failur
 
 NOT covered: autonav_mode zeroing the wheels (needs PX4 registration) -> autonav_mode's gtest + wheels-up."""
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ os.environ.update(ROS_DOMAIN_ID='43' if PART == '2' else '42', ROS_AUTOMATIC_DIS
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import rclpy                                                                    # noqa: E402
+from PIL import Image                                                           # noqa: E402
 from rover_nav_manager import revision                                          # noqa: E402
 from action_msgs.msg import GoalStatus, GoalStatusArray                         # noqa: E402
 from fake_px4 import FakeRover                                                  # noqa: E402
@@ -42,10 +44,23 @@ MAPS = W + '/maps'
 ZONE = [[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0]]
 fails = []
 DB = 'd' * 64
+YAML = 'image: m.png\nresolution: 0.1\norigin: [-2.0, -2.0, 0.0]\n'
+
+
+def picture():
+    """10 x 10 m of floor; the lowest metre was never mapped."""
+    im = Image.new('L', (100, 100), 254)
+    im.paste(205, (0, 90, 100, 100))
+    b = io.BytesIO()
+    im.save(b, format='PNG')
+    return b.getvalue()
+
+
+PNG = picture()
 
 
 def write_zones(zones=(ZONE,), sha=None):
-    doc = {'map': 'house_map_v4', 'map_sha256': sha or hashlib.sha256(b'image').hexdigest(),
+    doc = {'map': 'house_map_v4', 'map_sha256': sha or hashlib.sha256(PNG).hexdigest(),
            'zones': [{'id': str(i), 'polygon': z} for i, z in enumerate(zones)]}
     with open(MAPS + '/new', 'w') as f:
         json.dump(doc, f)
@@ -65,6 +80,7 @@ class FakeCostmap:
     """The planner's costmap: 10 x 10 m around (3, 3), the zones lethal while `on`."""
     def __init__(self, node):
         self.on = self.alive = True
+        self.unknown = -1                            # what the planner has where nobody has mapped
         self.node, self.pub = node, node.create_publisher(OccupancyGrid, '/global_costmap/costmap', LATCHED)
         node.create_timer(1.0, self.send)
 
@@ -75,7 +91,7 @@ class FakeCostmap:
         m.header.frame_id, m.header.stamp = 'map', self.node.get_clock().now().to_msg()
         m.info.resolution, m.info.width, m.info.height = 0.1, 100, 100
         m.info.origin.position.x = m.info.origin.position.y = -2.0
-        m.data = [100 if self.on and 59 <= i <= 80 and 59 <= j <= 80 else 0 for j in range(100) for i in range(100)]
+        m.data = [100 if self.on and 59 <= i <= 80 and 59 <= j <= 80 else self.unknown if j < 10 else 0 for j in range(100) for i in range(100)]
         self.pub.publish(m)
 
 
@@ -156,8 +172,8 @@ def check(what, ok, extra=''):
 def main():
     os.makedirs(MAPS)
     for n in ('house_map_v4', 'other'):
-        open(f'{MAPS}/{n}.yaml', 'w').write('image: m.png\n')
-    open(MAPS + '/m.png', 'wb').write(b'image')
+        open(f'{MAPS}/{n}.yaml', 'w').write(YAML)
+    open(MAPS + '/m.png', 'wb').write(PNG)
     write_zones()
     accept()
     rclpy.init()
@@ -394,7 +410,13 @@ def main():
             cm.on = False
             check('zones not in the planner costmap: refused', wait(lambda s: s['setup_problem'] == 'nogo_not_active', 3))
             cm.on = True
+            cm.unknown = 0
+            check('never-mapped space free for the planner: refused', wait(lambda s: s['setup_problem'] == 'unknown_space_open', 3))
+            cm.unknown = -1
             check('drives with the zones active', drive(), str(status()))
+            cm.unknown = 0
+            stops('never-mapped space opens while driving', 3.0, 'unknown_space_open')
+            cm.unknown = -1
             cm.alive = False
             stops('planner costmap goes silent', 7.5, 'nogo_not_active')
             cm.alive = True
@@ -431,7 +453,7 @@ def main():
             serve_map()
             check('other scale or origin, same picture: refused', wait(lambda s: s['setup_problem'] == 'map_changed_since_accept', 4),
                   str(status()['setup_problem']))
-            open(MAPS + '/house_map_v4.yaml', 'w').write('image: m.png\n')
+            open(MAPS + '/house_map_v4.yaml', 'w').write(YAML)
             time.sleep(0.1)
             serve_map()
             check('  all as accepted: drives', drive(), str(status()))

@@ -30,7 +30,8 @@ def make(d, z):
     if abs(yaw) > 1e-9:
         raise Refused('rotated maps are not supported')
     w, h = Image.open(img).size
-    mask, count = Image.new('L', (w, h), 255), {}
+    # 205 with free_thresh 0.10 = unknown = "nothing to say here". With 255 (free) the KeepoutFilter opened every never-mapped cell for the planner.
+    mask, count = Image.new('L', (w, h), 205), {}
     for i_, poly in z.zones:
         one = Image.new('L', (w, h), 255)     # outline included: a touched cell is blocked
         ImageDraw.Draw(one).polygon([(math.floor((x - ox) / r), h - 1 - math.floor((y - oy) / r)) for x, y in poly],
@@ -44,7 +45,7 @@ def make(d, z):
         count[i_] = one.histogram()[0]
         mask.paste(0, mask=one.point(lambda v: 255 - v))
     return mask, {'image': 'nogo_mask.png', 'resolution': r, 'origin': [ox, oy, 0.0], 'negate': 0, 'mode': 'trinary',
-                  'occupied_thresh': 0.65, 'free_thresh': 0.25}, count
+                  'occupied_thresh': 0.65, 'free_thresh': 0.10}, count
 
 
 def save(d, mask, meta):

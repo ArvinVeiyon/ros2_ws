@@ -8,7 +8,7 @@ T=$(mktemp -d); H=$(cd "$(dirname "$0")" && pwd); W=$(cd $H/.. && pwd); REAL=$HO
 set +u; source /opt/ros/jazzy/setup.bash; source $REAL/ros2_ws/install/setup.bash; set -u
 export PYTHONPATH=$W/src/rover_nav_manager:$PYTHONPATH                              # the code beside this test
 mkdir -p $T/spool $T/rover_data/{maps,field} $T/map_export/$MAP $T/ws/src $T/ws/install/rover_nav_manager/lib/rover_nav_manager
-cp $REAL/map_export/$MAP/$MAP.{png,yaml} $T/map_export/$MAP/; ln -s $W/src/rover_nav2 $W/src/rover_nav_manager $T/ws/src/
+cp $REAL/map_export/$MAP/$MAP.{png,yaml} $T/map_export/$MAP/; sed -i 's/free_thresh: 0.25/free_thresh: 0.10/' $T/map_export/$MAP/$MAP.yaml; ln -s $W/src/rover_nav2 $W/src/rover_nav_manager $T/ws/src/
 printf '#!/bin/bash\nexec 9>&-; exec python3 -c "from rover_nav_manager.node import main; main()" "$@"\n' > $T/ws/install/rover_nav_manager/lib/rover_nav_manager/nav_manager
 printf '#!/bin/bash\nexec 9>&-; exec python3 %s %s\n' $W/src/rover_nav_manager/test/offline/fake_px4.py $T/px4 > $T/rtab
 chmod +x $T/rtab $T/ws/install/rover_nav_manager/lib/rover_nav_manager/nav_manager

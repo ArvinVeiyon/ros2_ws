@@ -206,6 +206,9 @@ def main(folder, zones, *scen):
     m = yaml.safe_load(open(d / f'{name}.yaml'))
     for e in ('png', 'yaml'):
         (T / f'{name}.{e}').write_bytes((d / f'{name}.{e}').read_bytes())
+    y = T / f'{name}.yaml'                       # exports from before 12-25 call unknown space free; OLD_YAML=1 keeps that: Start must be refused
+    if not os.environ.get('OLD_YAML'):
+        y.write_text(y.read_text().replace('free_thresh: 0.25', 'free_thresh: 0.10'))
     sha = revision.sha(T / f'{name}.png')
     (T / 'nogo.json').write_text(json.dumps({'map': name, 'map_sha256': sha, 'zones': json.load(open(zones))['zones'] if zones != '-' else []}))
     z = Zones.load(T / 'nogo.json')

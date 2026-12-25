@@ -88,7 +88,7 @@ def main(db, out_dir):
         with open(yml, 'w') as f:
             f.write(f'image: {name}.png\nmode: trinary\nresolution: {res:.6f}\n'
                     f'origin: [{o.x:.6f}, {o.y:.6f}, {yaw:.6f}]\nnegate: 0\n'
-                    f'occupied_thresh: 0.65\nfree_thresh: 0.25\n')
+                    f'occupied_thresh: 0.65\nfree_thresh: 0.10\n')     # 205 (unknown) is p 0.196: with 0.25 Nav2 took it for free
         sha = hashlib.sha256(open(png, 'rb').read()).hexdigest()
         say(0, ok=True, png=png, yaml=yml, sha256=sha, width=w, height=h, resolution=round(res, 6),
             origin=[round(o.x, 6), round(o.y, 6), round(yaw, 6)], frame=g.header.frame_id or 'map',

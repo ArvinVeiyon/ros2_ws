@@ -50,7 +50,7 @@ def test_save_and_read_back(h):
     r = h.get(); assert (r['saved'], r['zones'], r['sha256'], r['other_image']) == (False, [], h.sha, False)
     r = h.put(('A', SQ)); assert r['ok'] and r['changed'] and 400 <= r['blocked_cells'] <= 441
     g = h.get(); assert g['saved'] and g['zones'] == [{'id': 'A', 'name': 'A', 'polygon': SQ}] and g['updated_utc'] == r['updated_utc']
-    a = np.array(Image.open(h.d + '/nogo_mask.png')); assert a[79 - 60, 60] == 0 and a[79 - 20, 20] == 255 and set(np.unique(a)) == {0, 255}
+    a = np.array(Image.open(h.d + '/nogo_mask.png')); assert a[79 - 60, 60] == 0 and a[79 - 20, 20] == 205 and set(np.unique(a)) == {0, 205}
     assert (a == 0).sum() == r['blocked_cells'] and 'nogo_mask.png' in open(h.d + '/nogo_mask.yaml').read()
     assert not [f for f in os.listdir(h.d) if f.endswith('.tmp')]
     r = h.put(('B', [[-1.9, 0], [-1.5, 0], [-1.5, .4]])); assert [z['id'] for z in h.get()['zones']] == ['B']      # replaces all

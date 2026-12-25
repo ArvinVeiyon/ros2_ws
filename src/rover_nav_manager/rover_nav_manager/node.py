@@ -65,6 +65,7 @@ from .core import Inputs, Limits, NavCore, finite
 from .localisation import LocLimits, LocMonitor
 from .position import PositionArbiter, PositionLimits, map_report, start_refusal
 from .nogo import Zones
+from .unknown import Unknown
 
 PLAN_MAX_POINTS = 200
 CMD_MAX_AGE_S = 5.0
@@ -171,6 +172,7 @@ class NavManager(Node):
         self.map_error = (self.declare_parameter('position.map_xy_error_m', 0.20).value,
                           self.declare_parameter('position.map_yaw_error_rad', 0.07).value)
         self.position_line = self.position.update(self.mono(), time.time(), None, None)
+        self.unknown, self.unknown_ok_t = (None, None), -math.inf
         self.nogo_error, self.nogo_ok_t, self.nogo_seen_t, self.image_sha = 'nogo_missing', -math.inf, -math.inf, (None, None)
         self.create_subscription(OccupancyGrid, '/global_costmap/costmap', self.on_costmap, STATUS_QOS)
         self.map_t = None                           # [ns] when map_server loaded the map it serves
@@ -468,6 +470,23 @@ class NavManager(Node):
             self.nogo_ok_t = self.mono() - max(0.0, age)
         else:
             self.nogo_ok_t = -math.inf
+        n = self.unknown_open(m)
+        self.unknown_ok_t = self.mono() - max(0.0, age) if n == 0 else -math.inf
+        if n != 0:
+            self.get_logger().error(f'never-mapped space is open for the planner: {"not verified" if n is None else f"{n} cells"}', throttle_duration_sec=30.0)
+
+    def unknown_open(self, m):
+        """Never-mapped cells the planner could drive into (0 = as it must be), None = cannot be told."""
+        try:
+            y = Path(self.setup_of('map_server')[0])
+            img = y.parent / next(ln for ln in y.read_text().splitlines() if ln.startswith('image:')).split(':', 1)[1].strip().strip('"\'')
+            key = str(y), *((s.st_ctime_ns, s.st_ino, s.st_size) for s in (y.stat(), img.stat()))
+            if key != self.unknown[0]:
+                self.unknown = key, Unknown(y.read_text(), img.read_bytes())
+            return self.unknown[1].passable(m.info, m.data)
+        except Exception:                            # no map_server yet, a file is gone or broken: no proof
+            self.unknown = None, None
+            return None
 
     def check_image(self):
         """Poses are only meaningful on this exact map image: its sha256 names the place."""
@@ -512,6 +531,8 @@ class NavManager(Node):
             return self.nogo_error or 'nogo_missing'
         if self.mono() - self.nogo_ok_t > COSTMAP_MAX_AGE_S:
             return 'nogo_not_active'
+        if self.mono() - self.unknown_ok_t > COSTMAP_MAX_AGE_S:
+            return 'unknown_space_open'
         return 'in_nogo_zone' if pose is not None and self.nogo.body_in(pose) else None
 
     def goal_refused(self, steps):

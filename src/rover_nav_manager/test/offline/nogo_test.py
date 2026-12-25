@@ -7,6 +7,8 @@ Plans to and around the zones, reads both costmaps, and drives a simulated rover
 import json
 import math
 import os
+import shutil
+import pathlib
 import signal
 import subprocess
 import sys
@@ -23,13 +25,25 @@ from rclpy.action import ActionClient                                           
 from rclpy.executors import MultiThreadedExecutor                               # noqa: E402
 from rclpy.qos import DurabilityPolicy, QoSProfile                              # noqa: E402
 from rover_nav_manager.nogo import Zones, distance, seg_dist                            # noqa: E402
+from rover_nav_manager.unknown import Unknown                                   # noqa: E402
 from tf2_ros import TransformBroadcaster                                        # noqa: E402
 
 d = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else '~/map_export/Indoor_House_nocrop')
-x0, y0, x1, y1 = map(float, sys.argv[2:6]) if len(sys.argv) > 5 else (0.0, 0.83, 1.9, -4.95)
+x0, y0, x1, y1 = map(float, sys.argv[2:6]) if len(sys.argv) > 5 else (1.6, -2.3, -0.5, -2.4)      # large room: Terra has no route through the doorway
 Z = Zones.load(d + '/nogo.json')
 W = tempfile.mkdtemp(prefix='nogo_test_')
-fails, grids, pose, vel, trail = [], {}, [x0, y0, math.atan2(-1.4, 0.8)], [0.0, 0.0, 0.0], []
+# Nav2 as in THIS checkout (not the installed one), on a copy of the export as it is written now, with a fresh mask.
+SRC = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(SRC.parent / 'tools'))
+import nogo_mask                                                                # noqa: E402
+os.environ['ROVER_NAV2_CONFIG'] = str(SRC / 'rover_nav2/config')
+name = os.path.basename(os.path.normpath(d))
+shutil.copytree(d, f'{W}/{name}')
+d = f'{W}/{name}'
+y = pathlib.Path(f'{d}/{name}.yaml')
+y.write_text(y.read_text().replace('free_thresh: 0.25', 'free_thresh: 0.10'))
+nogo_mask.save(d, *nogo_mask.make(d, Z)[:2])
+fails, grids, pose, vel, trail = [], {}, [x0, y0, math.atan2(y1 - y0, x1 - x0)], [0.0, 0.0, 0.0], []
 
 
 def check(what, ok, extra=''):
@@ -80,8 +94,7 @@ ex = MultiThreadedExecutor(4)
 ex.add_node(n)
 threading.Thread(target=ex.spin, daemon=True).start()
 log = open(W + '/nav2.log', 'w')
-name = os.path.basename(os.path.normpath(d))
-nav = subprocess.Popen(['ros2', 'launch', 'rover_nav2', 'nav2_map_nav.launch.py', f'map:={d}/{name}.yaml'], stdout=log,
+nav = subprocess.Popen(['ros2', 'launch', str(SRC / 'rover_nav2/launch/nav2_map_nav.launch.py'), f'map:={d}/{name}.yaml'], stdout=log,
                        stderr=log, start_new_session=True)
 
 
@@ -127,6 +140,8 @@ try:
     time.sleep(3)
     g = grids.get('global')
     check('the planner costmap blocks every zone', bool(g) and Z.active_in(g.info, g.data))
+    u = Unknown(y.read_text(), open(f'{d}/{name}.png', 'rb').read())
+    check('never-mapped space is closed for the planner', bool(g) and u.passable(g.info, g.data) == 0, str(g and u.passable(g.info, g.data)))
     for i, poly in Z.zones:
         c = [sum(p[k] for p in poly) / len(poly) for k in (0, 1)]
         check(f'no route into zone {i}', not plan(*c))
