@@ -6,3 +6,5 @@ autonav_mode:
     motion_permit.required: true
     motion_permit.max_speed: 0.30     # m/s, = rover_nav_manager max_speed
     position_wait.enabled: true       # zero output before eph reaches COM_POS_FS_EPH (5 m)
+    disarm_guard.enabled: true        # PX4 disarms ~1 s after the companion goes silent. ⚠️ needs COM_OBL_RC_ACT = 7 on the FC (set 12-25)
+    disarm_guard.position_lost_s: 3.0

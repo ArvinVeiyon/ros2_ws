@@ -22,6 +22,9 @@ CASES = {  # name: (guard, COM_OBL_RC_ACT, transmitter, indoor, fault, expected)
     'transmitter_lost':     (True, 7, True,  True,  'rc', 'disarm'),
     'position_doubt':       (True, 7, False, False, 'gps', 'disarm'),          # limits lowered, so the guard's own timer trips first
     'manual_tx_lost':       (False, 0, True, True,  'manual_rc', 'info'),       # Manual at 16 % throttle, today's version
+    'hold_indoor_frozen':   (True, 5, False, True,  'freeze_mode', 'info'),     # COM_OBL_RC_ACT 5 = Hold
+    'hold_gps_frozen':      (True, 5, False, False, 'freeze_mode', 'info'),
+    'hold_position_lost':   (True, 5, False, True,  'odom_off', 'info'),
     'manual_then_frozen':   (True, 7, True,  True,  'manual_freeze', 'manual'),
     'frozen_then_manual':   (True, 7, True,  True,  'freeze_manual', 'manual'),
 }
