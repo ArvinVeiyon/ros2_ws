@@ -63,7 +63,7 @@ disarmed.** Order matters: gyro first, then accel, then level, then mag.
 > 🔴 **The magnetometer on this vehicle is suspect.** It is a single internal BMM350 inside a metal
 > body, and it is the only sensor that observes yaw indoors. Measured against a wall, the fused
 > EKF yaw invented **+23.23° in 21 seconds** on a stationary rover. Calibrating it may not fix that,
-> and the rover does **not** depend on it — heading comes from the camera gyro
+> and the rover does **not** depend on it — heading comes from the Gemini's gyro
 > (`autonav_reference.md` §6). Calibrate it for the drone's sake, not the rover's.
 
 ### Verifying a calibration
@@ -223,7 +223,7 @@ Topics crossing FC ↔ ROS 2 are declared in
 rebuild and flash**.
 
 ⏭ `vehicle_angular_velocity` is present but **commented out at line 60**. Enabling it would give
-three fused IMUs at 397.9 Hz and decouple odometry from the camera — see `autonav_reference.md` §6.
+three fused IMUs at 397.9 Hz and decouple odometry from the Gemini — see `autonav_reference.md` §6.
 
 ---
 
@@ -316,7 +316,10 @@ yaml is live.
 
 ## C1. Service summary
 
-**Two computers (2026-12-26): the complete list for both is in [`../README.md`](../README.md) → Services.** The camera and scan units run on ROZ-NAV2.
+> **Two cameras, two names (2026-12-26).** **Gemini** = Orbbec Gemini 336L depth camera, on **ROZ-NAV2**, service `rover-camera`, topics `/camera/...`: obstacles,
+> collision stop, mapping, position on the map. **FPV camera** = the video camera (now the LG Smart Cam; the See3CAM_CU135 also fits), on the companion **Vind-Roz**, service `vision_streaming`: only the live video in G-Control.
+
+**Two computers (2026-12-26): the complete list for both is in [`../README.md`](../README.md) → Services.** The Gemini (`rover-camera`) and scan units run on ROZ-NAV2.
 
 | Service | State | Purpose |
 |---|---|---|
@@ -326,7 +329,7 @@ yaml is live.
 | `rover-odometry` | ✅ enabled | VESC eRPM → `/odom` + `odom→base_link` TF |
 | `rover-autonav-mode` | ✅ enabled | PX4 custom mode "AutoNav" + the collision reflex |
 | `rover-nav2` | **disabled on purpose** | the six Nav2 servers — this is what publishes `/cmd_vel`, i.e. what MOVES the rover. Older start by hand (C6b); for drives on a saved map `rover-loc-auto` on ROZ-NAV2 starts Nav2 |
-| `rc_control_node` | ✅ enabled | RC-channel actions: camera switch, shutdown |
+| `rc_control_node` | ✅ enabled | RC-channel actions: FPV camera switch, shutdown |
 | `microxrce-agent` | ✅ enabled | uXRCE-DDS bridge on `ttyAMA4` |
 | `mavlink.router` | ✅ enabled | MAVLink fan-out, incl. `tcp:5760` |
 | `vision_streaming` | ✅ enabled, running | FPV H.264 stream |
@@ -469,7 +472,7 @@ Stale marks from a previous run are why a run deviates from its first cycle.
 | override | `sudo systemctl edit rover-nav2` → `Environment=NAV2_PARAMS=/path.yaml` | one drop-in, no file edit |
 | rebuild needed? | **no** | the installed config path is a symlink into `src/`; edit the YAML, restart the unit |
 | `Restart=` | `on-failure` | a crash stops the rover anyway (C6 `kCmdVelTimeout` 0.5 s) and the replacement has no goal. A clean exit means the operator stopped it |
-| `Wants=` | camera, scan, odometry, autonav-mode | Nav2 needs `/scan`, `/odom` and the `odom` TF frame or both costmaps sit at "Timed out waiting for transform" |
+| `Wants=` | `rover-camera` (Gemini), scan, odometry, autonav-mode | Nav2 needs `/scan`, `/odom` and the `odom` TF frame or both costmaps sit at "Timed out waiting for transform" |
 
 ⛔ **DWB reads critic `scale` and `sim_time` at initialise** — a live `ros2 param set` does nothing.
 Edit the YAML, restart the unit.
@@ -522,7 +525,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   Tests: `tools/test_drive_ready.sh` (whole chain) and `src/rover_nav_manager/test/offline/drive_sim.py` (simulated rover drives on the real map, with
   boxes). Found there: `default_server_timeout` 20 ms aborted drives on a busy Pi → 1000 ms in `nav2_map_overlay.yaml`. Route planner for a vehicle that cannot pivot (Smac Hybrid + pure pursuit): simulated drives in the large room pass, also around a box; ⬜ no route yet through the narrow door passage. Watch live: `tools/drive_view.sh start | stop`, Foxglove, port 8767 (simulation only).
 - **Position that starts by itself (12-25, `tools/loc_auto.py`, user service `rover-loc-auto` on ROZ-NAV2; ✅ installed 12-25 09:35;
-  log: `journalctl --user -u rover-loc-auto`; ✅ real power-on 12-25 10:07, see below; ⬜ power-cut test):** waits for camera + lidar + wheels, tries the operator-accepted
+  log: `journalctl --user -u rover-loc-auto`; ✅ real power-on 12-25 10:07, see below; ⬜ power-cut test):** waits for Gemini + lidar + wheels, tries the operator-accepted
   maps (last used first, all compared; two fit = asks), restarts after a crash (3 in 10 min = gives up with the reason).
   `loc-stop` = off until the next boot; `loc-start <map>` = only that map. A recording or a build pauses it. `phase` in
   `loc-status` and in `live` → `loc` says which of these it is. Tests: `tools/test_loc_auto.py`, `test_loc_job.sh`,
@@ -531,7 +534,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   battery clock and ran 24 min slow for 252 s, so RTAB-Map refused every wheel pose and the search ended in a false
   `no_map_match`. ✅ Fix installed 12-25 10:30 (⬜ prove it with a second power-on): `waiting_for: ["clock"]` until both Pis agree within 1 s, and
   `systemd/roz-nav2-timesyncd.conf` (replaces `/etc/systemd/timesyncd.conf.d/10-companion.conf` there) retries every
-  ≤ 32 s. (2) After that the camera, parked 0.46 m from furniture, found no match until the rover was turned ~31°.
+  ≤ 32 s. (2) After that the Gemini, parked 0.46 m from furniture, found no match until the rover was turned ~31°.
 - **Map creation by itself (12-25, `tools/map_job.py` + `map_clean.py`; ⬜ offline tests only, NOT installed, no real build yet):**
   `rover-map record-start <label> --purpose map` → drive → `record-stop` → build → remove obstacle cells the rover's body
   (shrunk 8 cm) drove over → cleaned image, sha256 fixed. `map-create-status` says the stage; `map-create <bag> <map>`
@@ -540,7 +543,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   On `Indoor_House_nocrop` the cleaning finds 14 cells, 13 of them in the upper doorway.
 - **Last place remembered (12-25, `loc_auto.py`; ✅ installed 11:18, back by itself ~11 s after a build-type pause; ⬜ after a power-off):** after a pause (map build, recording), a
   crash or a restart within the same power-on, RTAB-Map starts at the last confirmed place moved on by the wheels. Reason:
-  with a close or blocked camera view it finds no first match, and the lidar only gets its turn after one. Replayed with
+  with a close or blocked Gemini view it finds no first match, and the lidar only gets its turn after one. Replayed with
   a useless picture (`reloc_Indoor_House_2`): no hint 0/20 frames matched; right hint 25/25 by lidar, ≤ 0.2 m from the
   camera run; hint 0.3 m + 8° off 11/15; 20° off 7/7; 0.6 m off 0/8; other room 0/27. With the real picture a wrong hint
   is corrected (12/13). ⚠️ One recording, one wrong room: a look-alike room could still pass.
@@ -705,7 +708,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 
 ## C7. `rc_control_node`
 
-Watches RC channels for operator actions — camera switch and shutdown. Parameters:
+Watches RC channels for operator actions — FPV camera switch and shutdown. Parameters:
 `channel_index`, `tolerance`, `hold_time`.
 
 ## C8. `microxrce-agent` / `mavlink.router`
@@ -723,7 +726,7 @@ MAVLink reaches the companion at **`tcp:127.0.0.1:5760`** — this is what `tool
 ## C9. Built but idle
 
 `obstacle_distance`, `rov_collision_stop`, `collision_manual_mode`, `optical_flow` — superseded by
-the depth camera. No units, no live nodes. Slated for deletion.
+the Gemini. No units, no live nodes. Slated for deletion.
 
 ---
 
@@ -892,7 +895,7 @@ systemctl is-active rover-camera rover-scan rover-odometry rover-autonav-mode \
                     rc_control_node microxrce-agent mavlink.router
 ```
 
-## D2. Camera — ALWAYS verify, never trust `is-active`
+## D2. Gemini (`rover-camera`) — ALWAYS verify, never trust `is-active`
 
 ```bash
 python3 ~/ros2_ws/tools/camera_restart_check.py            # right after a restart
@@ -928,7 +931,7 @@ ros2 topic hz /fmu/out/esc_status
 ## D5. Before any armed test
 
 1. `vcgencmd get_throttled` → `0x0`
-2. Camera verified (D2)
+2. Gemini verified (D2)
 3. FC parameters re-read (A4) — they do not survive every reboot
 4. `ps -eo pid,pcpu --sort=-pcpu` → nothing unexpected eating a core
 5. 🔴 **S1 kill-switch test in AutoNav — see the conflict in D6 before relying on it**
@@ -987,7 +990,7 @@ live stdout, so "arm on cue" is unreliable; **arm first** is the intended flow.
 ## E1. Recording a mapping bag
 
 ```bash
-# 1. pin the camera to 15/15 (SD write ceiling)
+# 1. pin the Gemini to 15/15 (SD write ceiling)
 sudo tee /etc/systemd/system/rover-camera.service.d/20-mapping-fps.conf   # ExecStart with 15/15
 sudo systemctl daemon-reload && sudo systemctl restart rover-camera
 python3 ~/ros2_ws/tools/camera_restart_check.py          # verify, expect a half-dead retry
@@ -1013,7 +1016,7 @@ counting only the WARN-logged rejections (accepted closures are not logged); RTA
 shows 508/541 frames accepted on the map's own bag, accurate to ~5 mm at first, then an unexplained
 steady 0.4–1 m offset. Judge any map ONLY with `tools/reloc_check.sh`. Memory `indoor_mapping_slam` §18.
 
-Camera and D500 live on **ROZ-NAV2**, so the bag is recorded THERE (35 GB free on 12-23):
+The Gemini and the D500 live on **ROZ-NAV2**, so the bag is recorded THERE (35 GB free on 12-23):
 ```bash
 # on ROZ-NAV2, after an explicit GO from the operator (memory: notify_before_recording)
 ~/ros2_ws/tools/field_record.sh start map_house --images   # colour JPEG + raw depth + /scan_lidar
@@ -1038,13 +1041,13 @@ tools/reloc_check.sh ~/rover_data/maps/house_map_v6.db <reloc_test bag dir>   # 
 To compare relocalization setups in one go (2026-12-24, on ROZ-NAV2 where the bags are, rover idle):
 ```bash
 tools/map_eval.sh ~/rover_data/maps/house_map_v6.db <reloc_test bag dir> --self <map bag dir>
-#   variants vis (camera only) · icp (camera + D500 ICP) · visicp (Reg/Strategy 2) = THE LIVE SETUP; one table at the end
+#   variants vis (Gemini only) · icp (Gemini + D500 ICP) · visicp (Reg/Strategy 2) = THE LIVE SETUP; one table at the end
 #   add --legacy-crop for maps built before 2026-12-24 (35 % image crop: house_map_v4, Indoor_House)
 ```
 - Columns: fixes and fix ratio, time to the first fix, longest gap, and **jumps** (each fix vs the
   previous one carried by odometry: the ruler a relocalization bag has with no ground truth).
 - With `--self`: accuracy vs the map's **optimised** poses (`rtabmap-export`, never `Node.pose`).
-- **Agreement** between variants: camera-only and ICP use different sensors, so close agreement is
+- **Agreement** between variants: Gemini-only and ICP use different sensors, so close agreement is
   evidence both are right.
 - 🔄 **Eased 12-25 at the operator's request: ≥ 0.80 instead of ≥ 0.95, AND the live rules never lose the position on the
   way** (`position_lost`; for example no match for > 5 s, where the rover would stop). No standard gives a percentage (ISO 18646-2 describes
@@ -1113,7 +1116,7 @@ three views plus a plan view with the map axes and the driven path.
 
 ### Reading the numbers the tool prints
 
-- **`room` vs `driven`** — the grid always extends beyond where the rover went, because the camera
+- **`room` vs `driven`** — the grid always extends beyond where the rover went, because the Gemini
   sees ~4 m ahead. Those outer regions were observed at distance and never approached, so they are
   the least accurate part of the map. In v4: a 2.98 × 3.92 m room from a 1.92 × 1.69 m driven area.
 - **Rover body percentage** — should be near zero once `Grid/DepthDecimation` is right. A large
@@ -1146,7 +1149,7 @@ python3 ~/ros2_ws/tools/wall_probe.py      # absolute reference: wall distance �
 ```
 
 > 🔑 **Start the measurement, then go quiet.** Issuing commands during a perception measurement
-> starves the camera and produces confident wrong answers.
+> starves the Gemini and produces confident wrong answers.
 
 ## E4b. Anything long-running goes in tmux
 
@@ -1180,8 +1183,8 @@ unlike `TCPKeepAlive`, so they also stop an idle connection from being timed out
 |---|---|
 | No MAVLink | check `ttyAMA0`, the PX4 MAVLink instance, `mavlink.router` |
 | No DDS topics | `microxrce-agent`, `ttyAMA4`, the XRCE parameter on the FC |
-| No `/scan` or no cloud | **half-dead camera first** (D2) |
-| Localization degrading | **measure the colour rate**, then restart the camera |
+| No `/scan` or no cloud | **half-dead Gemini first** (D2) |
+| Localization degrading | **measure the colour rate**, then restart the Gemini (`rover-camera`) |
 | Service latched `failed` | `sudo systemctl reset-failed <unit>` |
 | No video | CPU-starvation latch first — a restart alone does not clear it |
 

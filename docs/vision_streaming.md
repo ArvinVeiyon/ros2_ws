@@ -51,6 +51,8 @@ fit at 720p.** 640×480 (~3–5 Mbit/s) would. Read defect 1 in §5 before attem
 
 ### 1.3 Cameras
 
+**This document is about the FPV camera (live video in G-Control), on the companion. The Gemini 336L depth camera is a different one: ROZ-NAV2, `rover-camera`.**
+
 Both are FPV-capable and both are proven on port **6-2**. Swap from QGC only.
 
 | | See3CAM_CU135 | LG Smart Cam |
