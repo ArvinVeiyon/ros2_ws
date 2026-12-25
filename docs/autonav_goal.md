@@ -151,4 +151,4 @@ test → (4) stopping distance and a slow AutoNav drive in the large room (close
 trusted heading, boundary, GPS goals, roads.
 
 **Status 12-25 noon:** (1) map job built and live, zone drawing and test-drive judging still to build · AutoNav Start checks
-(`epoch`, `sha256`) built and offline tested, not installed · AutoNav stays NO-GO until (3).
+(`epoch`, `sha256`) installed 12:16 · AutoNav stays NO-GO until (3).

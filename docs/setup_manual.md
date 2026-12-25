@@ -538,8 +538,8 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   After a power-off or a wheel odometry restart it is only a `guess` in `loc-status`: the rover may have been carried, and a
   whole-map search by lidar alone is NOT proof (parked by the cabinet: 90 % fit there, 84 % in another room). The operator
   confirms with `rover-map loc-here <map> <x> <y> <yaw>`; the lidar still has to agree. ✅ `loc-here` live since 12-25 12:00.
-  ⚠️ Until the 12-25 afternoon fix is installed (`keep()` in `loc_auto.py`), a `loc-here` given while the position is `valid`
-  can be ignored: the old position was saved once more before its job stopped, and the newer save won.
+  ✅ Fixed 12-25 12:16 (`keep()` in `loc_auto.py`): a `loc-here` given while the position was `valid` could be ignored, because
+  the old position was saved once more before its job stopped. Checked live: `start_from: operator`.
 - **Live for G-Control since 12-25 12:00:** `loc-here`, `nav-watch` with `hb` (the beat's number comes back, so a late status
   cannot pass as fresh), `map-create`, `map-create-status`, `map-create-stop`, `record-start --purpose map|test`. ⬜ A real
   recording with a purpose. ⬜ `rover-map-job.service` (continue after a power cut) not enabled. ⬜ zones, test drive, accept.
@@ -568,11 +568,12 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   - `nav-start` takes `{plan_id, stop_seq}` on stdin and refuses `stale_start` / `plan_changed`. So a
     Stop that overtakes an older Start always wins.
   - `plan_id` is unique per load.
-  - **12-25, ⬜ offline tested, NOT installed:** `nav-start` also takes `epoch` and `sha256` from the position line the operator
+  - **✅ Installed 12-25 12:16:** `nav-start` also takes `epoch` and `sha256` from the position line the operator
     saw. Position lost, jumped or restarted since → `position_changed`; another map image → `map_changed`; both answer with
     the current values. Not sent = not checked.
-  - **`loc` and `position` agree (12-25, ⬜ NOT installed; Codex review 2):** in `rover-map live` the newer position decides the
-    phase on the same map image; without a position, or on another image, `loc` is never `valid`. Words from before a reboot
+  - **`loc` and `position` agree (✅ installed 12-25; Codex review 2):** in `rover-map live` the newer position decides the
+    phase on the same map image; without a position, or on another image, `loc` is never `valid`. The first 2-3 s of a stream say `lost`,
+    `not_synchronised` until wheel poses arrive. Words from before a reboot
     are not used. `loc_job.py` no longer accepts a position without a map identity.
 - **Keep-alive:** a `nav-status` poll ≤ 1 s, or one `nav-watch` session, one line per heartbeat. 5 s
   without one ⇒ `holding link_lost`.
