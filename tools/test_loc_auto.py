@@ -13,12 +13,14 @@ class W:
     def __init__(self, maps='A', fits='A', first=20):
         self.maps, self.fits, self.first = maps, fits, first
         self.it, self.h, self.run, self.t, self.starts, self.stops, self.refuse = {}, None, None, 0, [], 0, None
-        self.die, self.state = False, None
+        self.die, self.state, self.at, self.seeds = False, None, (None, None, None), []
 
     def candidates(self): return [M[n] for n in self.maps]
     def intent(self): return self.it
     def hold(self, now): return self.h
     def busy(self): return None
+    def place(self): return self.at
+    def guess(self): return 'G'
 
     def status(self):
         if self.run is None:
@@ -28,7 +30,8 @@ class W:
         s = self.state or ('valid' if self.run in self.fits and self.t - self.t0 >= self.first else 'finding')
         return dict(running=True, map=self.run, state=s, reason='x')
 
-    def start(self, m, gen):
+    def start(self, m, gen, seed=None):
+        self.seeds.append(seed)
         if self.refuse:
             return dict(ok=False, reason=self.refuse)
         self.run, self.t0 = m[0], self.t
@@ -102,6 +105,44 @@ def test_clocks_apart_is_waited_for_and_named():
     w = W(); a = A.Auto(w)
     go(a, w, 200, ['clock']); assert a.line['waiting_for'] == ['clock'] and not w.starts
     assert go(a, w, 40)[-1] == ('valid', 'A')
+
+
+def test_last_place_is_tried_first_without_comparing():
+    w = W('ABC', 'C', first=5); a = A.Auto(w); w.at = (('C', 'sha_C'), 'last_place', [1, 2, 3])
+    assert go(a, w, 20) == [('searching', 'C'), ('valid', 'C')] and w.starts == ['C'] and w.seeds == [[1, 2, 3]]
+    assert a.line['start_from'] == 'last_place' and a.line['guess'] is None
+    w.at = (('C', 'other image'), 'last_place', [1, 2, 3]); w = W('A'); a = A.Auto(w); w.at = (('A', 'old'), 'last_place', [1, 2, 3])
+    go(a, w, 30); assert w.seeds == [None]
+
+
+def test_wrong_last_place_falls_back_to_the_normal_search():
+    w = W('AB', 'B'); a = A.Auto(w); w.at = (('A', 'sha_A'), 'last_place', [1, 2, 3])
+    assert go(a, w, 400)[-1] == ('valid', 'B') and w.starts == ['A', 'A', 'B'] and w.seeds == [[1, 2, 3], None, None]
+    w = W(fits=''); a = A.Auto(w); w.at = (('A', 'sha_A'), 'last_place', [1, 2, 3])
+    assert go(a, w, 300)[-1] == ('no_map_match', 'A') and w.starts == ['A']       # one map: keeps running, the camera may still match
+
+
+def test_last_place_after_a_pause_and_a_crash():
+    w = W(); a = A.Auto(w); go(a, w, 40)
+    w.at = (('A', 'sha_A'), 'last_place', [4, 5, 6])
+    w.h = 'building'; go(a, w, 5); w.h = None; go(a, w, 40)
+    w.die = True; go(a, w, 1); w.die = False; go(a, w, 40)
+    assert w.seeds == [None, [4, 5, 6], [4, 5, 6]] and a.line['phase'] == 'valid'
+
+
+def test_operator_says_where():
+    w = W('AB', 'B', first=5); a = A.Auto(w); go(a, w, 3)
+    w.run, w.it, w.at = None, {'mode': 'auto', 'gen': 7, 'here': {}}, (('B', None), 'operator', [1, 1, 0])
+    assert go(a, w, 20)[-1] == ('valid', 'B') and w.starts[-1] == 'B' and w.seeds[-1] == [1, 1, 0] and a.line['start_from'] == 'operator'
+
+
+def test_carried_by_the_wheels_only_within_one_session():
+    p = {'pose': [1.0, 2.0, 1.5708], 'odom': [0.5, 0.0, 0.0], 'boot': 'b', 'gid': 'g'}
+    x, y, a = A.carried(p, 'b', 'g', (1.5, 0.0, 0.1))
+    assert abs(x - 1) < 1e-4 and abs(y - 3) < 1e-4 and abs(a - 1.6708) < 1e-4
+    for boot, gid, od in (('c', 'g', (0, 0, 0)), ('b', 'h', (0, 0, 0)), ('b', None, (0, 0, 0)), ('b', 'g', None), ('b', 'g', (float('nan'), 0, 0))):
+        assert A.carried(p, boot, gid, od) is None
+    assert A.carried(None, 'b', 'g', (0, 0, 0)) is None and A.carried({**p, 'gid': None}, 'b', None, (0, 0, 0)) is None
 
 
 def test_lost_and_back():

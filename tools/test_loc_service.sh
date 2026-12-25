@@ -6,9 +6,9 @@ export ROS_DOMAIN_ID=43 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_LOG_DIR=$T/l
 set +u; source /opt/ros/jazzy/setup.bash; source $R/ros2_ws/install/setup.bash; set -u
 export HOME=$T LOC_DIR=$T/loc LOC_WS=$T/ws NAV_SPOOL=$T/spool LOC_RTABMAP=$T/fake_rtab
 B=$T/ws/install/rover_nav_manager/lib/rover_nav_manager; mkdir -p $T/spool $T/rover_data/{maps,field} $B $T/map_export/A
-printf '#!/bin/bash\nexec 9>&-; exec sleep 300\n' > $T/fake_rtab
+printf '#!/bin/bash\nexec 9>&-; echo "$@" > %s/args; exec sleep 300\n' $T > $T/fake_rtab
 echo png > $T/map_export/A/A.png; S=$(sha256sum < $T/map_export/A/A.png | cut -d' ' -f1); echo finding > $T/state
-printf '#!/bin/bash\nwhile :; do echo "{\\"position\\":{\\"state\\":\\"$(cat %s/state)\\",\\"reason\\":null,\\"map\\":\\"A\\",\\"reference_id\\":\\"%s\\"}}" > %s/spool/s.tmp; mv %s/spool/s.tmp %s/spool/status.json; sleep 0.5; done\n' $T $S $T $T $T > $B/nav_manager
+printf '#!/bin/bash\nwhile :; do echo "{\\"position\\":{\\"state\\":\\"$(cat %s/state)\\",\\"reason\\":null,\\"map\\":\\"A\\",\\"reference_id\\":\\"%s\\",\\"x\\":1.0,\\"y\\":2.0,\\"yaw\\":0.5,\\"odom\\":[0,0,0]}}" > %s/spool/s.tmp; mv %s/spool/s.tmp %s/spool/status.json; sleep 0.5; done\n' $T $S $T $T $T > $B/nav_manager
 chmod +x $T/fake_rtab $B/nav_manager
 python3 - "$T" "$S" <<'P'
 import json,os,sqlite3,sys
@@ -46,4 +46,13 @@ pkill -9 -f "^/bin/bash $B/nav_manager"; want 15 '"running":true.*"phase":"valid
 kill $P2; wait $P2 2>/dev/null; python3 $H/loc_auto.py >$T/auto.log 2>&1 & P2=$!
 sleep 5; want 6 '"phase":"valid".*"auto":true' 'watcher restarted, position kept'
 python3 $H/loc_job.py stop >/dev/null; sleep 4; want 4 '"running":false.*"reason":"operator_stop".*"phase":"not_running"' 'stays off after the operator stop'
+python3 $H/loc_job.py here A 3 4 0.25 >/dev/null; want 15 '"phase":"valid".*"start_from":"operator"' 'starts again where the operator says'
+grep -q 'initial_pose:=3.000 4.000 0 0 0 0.2500' $T/args && echo 'ok   from that position' || { echo "FAIL args: $(cat $T/args)"; F=1; }
+sleep 2; python3 $H/loc_job.py hold building >/dev/null; want 6 '"reason":"building"' 'paused for a build'
+python3 $H/loc_job.py release >/dev/null; want 15 '"phase":"valid".*"start_from":"last_place"' 'back from the last place'
+grep -q 'initial_pose:=1.000 2.000 0 0 0 0.5000' $T/args && echo 'ok   the remembered one' || { echo "FAIL args: $(cat $T/args)"; F=1; }
+kill $P2; wait $P2 2>/dev/null; python3 $H/loc_job.py stop >/dev/null; rm $T/loc/intent.json; echo finding > $T/state
+sed -i 's/"boot": "[^"]*"/"boot": "before"/' $T/loc/place.json; python3 $H/loc_auto.py >$T/auto.log 2>&1 & P2=$!
+want 15 '"phase":"searching".*"guess":{"map":"A","x":1.0,"y":2.0,"yaw":0.5},"start_from":null' 'after a power-off: only a guess'
+grep -q initial_pose $T/args && { echo 'FAIL the guess was used'; F=1; } || echo 'ok   not used without the operator'
 exit $F

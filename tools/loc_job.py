@@ -2,6 +2,7 @@
 """rover-map loc-start / loc-stop / loc-status, the ROZ-NAV2 half (called over SSH by codex-work rover_map.py).
 
     loc_job.py start <map> <sha256 of its PNG> <db size> <db mtime> | stop | status       ONE JSON line on stdout
+    loc_job.py here <map> <x> <y> <yaw>              the operator says where the rover stands; the lidar still has to agree
     loc_job.py hold recording|building | release     make room for a recording / build; back by itself afterwards
     loc_job.py auto-start <map ...> <gen> | auto-stop <gen>      only for loc_auto.py: refused if the operator
                                                                  decided something else meanwhile
@@ -15,6 +16,7 @@ Job files: LOC_DIR/job.json (pids + kernel start times, so a reused pid is never
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -35,7 +37,7 @@ JOB = DIR + '/job.json'
 INTENT, HOLD, AUTO = DIR + '/intent.json', DIR + '/hold.json', DIR + '/auto.json'
 HOLD_S = 60.0                      # a hold ends by itself: the recorder / build must be running by then
 AUTO_FRESH_S = 45.0                # loc_auto writes every second, but a start or stop can take it this long
-LOC_KEYS = ('phase', 'waiting_for', 'trying', 'sha256', 'fits', 'auto')
+LOC_KEYS = ('phase', 'waiting_for', 'trying', 'sha256', 'fits', 'auto', 'guess', 'start_from')
 
 
 def say(code, **kw):
@@ -174,12 +176,12 @@ def status():
         if a['phase'] in ('valid', 'estimated', 'lost'):
             a['phase'] = phase_of(r) if phase_of(r) not in ('searching', 'not_running') else 'lost'
         why = r['reason'] if a['phase'] in ('valid', 'estimated', 'lost') else a['reason']
-        extra = {k: a[k] for k in LOC_KEYS}
+        extra = {k: a.get(k) for k in LOC_KEYS}
         name = a['map']
     else:
         p, why = phase_of(r), r['reason']
         extra = {'phase': p, 'waiting_for': [], 'trying': r['map'] if p == 'searching' else None,
-                 'sha256': None, 'fits': [], 'auto': False}
+                 'sha256': None, 'fits': [], 'auto': False, 'guess': None, 'start_from': None}
         name = r['map'] if p in ('valid', 'estimated', 'lost') else None
         extra['sha256'] = j['sha256'] if name else None
     settled = extra['phase'] in ('valid', 'estimated', 'lost')
@@ -187,7 +189,7 @@ def status():
             'map': name, 'started_utc': j and j['started_utc'], 'state': r['state'] if settled else None, 'reason': why, **extra}
 
 
-def start(name, sha, db_size, db_mtime):
+def start(name, sha, db_size, db_mtime, seed=None):
     why = busy()
     if why:
         say(1, ok=False, error='refused', reason={'recording': 'recording_running', 'building': 'build_running'}[why])
@@ -227,7 +229,10 @@ def start(name, sha, db_size, db_mtime):
                     '-p', 'use_sim_time:=' + SIM, '-p', 'publish_tf:=true', '-p', f'database_path:={DIR}/{name}.db',
                     '-r', 'rgb/image:=/camera/color/image_raw', '-r', 'depth/image:=/camera/depth/image_raw',
                     '-r', 'rgb/camera_info:=/camera/color/camera_info', '-r', 'scan:=/scan_lidar',
-                    '-r', 'map:=/rtabmap/map'],
+                    '-r', 'map:=/rtabmap/map',
+                    # Where to look first. Only a hint: RTAB-Map still needs its own match (replayed 12-25 without a
+                    # usable picture: right hint 25/25 by lidar, wrong hint 0/27).
+                    *(['-p', 'initial_pose:={:.3f} {:.3f} 0 0 0 {:.4f}'.format(*seed)] if seed else [])],
         'manager': [WS + '/install/rover_nav_manager/lib/rover_nav_manager/nav_manager', '--ros-args',
                     '-p', 'use_sim_time:=' + SIM, '-p', f'map_name:={name}', '-p', f'map_image:={png}',
                     '-p', f'spool:={SPOOL}', '-p', 'display_only:=true']}
@@ -266,7 +271,7 @@ def main(cmd, *a):
     if cmd == 'auto-start':
         if hold():
             say(1, ok=False, error='refused', reason='busy')
-        start(*a[:4])
+        start(*a[:4], seed=[float(v) for v in a[4].split(',')] if len(a) > 5 else None)
     if cmd == 'release':
         if os.path.exists(HOLD):
             os.remove(HOLD)
@@ -281,6 +286,12 @@ def main(cmd, *a):
             if not isinstance(e, SystemExit) or e.code:            # refused or failed: the operator's old wish stands
                 write(INTENT, before)
             raise
+    if cmd == 'here':                                  # loc_auto starts again from there; what was running ends below
+        xyz = [float(v) for v in a[1:4]]
+        if not all(math.isfinite(v) and abs(v) < 1e4 for v in xyz):
+            say(2, ok=False, error='bad position')
+        i = intent()
+        write(INTENT, {**i, **new, 'mode': 'manual' if i.get('mode') == 'manual' else 'auto', 'here': {'map': a[0], 'pose': xyz}})
     if cmd == 'stop':
         write(INTENT, {**new, 'mode': 'off'})
     if cmd == 'hold':
