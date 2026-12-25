@@ -543,7 +543,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - **Live for G-Control since 12-25 12:00:** `loc-here`, `nav-watch` with `hb` (the beat's number comes back, so a late status
   cannot pass as fresh), `map-create`, `map-create-status`, `map-create-stop`, `record-start --purpose map|test`. ⬜ A real
   recording with a purpose. ✅ 12:30: `rover-map-job.service` (continue after a power cut) enabled, `zones-get/put`, `map-accept`.
-- **Test-drive judging (12-25, `map_job.py test`, ⬜ built and tried on real recordings, NOT installed):** starts by itself
+- **Test-drive judging (12-25, `map_job.py test`, ✅ installed 12-25 13:05, tried on real recordings; ⬜ first drive from G-Control):** starts by itself
   after `record-stop` of a recording made with `--purpose test --map <map>`; by hand `rover-map map-test <bag> <map>`. Stage
   `testing` ≈ the length of the drive + 45 s; the live position pauses meanwhile. It is `map_eval.sh` on `visicp`, so the PASS RULE below
   is unchanged. `ready` = two passed drives, one of them started > 90° turned from the mapping drive.
