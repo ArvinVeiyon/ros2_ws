@@ -587,10 +587,10 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   - **✅ Installed 12-25 12:16:** `nav-start` also takes `epoch` and `sha256` from the position line the operator
     saw. Position lost, jumped or restarted since → `position_changed`; another map image → `map_changed`; both answer with
     the current values.
-  - 🔄 **BUILT 12-25, ⬜ not installed (Codex F2): all four are REQUIRED**, for a first Start, a continue and a re-target: one missing,
+  - ✅ **Installed 12-25 14:27 (Codex F2): all four are REQUIRED**, for a first Start, a continue and a re-target: one missing,
     or stdin empty or late → `guard_missing` with `needs`, nothing moves. A plan belongs to the accepted map version it was loaded on:
     another version since → `map_changed`, load it again. A `plan_id` is used once (`plan_id_used`).
-- **Only what was accepted is driven on (BUILT 12-25, ⬜ not installed; Codex F3; `rover_nav_manager/revision.py`):** `map-accept` stores ONE record,
+- **Only what was accepted is driven on (✅ installed 12-25 14:27; Codex F3; `rover_nav_manager/revision.py`):** `map-accept` stores ONE record,
   `accepted_revision` in `<map>.reloc.json`: sha256 of the map file, picture, yaml (scale, origin) and zones, taken under the
   same lock as `zones-put`. The nav manager compares it with what is loaded, before Start and every second while driving:
   `map_not_accepted`, `map_changed_since_accept`, `zones_changed_since_accept`, `map_not_verified`. ⚠️ Whoever starts the manager for driving
@@ -602,16 +602,18 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
     phase on the same map image; without a position, or on another image, `loc` is never `valid`. The first 2-3 s of a stream say `lost`,
     `not_synchronised` until wheel poses arrive. Words from before a reboot
     are not used. `loc_job.py` no longer accepts a position without a map identity.
-- **Keep-alive:** one `nav-watch` session, one line per heartbeat (a `nav-status` poll ≤ 1 s too, until the version below is installed). 5 s
+- **Keep-alive:** one `nav-watch` session, one line per heartbeat. 5 s
   without one ⇒ `holding link_lost`. Beat `<hb>:<ack>` (✅ 12-25 12:30): renews only if `ack` is an answer of this
-  connection that left less than 3 s ago, so a beat held up on the link cannot keep the rover driving. 🔄 **BUILT 12-25, ⬜ not
-  installed (Codex F1; G-Control has changed over):** `nav-status`, beats without a colon and beat numbers that do not count up renew nothing; Start no longer
+  connection that left less than 3 s ago, so a beat held up on the link cannot keep the rover driving. ✅ **Installed 12-25
+  14:27 (Codex F1; G-Control has changed over):** `nav-status`, beats without a colon and beat numbers that do not count up renew nothing; Start no longer
   renews it either: without a proven link in the last 5 s it is refused (`no_link`). The lease counts from when
   the proved answer LEFT the rover (`keepalive` holds that CLOCK_MONOTONIC time), so link dead → hold is 5 s at most (1.5 m at
   0.30 m/s), also after a frozen manager wakes up; the collision reflex and the RC work all that time. ⚠️ Known: two G-Controls at
   once share one lease, and a client that acknowledges answers it never got would be believed.
 - ⚠️ **Known (12-25, also before the new gate, 24 of 24 tries offline):** a new goal + Start within ~3 s of a Start ends in `goal_not_settled`: no motion,
   Start again. ⬜ Safe, but a nuisance when re-targeting quickly.
+- 🔑 **After `colcon build rover_nav_manager` on ROZ-NAV2 the running manager is still the old one:** restarting `rover-loc-auto` alone adopts it.
+  `loc_job.py stop` counts as the operator's stop (`operator_stop`); set the wish back to `auto`, or power-cycle. Check the start time of `nav_manager`.
 - **Speed cap:** 0.30 m/s, through Nav2's speed limit.
 
 **Guaranteed stops live in `autonav_mode` (C6), downstream of Nav2, not here:**
