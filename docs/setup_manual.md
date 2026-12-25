@@ -631,6 +631,15 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - `test/offline/nogo_test.py [map dir]`: the REAL Nav2 on a real map with its zones, and a simulated drive; ~1 min.
 - `test/offline/integ_test.sh`: real Nav2 on house_map_v4 + `fake_px4.py`. All of them exit non-zero on failure.
 - ⚠️ Not covered offline: the wheels themselves. That is the stop test above.
+- ✅ **Stop test part A, DISARMED on the stand, 12-25 13:47** (`tools/autonav_stop_disarmed.py`, the real `autonav_mode` and FC): speed
+  output to zero after: permit stops 0.29 s · permit withdrawn 0.00 s · sender frozen 0.25 s · `/cmd_vel` stops 0.45 s (3 × each) ·
+  bridge ends (position lost, eph 14 m) 0.55 s. It says nothing about the wheels: part B (armed: RC → Manual, Hold, disarm,
+  kill ch12) is still to do.
+- 🔴 **Found on the way: `/odom` did not reach other programs on the companion** (0 messages over shared memory, 232 in 5 s over UDP), so
+  `rover_ekf_bridge` got nothing and AutoNav would have been refused. Cause: `RemoveIPC=yes` (systemd-logind default) and no linger for
+  `roz`: when the last login ends (10:09:52 and 10:18:21 that day; every G-Control command is a login), logind deletes `/dev/shm/fastrtps_*`
+  of the running services. Seen as `(deleted)` in `/proc/<pid>/maps`. Fix: `sudo loginctl enable-linger roz`, then restart the
+  services (ROZ-NAV2 has linger already). ⬜ needs the operator's go. Until then: `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` for a program that must hear them.
 - `test/offline/cli_test.sh`: through `rover-map`. ⚠️ It writes then deletes `house_map_v4` places and
   missions on ROZ-NAV2.
 
