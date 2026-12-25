@@ -567,8 +567,8 @@ Safety tests gate capability tests. **Pass criteria, not opinions.**
 > `DO_SET_MODE 4/11` → nav_state 23 and holds; armed → refused, as is every other mode.
 >
 > ⇒ **S1 is not a pending test. It is a passed test with a precondition that must be restored
-> before any AutoNav run: start `rover-ekf-bridge` (on the FLOOR only — the limit-cycle hazard is
-> wheels-UP), confirm `v_xy_valid`, then arm.**
+> before any AutoNav run: the bridge must send (on the FLOOR only — the limit-cycle hazard is
+> wheels-UP), `v_xy_valid` true, then arm.** Since 2026-12-26 it starts at boot and sends after the floor confirmation in G-Control (setup_manual C10.3).
 
 ```
 S1 kill ─▶ S2 sensor loss ─▶ T1 speed ─▶ T2 straight goal

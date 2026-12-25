@@ -546,7 +546,7 @@ what we must WRITE (L2-L5, which does not exist off the shelf).
 | Component | Status |
 |---|---|
 | `rover_odometry`: ERPM -> `/odom` + TF | ✅ (scale fixed 2026-08-01) |
-| `rover_ekf_bridge`: `/odom` -> EKF2 EV velocity | ✅ |
+| `rover_ekf_bridge`: `/odom` -> EKF2 EV velocity | ✅ (since 12-26 from boot, after the floor confirmation) |
 | `depthimage_to_laserscan`: depth -> `/scan` | ✅ (but see 2.1 — wasteful) |
 | `autonav_mode`: `/cmd_vel` -> PX4 rover setpoints | ✅ |
 | Arm workflow, kill switch, watchdogs | ✅ (kill untested in AutoNav) |

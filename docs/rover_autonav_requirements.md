@@ -415,7 +415,8 @@ Each layer lands as its own commit(s) on `main`; tag `v1.2.0` when L7 passes.
   enabled and verified active. `Restart=always` also covers the recurring px4_ros2 4 s "no request from
   FMU" watchdog abort. **`rover-ekf-bridge` is installed but deliberately left `disabled`** — enabling
   it would recreate the limit cycle unattended on a rover that powers up on stands. Start it by hand on
-  the floor; AutoNav cannot arm without it.
+  the floor; AutoNav cannot arm without it. **Replaced 2026-12-26:** enabled at boot, silent until the operator confirms the floor in
+  G-Control for a loaded goal (setup_manual C10.3).
 
   *L2 remains open* and is now a genuinely valid test for the first time: rover on the floor, restart
   the bridge, drive 0.2 m/s and confirm 0.4 m/s produces roughly double the wheel speed — the check the
