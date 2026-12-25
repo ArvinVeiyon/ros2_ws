@@ -1,6 +1,10 @@
 # ros2_ws
 
-ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collision-stop tuning.
+ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collision-stop tuning, and for the rover Terra's own driving
+(AutoNav with Nav2 on a saved map).
+
+Terra has **two Raspberry Pi 5s, and both use this one repository**: the companion **Vind-Roz** and **ROZ-NAV2**. There is no separate Nav2 repository.
+Which program runs on which computer: see [Services](#services-read-from-both-pis-2026-12-26).
 
 ## Environment
 - OS target: Ubuntu 24.04
@@ -10,7 +14,7 @@ ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collis
   - build artifacts: `build/`
   - install space: `install/`
   - logs: `log/`
-- Local helper script: `fake_vo.py`
+- Local helper script: `fake_vo.py` (no longer in this repository)
 
 ## Branching and releases
 - Working branch: `main` (there is no `main_dev` any more)
@@ -31,6 +35,8 @@ ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collis
 - Rover driving (Terra):
   - `rover_odometry`, `rover_ekf_bridge`, `autonav_mode`: run on the companion
   - `rover_nav2` (Nav2 settings, launch files), `rover_nav_manager` (goals, Start, safety checks): run on ROZ-NAV2
+  - `ldlidar_stl_ros2` (D500 lidar driver), `OrbbecSDK_ROS2` (Gemini driver; not in git, installed separately): run on ROZ-NAV2
+  - `ground_hazard` (steps, holes, slopes from the Gemini), `rover_preview`, `rover_preview_layers`, `rover_preview_msgs` (route preview): not running as a service
 - Python service/control packages:
   - `rc_control`
   - `tfmini_sensor`
@@ -40,6 +46,21 @@ ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collis
   - `arm_drone`
 
 ## Main Runtime Nodes
+Running on Terra (seen on both Pis, 2026-12-26):
+
+| Computer | Package | Node |
+|---|---|---|
+| Vind-Roz | `autonav_mode` | `autonav_mode` |
+| Vind-Roz | `rover_ekf_bridge` | `rover_ekf_bridge` |
+| Vind-Roz | `rover_odometry` | `wheel_odometry_node` |
+| Vind-Roz | `rc_control` | `rc_control_node` |
+| Vind-Roz | `vision_streaming` | `vision_streaming_node` (FPV camera) |
+| ROZ-NAV2 | `rover_nav_manager` | `nav_manager` |
+| ROZ-NAV2 | `ldlidar_stl_ros2` | `ldlidar_stl_ros2_node` |
+| ROZ-NAV2 | `OrbbecSDK_ROS2` | Gemini driver, in a `component_container` |
+| ROZ-NAV2 | standard ROS packages | `depthimage_to_laserscan`, `pointcloud_to_laserscan`, RTAB-Map, the Nav2 servers |
+
+Other programs in the packages (drone, older modes, tools):
 - `rc_control`:
   - `rc_control_node`
   - `channel_calibrator`
