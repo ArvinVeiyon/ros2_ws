@@ -79,13 +79,9 @@ def test_whole_job(tmp_path):
     assert h.c('start', 'b1', 'm')['reason'] == 'map_exists' and h.c('stages')['m'] == 'needs_zones'
     # the later stages follow the files
     json.dump({'map_sha256': 'other', 'zones': []}, open(d + 'nogo.json', 'w')); assert h.c('status')['stage'] == 'needs_zones'
-    json.dump({'map_sha256': r['sha256'], 'zones': []}, open(d + 'nogo.json', 'w')); assert h.c('status')['stage'] == 'needs_test_drive'
-    run = lambda b, n, yaw: {'test_bag': b, 'accepted': n, 'total': 100, 'start_yaw_diff_deg': yaw}      # noqa: E731
-    put = lambda acc, *runs: json.dump({'runs': runs, 'operator_accepted_utc': acc}, open(h.maps + '/m.reloc.json', 'w'))  # noqa: E731
-    for runs, want in (([run('t1', 99, 5), run('t2', 99, 20)], 'needs_test_drive'), ([run('t1', 99, 5), run('b1', 99, 170)], 'needs_test_drive'),
-                       ([run('t1', 99, 5), run('t2', 79, 170)], 'needs_test_drive'), ([run('t1', 99, 5), run('t2', 80, -170)], 'ready')):
-        put(None, *runs); assert h.c('status')['stage'] == want
-    put('x', *runs); assert h.c('status')['stage'] == 'accepted'
+    json.dump({'map_sha256': r['sha256'], 'zones': []}, open(d + 'nogo.json', 'w')); assert h.c('status')['stage'] == 'ready'
+    assert (h.c('status')['warning'], h.c('status')['test_needs']) == ('not_tested', None)
+    json.dump({'runs': [], 'operator_accepted_utc': 'x'}, open(h.maps + '/m.reloc.json', 'w')); assert h.c('status')['stage'] == 'accepted'
 
 
 @pytest.mark.parametrize('build,why', [('dies', 'build_died'), ('empty', 'map_empty')])

@@ -1,4 +1,5 @@
 """map_job.py test: judging a test drive, with a stand-in for the replay (map_eval.sh). ~15 s."""
+import hashlib
 import json
 import math
 import os
@@ -16,7 +17,7 @@ class D(H):
         super().__init__(d)
         self.exe('eval', 'mkdir -p "$6/reloc_visicp"; [ -e "$HOME/slow" ] && { touch "$6/reloc_visicp/map.db"; echo x > "$HOME/on"; sleep 60; }\n'
                  '[ -e "$HOME/dies" ] && exit 1\nb=$(basename "$2"); cp "$HOME/res/$b.json" "$6/summary.json";\n'
-                 'for f in info info_pose info_odom; do cp "$HOME/res/$b.$f" "$6/reloc_visicp/$f.csv"; done\necho "abc  $1" > "$6/inputs.sha256"')
+                 'for f in info info_pose info_odom; do cp "$HOME/res/$b.$f" "$6/reloc_visicp/$f.csv"; done\nsha256sum "$1" > "$6/inputs.sha256"')
         os.makedirs(self.h + '/res')
         self.c('start', 'b1', 'm')
         r = self.until(lambda r: not r['running'])
@@ -57,15 +58,13 @@ def d(tmp_path): return D(tmp_path)
 
 
 def test_two_good_drives_make_it_ready(d):
-    assert d.c('status')['test_needs'] == 'drives'
     r, x = d.judge('t1', start=(1., 2., 0.1))                    # the mapping drive began at -0.5, 0, facing 0
-    assert (x['passed'], x['reason'], x['counts'], r['stage'], r['test_needs']) == (True, None, True, 'needs_test_drive', 'drives')
+    assert (x['passed'], x['reason'], x['counts'], r['stage'], r['warning']) == (True, None, True, 'ready', None)
     assert (x['start_dist_m'], x['start_yaw_diff_deg']) == (2.5, 5.7)
-    r, x = d.judge('t2', start=(-.5, 1., 0.2)); assert (r['stage'], r['test_needs']) == ('needs_test_drive', 'other_direction')
     r, x = d.judge('t3', start=(-.5, 1., 3.), wrong_first=True)
-    assert (r['stage'], r['test_needs'], x['start_dist_m'], x['start_yaw_diff_deg']) == ('ready', None, 1.0, 171.9), r
+    assert (r['stage'], x['start_dist_m'], x['start_yaw_diff_deg']) == ('ready', 1.0, 171.9), r
     assert d.accept(r['sha256'])['stage'] == 'accepted'
-    q = d.reloc(); assert (q['mode'], q['db_sha256'], q['db_size']) == ('visicp', 'abc', os.path.getsize(d.maps + '/m.db'))
+    q = d.reloc(); assert (q['mode'], q['db_sha256'], q['db_size']) == ('visicp', hashlib.sha256(open(d.maps + '/m.db', 'rb').read()).hexdigest(), os.path.getsize(d.maps + '/m.db'))
     assert d.c('test', 't1', 'm')['reason'] == 'already_judged' and d.c('test', 'b1', 'm')['reason'] == 'own_recording'
     assert d.c('test', 't1', 'x')['reason'] == 'unknown_map' and d.c('test', 'no', 'm')['reason'] == 'no_recording'
 
@@ -78,7 +77,8 @@ def test_two_good_drives_make_it_ready(d):
 def test_reasons(d, kw, why, acc, total, counts):
     r, x = d.judge('t1', **kw)
     assert (x['passed'], x['reason'], x['accepted'], x['total'], x['counts'], r['stage'], r['ok']) == \
-        (False, why, acc, total, counts, 'needs_test_drive', True)
+        (False, why, acc, total, counts, 'ready', True)
+    assert r['warning'] == ('weak_recognition' if counts else 'not_tested')
     if not kw['fixes']:
         assert x['start_dist_m'] is None
 
@@ -87,18 +87,27 @@ def test_exactly_80_of_100_passes(d):
     assert d.judge('t1', after=100, fixes=80)[1]['passed']
 
 
+def test_the_percent_can_be_changed(d):
+    d.judge('t1', after=100, fixes=70); r = d.c('rule'); assert (r['min_percent'], r['default'], r['min'], r['max']) == (80, 80, 50, 100)
+    assert d.c('rule', '70')['min_percent'] == 70; r = d.c('status'); assert (r['tests'][0]['passed'], r['warning'], r['min_percent']) == (True, None, 70)
+    for v in ('49', '101', 'x', '-5', '70.5'):
+        q = d.c('rule', v); assert (q['reason'], q['min_percent']) == ('bad_value', 70)
+    d.c('rule', '71'); assert d.c('status')['tests'][0]['reason'] == 'too_many_lost'
+    open(d.maps + '/.pass_rule.json', 'w').write('broken'); assert d.c('rule')['min_percent'] == 80
+
+
 def test_a_drive_judged_under_the_old_rule_is_read_with_the_new_one(d):
     d.judge('t1'); q = d.reloc(); q['runs'][0].update(accepted=149, total=157, reason='too_many_lost')
     json.dump(q, open(d.maps + '/m.reloc.json', 'w')); x = d.c('status')['tests'][0]; assert (x['passed'], x['reason']) == (True, None)
 
 
-def test_failure_voids_the_yes_and_two_later_passes_heal(d):
+def test_a_failure_only_warns_and_two_later_passes_heal(d):
     d.judge('t1'); r, _ = d.judge('t2', start=(0, 0, 3.)); d.accept(r['sha256'])
     r, _ = d.judge('t3', frames=30, after=30, fixes=30); assert r['stage'] == 'accepted'       # too short says nothing
     assert len(d.reloc()['runs']) == 2
-    r, _ = d.judge('t4', after=100, fixes=50); assert r['stage'] == 'needs_test_drive' and not d.reloc()['operator_accepted_utc']
-    r, _ = d.judge('t5'); assert r['stage'] == 'needs_test_drive'
-    r, _ = d.judge('t6', start=(0, 0, 3.)); assert r['stage'] == 'ready' and [x['test_bag'] for x in d.reloc()['runs']] == ['t5', 't6']
+    r, _ = d.judge('t4', after=100, fixes=50); assert (r['stage'], r['warning']) == ('accepted', 'weak_recognition')
+    r, _ = d.judge('t5'); assert r['warning'] == 'weak_recognition'
+    r, _ = d.judge('t6', start=(0, 0, 3.)); assert (r['stage'], r['warning']) == ('accepted', None) and [x['test_bag'] for x in d.reloc()['runs']] == ['t5', 't6']
     assert [x['bag'] for x in r['tests']] == ['t1', 't2', 't3', 't4', 't5', 't6']
 
 
@@ -109,7 +118,7 @@ def test_another_map_file_starts_anew(d):
 
 def test_a_replay_that_dies_can_be_repeated(d):
     open(d.h + '/dies', 'w').close(); r, x = d.judge('t1')
-    assert (r['ok'], r['stage'], x['reason'], x['counts']) == (True, 'needs_test_drive', 'check_died', False)
+    assert (r['ok'], r['stage'], x['reason'], x['counts']) == (True, 'ready', 'check_died', False)
     os.remove(d.h + '/dies'); assert d.c('test', 't1', 'm')['stage'] == 'testing'
     r = d.until(lambda r: not r['running']); assert [(x['bag'], x['passed']) for x in r['tests']] == [('t1', True)]
 
@@ -137,3 +146,14 @@ def test_power_cut(d):
     j = d.job(); j['test']['boot'] = 'before'; json.dump(j, open(d.maps + '/m.job.json', 'w'))
     os.remove(d.h + '/slow'); d.c('resume'); r = d.c('status')
     assert r['tests'][0]['passed'] and d.job()['test']['attempts'] == 2 and d.job()['state'] == 'done'
+
+
+def test_weak_spots(tmp_path):
+    """2 m straight on, 20 pictures; those between 1 and 2 m are not recognised."""
+    import map_job as M
+    row = lambda f, h, r: open(tmp_path / f, 'w').write('\n'.join([h, *r]) + '\n')                      # noqa: E731
+    row('info.csv', 'stamp,loop_closure_id,proximity_detection_id', [f'{k},{int(k < 10)},0' for k in range(20)])
+    row('info_odom.csv', 'stamp,x,y,yaw', [f'{k},{k * .1 + .01},.5,0' for k in range(20)])
+    row('info_pose.csv', 'stamp,x,y,yaw', [f'{k},{k * .1 + .01},.5,0' for k in range(10)])
+    s, = M.weak_spots(str(tmp_path)); assert (s['x'], s['y'], s['missed'], s['seen']) == (1.46, .5, 10, 10)
+    row('info.csv', 'stamp,loop_closure_id,proximity_detection_id', ['1,0,0']); assert M.weak_spots(str(tmp_path)) == []

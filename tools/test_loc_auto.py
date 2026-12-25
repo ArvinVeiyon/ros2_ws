@@ -197,7 +197,7 @@ def test_candidates_need_everything(tmp_path):
     maps, exp = tmp_path / 'm', tmp_path / 'e'
     maps.mkdir()
     good = {'mode': 'visicp', 'db_size': 3, 'operator_accepted_utc': 'x', 'runs': [{'test_bag': 't', 'accepted': 99, 'total': 100}]}
-    cases = {'ok': good, 'not_yes': {**good, 'operator_accepted_utc': None}, 'weak': {**good, 'runs': [{'test_bag': 't', 'accepted': 9, 'total': 100}]},
+    cases = {'ok': good, 'untested': {**good, 'runs': []}, 'not_yes': {**good, 'operator_accepted_utc': None}, 'weak': {**good, 'runs': [{'test_bag': 't', 'accepted': 9, 'total': 100}]},
              'lost': {**good, 'runs': [{'test_bag': 't', 'accepted': 99, 'total': 100, 'position_jumps': 1}]}, 'own_bag': {**good, 'runs': [{'test_bag': 'own', 'accepted': 99, 'total': 100}]}, 'rebuilt': {**good, 'db_size': 4}}
     (maps / '.gcontrol_maps').write_text('\n'.join([*cases, 'missing']))
     for n, r in cases.items():
@@ -207,7 +207,7 @@ def test_candidates_need_everything(tmp_path):
         (exp / n).mkdir(parents=True)
         st = os.stat(maps / f'{n}.db')
         (exp / n / 'meta.json').write_text(json.dumps({'db_size': 3, 'db_mtime': int(st.st_mtime), 'result': {'sha256': 's'}}))
-    assert [c[0] for c in A.candidates(str(maps), str(exp))] == ['ok']
+    assert [c[0] for c in A.candidates(str(maps), str(exp))] == ['ok', 'untested', 'weak', 'lost', 'own_bag']      # test drives only warn
 
 
 def test_report_dead_future_and_foreign_state(tmp_path, monkeypatch):

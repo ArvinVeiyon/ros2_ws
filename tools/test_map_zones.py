@@ -57,7 +57,7 @@ def test_save_and_read_back(h):
 
 def test_no_glass_must_be_said(h):
     assert h.put()['reason'] == 'no_glass_needed' and h.stage() == 'needs_zones'
-    assert h.put(no_glass=True)['ok'] and h.stage() == 'needs_test_drive' and h.get()['no_glass'] is True
+    assert h.put(no_glass=True)['ok'] and h.stage() == 'ready' and h.get()['no_glass'] is True
 
 
 @pytest.mark.parametrize('poly', [SQ[:2], [[0, 0], [1, 1], [1, 0], [0, 1]], SQ + SQ[:1], [[0, 0], [1, 0], [2, 0]], [[0, 0], [1, 0], [0.5, 0]],
@@ -100,9 +100,10 @@ def test_accept_and_edit_afterwards(h):
     acc = lambda s=None: h.run('map_job', 'accept', 'm', stdin=json.dumps({'sha256': s or h.sha}))      # noqa: E731
     rel = h.maps + '/m.reloc.json'
     assert acc()['reason'] == 'not_ready'
-    h.put(('A', SQ)); r = acc(); assert (r['reason'], r['stage']) == ('not_ready', 'needs_test_drive')
+    h.put(('A', SQ)); assert h.stage() == 'ready'
+    open(h.maps + '/m.db', 'w').write('x'); sha = hashlib.sha256(b'x').hexdigest()
     run = lambda b, y: {'test_bag': b, 'accepted': 99, 'total': 100, 'start_yaw_diff_deg': y}                # noqa: E731
-    json.dump({'mode': 'visicp', 'runs': [run('t1', 3), run('t2', 175)]}, open(rel, 'w')); assert h.stage() == 'ready'
+    json.dump({'mode': 'visicp', 'db_sha256': sha, 'runs': [run('t1', 3), run('t2', 175)]}, open(rel, 'w')); assert h.stage() == 'ready'
     assert acc('0' * 64)['reason'] == 'sha_mismatch' and h.run('map_job', 'accept', 'm', stdin='x')['ok'] is False and h.stage() == 'ready'
     assert acc()['stage'] == 'accepted' and acc()['stage'] == 'accepted'
     assert not h.put(('A', SQ))['changed'] and h.stage() == 'accepted'            # saved again unchanged

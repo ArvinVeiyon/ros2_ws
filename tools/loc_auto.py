@@ -5,7 +5,7 @@ Waits for camera + lidar + wheels and for both Pis to agree on the time, finds w
 in one word (`phase`) what is going on. Display only: loc_job.py starts the manager with display_only, which
 can never drive. Contract: ~/pxlabs_docs/codex/outbox/2026-12-25_reply_autostart_contract_and_review.md
 
-  candidates   accepted by the operator, passed the position test, db unchanged since, image exported from it
+  candidates   accepted by the operator (test drives only warn, Vinoth 12-25), db unchanged since, image exported from it
   one          it keeps running; no match for TRY_S => 'no_map_match', still trying
   several      each is tried, last used first; one fits => it runs; two or more => 'choose_map', never a guess
   operator     loc-start <map> = only that map; loc-stop = off. Both hold until the next boot.
@@ -35,7 +35,6 @@ SENSORS = ('camera', 'lidar', 'wheels')
 CLOCK_S = 1.0            # wheel data is stamped by the companion: further apart than this, nothing can be matched
 WAIT = {'recording_running': 'recording', 'build_running': 'building', 'rtabmap_running': 'map_tool_running',
         'nav_manager_running': 'navigation_running', 'busy': 'busy'}      # refusals that pass by themselves
-MIN_RATIO, MIN_FRAMES = 0.80, 100        # the operator's pass rule (12-25), as in map_job.py why() and rover_map.py
 
 
 def load(path):
@@ -54,13 +53,9 @@ def candidates(maps=None, export=None):
         return found
     for n in names:
         r, meta = load(f'{maps}/{n}.reloc.json') or {}, load(f'{export}/{n}/meta.json') or {}
-        built = (load(f'{maps}/{n}.source.json') or {}).get('bag')
-        runs = [x for x in r.get('runs') or [] if x.get('test_bag') != built]
         try:
             st = os.stat(f'{maps}/{n}.db')
             ok = r.get('operator_accepted_utc') and r.get('mode') == 'visicp' and r.get('db_size') == st.st_size \
-                and runs and all((x.get('total') or 0) >= MIN_FRAMES and x['accepted'] / x['total'] >= MIN_RATIO
-                                 and not x.get('position_jumps') for x in runs) \
                 and (meta['db_size'], meta['db_mtime']) == (st.st_size, int(st.st_mtime))
             if ok:
                 found.append((n, meta['result']['sha256'], st.st_size, int(st.st_mtime)))

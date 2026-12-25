@@ -5,15 +5,17 @@
     map_job.py accept <map> < {"sha256"}      the operator's yes: only for a map that is `ready`
     map_job.py resume       at boot (user service rover-map-job): continue a job that a power cut interrupted
     map_job.py test <bag> <map>      judge a test drive on a finished map (starts by itself after record-stop --purpose test)
+    map_job.py rule [<percent>]      show or set how much a test drive must recognise (50-100)
     map_job.py run|judge <map>       the workers themselves, detached; not for hand use
 
 Contract: ~/pxlabs_docs/codex/outbox/2026-12-25_map_create_contract{,_final}.md
 Job file: MAPS/<map>.job.json. The worker holds MAPS/.build.pid, so a recording, another build, map-get and nav-start are
 refused and the live position pauses, exactly as for build-start. The map appears as MAPS/<map>.db only when complete.
 The recording is never changed.
-Test drives (MAPS/<map>.reloc.json, also read by loc_auto.py and `rover-map list`): `runs` = the drives that count, ALL of
-them must pass. A drive that says nothing about the map (too short) goes to `other`. After a real failure the operator's yes
-is void, and the failure moves to `older` once two later drives have passed.
+One mapping drive, zones, the operator's yes: that is all (Vinoth 12-25). Test drives are OPTIONAL and only warn (`warning`,
+`weak_spots`); while driving, rover_nav_manager stops by itself when the position is lost.
+MAPS/<map>.reloc.json: the yes, and `runs` = the drives that count. One that says nothing about the map (too short) goes to
+`other`; a failure moves to `older` once two later drives have passed.
  Image in EXPORT/<map>/: <map>.png (cleaned; its sha256 never changes again),
 <map>_raw.png (before cleaning), <map>.yaml, meta.json (as map-get writes it).
 """
@@ -45,8 +47,9 @@ MIN_BAG_S = 20.0
 TEST_EXTRA_S = 60                               # judging = the drive itself + start, drain, scoring
 ATTEMPTS = 3                                    # a job that takes the computer down each time must end
 RESUME_S = 300.0                                # after a boot: the service has started by then
-MIN_RATIO, MIN_FRAMES = 0.80, 100               # the operator's pass rule (eased 12-25), as in rover_map.py and loc_auto.py;
-                                                # and the live rules (localisation.py) never lost the position on the way
+MIN_PERCENT, MIN_FRAMES = 80, 100               # the operator's pass rule (eased 12-25), and the live rules (localisation.py)
+                                                # never lost the position on the way. Percent: set in G-Control (`rule`)
+RULE, PERCENT = MAPS + '/.pass_rule.json', (50, 100)
 NAME = re.compile(r'^[A-Za-z0-9_-]{1,80}$')
 
 
@@ -118,11 +121,9 @@ def testing(t):
     return bool(t) and t['state'] == 'running' and (alive(t) or t.get('boot') != J.boot() and uptime() < RESUME_S)
 
 
-def missing(good):
-    """What the operator still has to drive: 'drives', 'other_direction' or None."""
-    if len(good) < 2:
-        return 'drives'
-    return None if any(abs(x['start_yaw_diff_deg'] or 0) > 90 for x in good) else 'other_direction'
+def min_percent():
+    p = J.read(RULE).get('min_percent')
+    return p if type(p) is int and PERCENT[0] <= p <= PERCENT[1] else MIN_PERCENT
 
 
 def why(x):
@@ -132,7 +133,7 @@ def why(x):
         return x['reason']
     if n < MIN_FRAMES:
         return 'too_few_frames'
-    return 'too_many_lost' if ok / n < MIN_RATIO else 'position_lost' if x.get('position_jumps') else None
+    return 'too_many_lost' if 100 * ok < min_percent() * n else 'position_lost' if x.get('position_jumps') else None
 
 
 def tests(name, j):
@@ -154,6 +155,16 @@ def tests(name, j):
     return out, r.get('operator_accepted_utc') if r.get('accepted_zones', zones_id(name)) == zones_id(name) else None
 
 
+def warn(name, t, built):
+    """What the operator should know before the yes. Never blocks."""
+    t = [x for x in t if x['counts']]
+    if not built or all(x['passed'] for x in t):
+        return {'warning': 'not_tested' if built and not t else None, 'weak_spots': []}
+    bad = {x['bag'] for x in t if not x['passed']}
+    spots = [s for x in J.read(f'{MAPS}/{name}.reloc.json')['runs'] if x['test_bag'] in bad for s in x.get('weak_spots') or []]
+    return {'warning': 'weak_recognition', 'weak_spots': spots}
+
+
 def stage(name, j):
     """(stage, reason) from the files, so it is right after a restart or an edit."""
     s = j['state']
@@ -169,11 +180,7 @@ def stage(name, j):
         return 'testing', None
     if not zones_ok(name, j['sha256']):
         return 'needs_zones', None
-    t, accepted = tests(name, j)
-    t = [x for x in t if x['counts']]
-    if not all(x['passed'] for x in t) or missing(t):
-        return 'needs_test_drive', None
-    return ('accepted' if accepted else 'ready'), None
+    return ('accepted' if tests(name, j)[1] else 'ready'), None
 
 
 def status(name=None):
@@ -181,7 +188,7 @@ def status(name=None):
     j = J.read(jf(name)) if name else {}
     if not j:
         return dict(ok=True, running=False, map=name, bag=None, started_utc=None, stage=None, reason=None, progress=None,
-                    eta_s=None, sha256=None, cleaned=None, tests=[], test_needs=None)
+                    eta_s=None, sha256=None, cleaned=None, tests=[], test_needs=None, min_percent=min_percent(), warning=None, weak_spots=[])
     st, why = stage(name, j)
     run = st in ('building', 'cleaning', 'exporting', 'testing')
     prog = eta = None
@@ -198,7 +205,7 @@ def status(name=None):
     t = tests(name, j)[0]
     return dict(ok=st != 'failed', running=run, map=name, bag=j['bag'], started_utc=j['started_utc'], stage=st, reason=why,
                 progress=prog, eta_s=eta, sha256=j.get('sha256'), cleaned=j.get('cleaned'), tests=t,
-                test_needs=missing([x for x in t if x['counts'] and x['passed']]) if j['state'] == 'done' else None)
+                test_needs=None, min_percent=min_percent(), **warn(name, t, j['state'] == 'done'))
 
 
 # ---- the worker ---------------------------------------------------------------------------------------------------
@@ -382,7 +389,8 @@ class Judge(Worker):
         if rc != 0 or not r.get('frames'):
             raise Fail('check_died')
         x = {'test_bag': self.bag, **verdict(r), 'first_fix_s': r['first_fix_s'], 'longest_gap_s': r['gap_after_first_s'],
-             'position_jumps': len(r.get('lost_at_s') or []), 'checked_utc': utc(), **self.where()}
+             'position_jumps': len(r.get('lost_at_s') or []), 'checked_utc': utc(), **self.where(),
+             'weak_spots': weak_spots(self.out + '/reloc_visicp')}
         self.store(x, open(self.out + '/inputs.sha256').readline().split()[0], os.path.getsize(db))
         return dict(state='done')
 
@@ -413,8 +421,6 @@ class Judge(Worker):
             r[k] = [o for o in r.get(k) or [] if o.get('test_bag') != self.bag]
         x['reason'] = why(x)
         r['other' if x['reason'] == 'too_few_frames' else 'runs'].append(x)
-        if x['reason'] not in (None, 'too_few_frames'):
-            r['operator_accepted_utc'] = None
         bad = [i for i, o in enumerate(r['runs']) if why(o)]
         if bad and len(r['runs']) - bad[-1] > 2:
             r['older'], r['runs'] = r['older'] + r['runs'][:bad[-1] + 1], r['runs'][bad[-1] + 1:]
@@ -432,6 +438,26 @@ def verdict(r):
     if n < MIN_FRAMES:                           # long enough, but not recognised for most of it: that is the map's fault
         return {'accepted': ok, 'total': r['frames'], 'reason': 'too_many_lost'}
     return {'accepted': ok, 'total': n, 'reason': None}
+
+
+def weak_spots(d, cell=1.0, least=3):
+    """[{x, y, missed, seen}]: square metres of the map where more than half of the pictures were not recognised. Where the
+    rover was in those pictures: the nearest match, carried by the wheels."""
+    import map_eval as E
+    info, odom, poses = E.read(d + '/info.csv'), E.Track(E.read(d + '/info_odom.csv')), E.Track(E.read(d + '/info_pose.csv'))
+    hit = {float(x['stamp']): int(float(x['loop_closure_id'])) > 0 or int(float(x['proximity_detection_id'])) > 0 for x in info}
+    fix = [p for p in (poses.near(t, 1e-3) for t, ok in sorted(hit.items()) if ok) if p]
+    n = {}
+    for t in hit if fix else ():
+        m = E.carry(min(fix, key=lambda p: abs(p[0] - t)), odom, t)
+        if m is not None:
+            x, y, _ = E.xya(m)
+            c = n.setdefault((math.floor(x / cell), math.floor(y / cell)), [0, 0, 0., 0.])
+            c[1] += 1
+            if not hit[t]:
+                c[0], c[2], c[3] = c[0] + 1, c[2] + x, c[3] + y
+    return [{'x': round(sx / k, 2), 'y': round(sy / k, 2), 'missed': k, 'seen': all_}
+            for k, all_, sx, sy in sorted(n.values(), reverse=True) if k >= least and k > all_ / 2]
 
 
 def start_pose(E, d):
@@ -560,17 +586,31 @@ def accept(name):
     if sha != j['sha256']:
         refuse('sha_mismatch', sha256=j['sha256'])
     f = f'{MAPS}/{name}.reloc.json'
-    J.write(f, {**J.read(f), 'operator_accepted_utc': utc(), 'accepted_zones': zones_id(name)})
+    db, h = f'{MAPS}/{name}.db', hashlib.sha256()
+    with open(db, 'rb') as g:
+        for b in iter(lambda: g.read(1 << 20), b''):
+            h.update(b)
+    r = J.read(f)
+    if r.get('db_sha256') != h.hexdigest():      # nothing, or test drives of another map file
+        r = {'runs': []}
+    J.write(f, {**r, 'mode': 'visicp', 'db_size': os.path.getsize(db), 'db_sha256': h.hexdigest(),
+                'operator_accepted_utc': utc(), 'accepted_zones': zones_id(name)})
     J.say(0, **status(name))
 
 
 def main(cmd, *a):
+    if cmd == 'rule':
+        if a and not (re.fullmatch('[0-9]{1,3}', a[0]) and PERCENT[0] <= int(a[0]) <= PERCENT[1]):
+            refuse('bad_value', min_percent=min_percent(), min=PERCENT[0], max=PERCENT[1])
+        if a:
+            J.write(RULE, {'min_percent': int(a[0]), 'set_utc': utc()})
+        J.say(0, ok=True, min_percent=min_percent(), default=MIN_PERCENT, min=PERCENT[0], max=PERCENT[1])
     if cmd == 'accept':
         accept(*a)
     if cmd == 'status':
         J.say(0, **status(*a))
     if cmd == 'stages':                          # for `rover-map list`
-        J.say(0, **{f[:-9]: stage(f[:-9], J.read(f'{MAPS}/{f}'))[0] for f in os.listdir(MAPS) if f.endswith('.job.json')})
+        J.say(0, **{'.min_percent': min_percent()}, **{f[:-9]: stage(f[:-9], J.read(f'{MAPS}/{f}'))[0] for f in os.listdir(MAPS) if f.endswith('.job.json')})
     if cmd == 'start':
         start(*a)
     if cmd == 'test':
