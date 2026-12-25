@@ -72,7 +72,7 @@ def run(name, inst, again=True):
                 wait('rolling', lambda: speed() > 0.1, 6); time.sleep(2.0 if must else 0.5)          # the watcher wants > 0.12 m before the stop
                 if fault == 'manual': sh('commander', 'mode', 'manual')
                 elif fault == 'disarm': sh('commander', 'disarm', '-f')
-                elif fault == 'kill_release': say('kill'); time.sleep(0.6); say('kill_off')
+                elif fault == 'kill_release': say('kill'); time.sleep(0.15); say('kill_off')
                 elif fault == 'manual_stick': sh('commander', 'mode', 'manual'); time.sleep(0.4); say('stick')
                 elif fault == 'manual_back': sh('commander', 'mode', 'manual'); time.sleep(0.5); sh('commander', 'mode', 'ext1')
                 elif fault == 'watcher_kill': os.kill(procs['watch'].pid, signal.SIGKILL)

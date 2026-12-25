@@ -98,6 +98,7 @@ def test_disarmed_needs_nothing():
     s = World(); s.settle(); s.until(2.0); s.w.status(s.t, False, AUTONAV); s.w.wheel(s.t, 10, 1e6, 9.0)
     assert s.w.check(s.t) is None
     k = World('kill'); k.settle(); k.until(2.0); k.w.status(k.t, False, AUTONAV)
+    k.w.rc(k.t, False); assert k.w.check(k.t) == 'transmitter lost'; k.w.rc(k.t, True)      # Codex 17:59
     assert k.w.check(k.t) is None and 'rc' in k.w.check(k.t + 0.8)       # disarmed or not: the kill must stay visible
 
 

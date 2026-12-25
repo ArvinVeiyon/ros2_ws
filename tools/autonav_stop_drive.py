@@ -524,9 +524,11 @@ class Drive:
         if self.a.case == 'kill' and res['ok']:   # held without a gap until here: disarmed and the sender gone
             step(lambda: self.spin(0.3))
             gone = self.sender.poll() is not None
-            if self.kill is not True or {'kill_released', 'kill_lost'} & set(self.events) or now() - self.w.t.get('rc', -1e9) > 0.5 or not gone:
+            if self.kill is not True or not self.w.rc_ok or {'kill_released', 'kill_lost'} & set(self.events) or now() - self.w.t.get('rc', -1e9) > 0.5 or not gone:
                 res.update(ok=False, why=res['why'] + ['the kill switch was not held to the end'])
-            out('You may release the kill switch now.' if res['disarmed'] and gone else 'KEEP THE KILL SWITCH ON')
+        if self.owned and self.a.case == 'kill':  # said after every run, also after an error
+            safe = res['disarmed'] and self.sender.poll() is not None
+            out('Disarmed and the sender has ended: the kill switch may be released.' if safe else '⛔ KEEP THE KILL SWITCH ON')
         res['events'] = {k: round(v - (self.w.tt or self.w.t0 or v), 2) for k, v in self.events.items()}
         if self.owned and not res['disarmed']:
             res.update(ok=False, why=res.get('why', []) + ['NOT CONFIRMED DISARMED'])

@@ -191,7 +191,9 @@ class Watch:
         """The reason to disarm now, or None. Valid from begin() to the end of the measurement."""
         l, c = self.l, self.c
         if t - self.t.get('status', -1e9) <= l.age['status'] and not self.armed:
-            return None if t - self.t.get('rc', -1e9) <= l.age['rc'] or self.c.trigger != 'kill' else 'no fresh data: rc'
+            if self.c.trigger != 'kill':
+                return None                           # the kill must be seen to the end, over a living transmitter link
+            return 'no fresh data: rc' if t - self.t.get('rc', -1e9) > l.age['rc'] else None if self.rc_ok else 'transmitter lost'
         s = self.stale(t)
         if s:
             return s
