@@ -141,7 +141,7 @@ Operator:
 | See the rover live on it | ✅ starts by itself at power-on, remembers its last place (12-25) | first use of "Terra is here" (`loc-here`) |
 | Remove false obstacles | ✅ automatic step of `map-create` (12-25, tried on one house: body shrunk 8 cm, one pass) | a second place |
 | Mark glass / no-go zones | ❌ by Claude | `zones-get` / `zones-put` live 12-25 12:30; WSL's drawing screen is ready |
-| Prove the map finds its position | ❌ by Claude (`map_eval.sh`) | live 12-25 13:05 (`map_job.py test`); first real test drive |
+| Prove the map finds its position | ❌ by Claude (`map_eval.sh`) | live 12-25 13:05; since 12-25 13:55 OPTIONAL, it only warns (operator) |
 | Accept the map | ❌ | `map-accept` live 12-25 12:30; first use from G-Control |
 
 **Acceptance test:** the operator maps a place never mapped before, from G-Control only, and ends with an accepted map.

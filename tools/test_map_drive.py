@@ -25,10 +25,10 @@ class D(H):
 
     def zones(self, sha): json.dump({'map_sha256': sha, 'zones': []}, open(self.h + '/map_export/m/nogo.json', 'w'))
 
-    def drive(self, n, frames=200, after=195, fixes=195, start=(1., 2., 0.), sec=100, wrong_first=False, lost=()):
+    def drive(self, n, frames=200, after=195, fixes=195, start=(1., 2., 0.), sec=100, wrong_first=False, lost=(), localised=2.):
         """The wheels say 0.5 m straight on per match; the drive starts at `start` in the map."""
         self.bag(n, sec)
-        r = {'frames': frames, 'fixes': fixes, 'frames_after_first': after, 'first_fix_s': 1., 'gap_after_first_s': 1., 'lost_at_s': list(lost)}
+        r = {'frames': frames, 'fixes': fixes, 'frames_after_first': after, 'first_fix_s': 1., 'gap_after_first_s': 1., 'lost_at_s': list(lost), 'localised_s': localised}
         json.dump({'runs': {'reloc_visicp': r}}, open(f'{self.h}/res/{n}.json', 'w'))
         i, p, o = ['stamp,loop_closure_id,proximity_detection_id'], ['stamp,x,y,yaw'], ['stamp,x,y,yaw', '100,7,7,1']
         for k in range(1, 6 if fixes else 1):
@@ -73,13 +73,13 @@ def test_two_good_drives_make_it_ready(d):
     (dict(after=0, fixes=0), 'never_matched', 0, 200, True), (dict(frames=60, after=0, fixes=0), 'too_few_frames', 0, 60, False),
     (dict(frames=60, after=55, fixes=55), 'too_few_frames', 55, 55, False), (dict(after=100, fixes=79), 'too_many_lost', 79, 100, True),
     (dict(after=115, fixes=95, lost=[63.6, 86.9]), 'position_lost', 95, 115, True),
-    (dict(frames=300, after=80, fixes=80), 'too_many_lost', 80, 300, True)])
+    (dict(localised=None), 'position_lost', 195, 195, True), (dict(frames=300, after=80, fixes=80), 'too_many_lost', 80, 300, True)])
 def test_reasons(d, kw, why, acc, total, counts):
     r, x = d.judge('t1', **kw)
     assert (x['passed'], x['reason'], x['accepted'], x['total'], x['counts'], r['stage'], r['ok']) == \
         (False, why, acc, total, counts, 'ready', True)
     assert r['warning'] == ('weak_recognition' if counts else 'not_tested')
-    if not kw['fixes']:
+    if not kw.get('fixes', 1):
         assert x['start_dist_m'] is None
 
 

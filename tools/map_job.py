@@ -158,11 +158,10 @@ def tests(name, j):
 def warn(name, t, built):
     """What the operator should know before the yes. Never blocks."""
     t = [x for x in t if x['counts']]
-    if not built or all(x['passed'] for x in t):
-        return {'warning': 'not_tested' if built and not t else None, 'weak_spots': []}
-    bad = {x['bag'] for x in t if not x['passed']}
-    spots = [s for x in J.read(f'{MAPS}/{name}.reloc.json')['runs'] if x['test_bag'] in bad for s in x.get('weak_spots') or []]
-    return {'warning': 'weak_recognition', 'weak_spots': spots}
+    if not built or not t:
+        return {'warning': 'not_tested' if built else None, 'weak_spots': []}
+    spots = [s for x in J.read(f'{MAPS}/{name}.reloc.json')['runs'] for s in x.get('weak_spots') or []]     # also of passed ones
+    return {'warning': None if all(x['passed'] for x in t) else 'weak_recognition', 'weak_spots': spots}
 
 
 def stage(name, j):
@@ -389,7 +388,8 @@ class Judge(Worker):
         if rc != 0 or not r.get('frames'):
             raise Fail('check_died')
         x = {'test_bag': self.bag, **verdict(r), 'first_fix_s': r['first_fix_s'], 'longest_gap_s': r['gap_after_first_s'],
-             'position_jumps': len(r.get('lost_at_s') or []), 'checked_utc': utc(), **self.where(),
+             # never confirmed by the live rules = never had a position, whatever was matched (Codex 12-25, F4)
+             'position_jumps': len(r.get('lost_at_s') or []) or int(r.get('localised_s') is None), 'checked_utc': utc(), **self.where(),
              'weak_spots': weak_spots(self.out + '/reloc_visicp')}
         self.store(x, open(self.out + '/inputs.sha256').readline().split()[0], os.path.getsize(db))
         return dict(state='done')

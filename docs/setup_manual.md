@@ -546,9 +546,10 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - **Test-drive judging (12-25, `map_job.py test`, ✅ installed 12-25 13:05, tried on real recordings; ⬜ first drive from G-Control):** starts by itself
   after `record-stop` of a recording made with `--purpose test --map <map>`; by hand `rover-map map-test <bag> <map>`. Stage
   `testing` ≈ the length of the drive + 45 s; the live position pauses meanwhile. It is `map_eval.sh` on `visicp`, so the PASS RULE below
-  is unchanged. `ready` = two passed drives, one of them started > 90° turned from the mapping drive.
-  - **All counting drives must pass** (`runs` in `<map>.reloc.json`, the same list `loc_auto.py` uses). A failure
-    (`never_matched`, `too_many_lost`) voids the operator's yes; it is healed by two later passes (then moved to `older`).
+  is unchanged. 🔄 12-25 13:55, operator: **one mapping drive → zones → Accept is enough.** Test drives
+  are optional: `warning` (`not_tested`, `weak_recognition`) and `weak_spots` inform, nothing blocks. `rover-map pass-rule [50-100]`.
+  - **Counting drives** are `runs` in `<map>.reloc.json`; `loc_auto.py` needs only the operator's yes. A failure
+    (`never_matched`, `too_many_lost`) only warns; it is healed by two later passes (then moved to `older`).
   - Too short to judge (`too_few_frames`, `other`) or a replay that died / was stopped does not count against the map.
   - A judged recording is not judged again (`already_judged`); the map's own recording never counts (`own_recording`).
   - Results stay in `~/rover_data/map_eval/test_<map>_<bag>/`. Tests: `tools/test_map_drive.py`.

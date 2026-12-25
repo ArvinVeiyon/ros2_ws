@@ -221,7 +221,7 @@ def main():
           'reloc bags only):')
     for (bag, var), r in runs.items():
         n, q = r.get('frames_after_first', 0), r.get('ratio_after_first')
-        r['rule_met'] = None if bag == 'self' else bool(q is not None and q >= 0.80 and n >= 100 and not r.get('lost_at_s'))
+        r['rule_met'] = None if bag == 'self' else bool(q is not None and q >= 0.80 and n >= 100 and r.get('localised_s') is not None and not r.get('lost_at_s'))
         print(f'  {bag:6} {var:8} {r.get("fixes", 0)}/{n} {"-" if q is None else f"{q:.3f}"}  '
               f'{"never counts" if bag == "self" else "MET" if r["rule_met"] else "NOT MET"}  gap after first {r.get("gap_after_first_s")} s | live rules: '
               f'localised after {r.get("localised_s")} s, lost at {r.get("lost_at_s") or "none"}')
