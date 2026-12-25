@@ -14,7 +14,7 @@ Which program runs on which computer: see [Services](#services-read-from-both-pi
   - build artifacts: `build/`
   - install space: `install/`
   - logs: `log/`
-- Local helper script: `fake_vo.py` (no longer in this repository)
+- Local helper script: `tools/archive/fake_vo.py` (archived)
 
 ## Branching and releases
 - Working branch: `main` (there is no `main_dev` any more)
