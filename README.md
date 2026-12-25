@@ -58,7 +58,7 @@ ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collis
 ## Services (read from both Pis, 2026-12-26)
 Look: `systemctl status <name>`; log: `journalctl -u <name>`. Details per service: [`docs/setup_manual.md`](docs/setup_manual.md) Part C.
 
-**Companion `Vind-Roz` (10.10.10.10)**
+**Companion `Vind-Roz` (over the radio from the PC: 10.5.5.87; on the cable to ROZ-NAV2: 10.10.10.10)**
 
 | Service | At boot | What it does |
 |---|---|---|
@@ -76,7 +76,7 @@ Look: `systemctl status <name>`; log: `journalctl -u <name>`. Details per servic
 | `system_files_sync.timer` | on | daily backup of the system files |
 | `rover-autonav-watchdog`, `rover-camera`, `rover-scan`, `rover-scan-3d`, `rover-nav2`, `tfmini` | off | not used here (camera and scans run on ROZ-NAV2; `tfmini` is for the drone) |
 
-**ROZ-NAV2 (10.10.10.11, `ssh roz@10.10.10.11` from the companion)**
+**`ROZ-NAV2` (10.10.10.11, only on the cable: first log in to the companion, then `ssh roz@10.10.10.11`)**
 
 | Service | At boot | What it does |
 |---|---|---|
@@ -86,6 +86,7 @@ Look: `systemctl status <name>`; log: `journalctl -u <name>`. Details per servic
 | `rover-scan-3d` | on | height-aware `/scan_3d` |
 | `rover-loc-auto` (user service) | on | finds the position on the saved map by itself; starts RTAB-Map, the manager and Nav2 |
 | `rover-map-job` (user service) | on, ends by itself | continues making a map after a power cut |
+| `ext5v-logger` | on | logs the 5 V supply of this Pi |
 | `rover-nav2` | off | the older Nav2 start; **Nav2 has no service of its own now**, `rover-loc-auto` starts it when the position is valid |
 
 User services: `systemctl --user status rover-loc-auto`, `journalctl --user -u rover-loc-auto`. The companion's services (`rover-odometry`, `rover-autonav-mode`,
