@@ -93,12 +93,19 @@ USB camera (MJPEG) → ffmpeg: decode → yuv420p → libx264 → -f rtp → 127
 > stays permanently decorative. **Check first:** `v4l2-ctl -d <dev> --list-formats-ext` — the camera may
 > not offer 15 fps at all, in which case the missing hop is only half the story.
 
-### 2.2 Watchdog — two independent checks
+### 2.2 Watchdog — three independent checks
 
 | Check | Trips on | Settings |
 |---|---|---|
 | **Stall** | no new frames | `STALL_TIMEOUT_S` 10, `STARTUP_GRACE_S` 30 |
 | **Throughput floor** | frames still arriving but far too few | `RATE_FLOOR_FPS` 5.0, `RATE_WINDOW_S` 20, `RATE_GRACE_S` 30 |
+| **Late video** (12-25) | video more than 2 s behind the camera for 6 s | `LATE_LIMIT_S` 2, `LATE_FOR_S` 6, `LATE_GRACE_S` 30 |
+
+**Late video (12-25):** heavy offline tests on the companion starved ffmpeg; WSL measured the picture ~18 s late at a healthy
+frame rate. The check compares ffmpeg's `out_time_us` with the clock; a restart drops the backlog (a short gap in the
+picture). ⛔ A smaller `-thread_queue_size` is NOT the fix: stand-in camera, encoder held to half its CPU for 10 s: 6.6 s late
+with 4096, 5.0 s with 8, because ffmpeg fills every dropped picture with a copy. ⇒ heavy tests on the companion only with
+`nice -n 19`, one at a time.
 
 The throughput floor exists because the stall check only tested *liveness*: any frame-counter
 increment reset the timer, so a **30× throughput collapse was invisible by construction**.

@@ -84,6 +84,33 @@ RATE_FLOOR_FPS = 5.0      # sustained encode rate below this = collapsed
 RATE_WINDOW_S = 20.0      # averaging window; must exceed the ~14s burst cycle
 RATE_GRACE_S = 30.0       # don't judge rate until the stream has settled
 
+# Late video (see LateGuard). On 2026-12-25 a CPU shortage left ffmpeg ~18 s behind
+# the camera at a healthy frame rate, so neither check above could see it.
+LATE_LIMIT_S = 2.0        # video this far behind the camera ...
+LATE_FOR_S = 6.0          # ... for this long -> restart, which drops the backlog
+LATE_GRACE_S = 30.0       # not sooner after a start: at most one short gap per ~40 s
+
+
+class LateGuard:
+    """How far the encoded video time falls behind the clock.
+
+    The smallest gap seen since the start (opening the camera) counts as zero."""
+
+    def __init__(self, started_at):
+        self.started_at, self.base, self.since, self.lag = started_at, None, None, 0.0
+
+    def update(self, now, out_time_s):
+        """Feed ffmpeg's out_time; True when the stream should be restarted."""
+        gap = now - self.started_at - out_time_s
+        self.base = gap if self.base is None else min(self.base, gap)
+        self.lag = gap - self.base
+        if self.lag <= LATE_LIMIT_S:
+            self.since = None
+        elif self.since is None:
+            self.since = now
+        return (self.since is not None and now - self.since >= LATE_FOR_S
+                and now - self.started_at >= LATE_GRACE_S)
+
 
 class VisionStreamingNode(Node):
     """
@@ -134,6 +161,8 @@ class VisionStreamingNode(Node):
 
         self.ffmpeg_process = None
         self.started_at = None
+        self.late = None
+        self.out_time_s = None    # new encoded video time since the last check
         self.next_restart_at = 0.0
         self.backoff_s = BACKOFF_INITIAL_S
 
@@ -232,6 +261,8 @@ class VisionStreamingNode(Node):
         self.last_frame = -1
         self.saw_frames = False
         self.started_at = time.monotonic()
+        self.late = LateGuard(self.started_at)
+        self.out_time_s = None
         self.last_progress_at = self.started_at
         self.reset_rate_window(self.started_at)
         self.get_logger().info("FFmpeg process started.")
@@ -268,6 +299,12 @@ class VisionStreamingNode(Node):
         self.progress_buf = lines.pop()   # keep the partial trailing line
         advanced = False
         for line in lines:
+            if line.startswith(b'out_time_us='):
+                try:
+                    self.out_time_s = int(line[len(b'out_time_us='):]) / 1e6
+                except ValueError:      # N/A until the first picture
+                    pass
+                continue
             if not line.startswith(b'frame='):
                 continue
             try:
@@ -344,6 +381,17 @@ class VisionStreamingNode(Node):
             self.kill_ffmpeg()
             if runtime > STABLE_RUNTIME_S:
                 self.backoff_s = BACKOFF_INITIAL_S
+            self.schedule_restart()
+            return
+
+        # Advancing, but showing the past? Only a restart drops the backlog.
+        out, self.out_time_s = self.out_time_s, None
+        if self.saw_frames and out is not None and self.late.update(now, out):
+            self.get_logger().error(
+                f"Video is {self.late.lag:.1f}s behind the camera after {runtime:.0f}s "
+                f"(encoder short of CPU); restarting to drop the old pictures.")
+            self.kill_ffmpeg()
+            self.backoff_s = BACKOFF_INITIAL_S    # LATE_GRACE_S already limits how often
             self.schedule_restart()
             return
 
