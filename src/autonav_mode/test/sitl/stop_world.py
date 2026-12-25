@@ -9,7 +9,7 @@ WALL = 4.5
 rclpy.init(); n = rclpy.create_node('stop_world'); g = dict(x=0., y=0., vx=0., vy=0., h=0.); s0 = {}; F = set()
 P = lambda t, k: n.create_publisher(t, k, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 esc, rc, man, odo, scan = P(EscStatus, '/fmu/out/esc_status'), P(InputRc, '/fmu/out/input_rc'), P(ManualControlSetpoint, '/fmu/in/manual_control_input'), P(VehicleOdometry, '/fmu/in/vehicle_visual_odometry'), P(LaserScan, '/scan_lidar_raw')
-us = lambda: time.time_ns() // 1000; act = P(ActionRequest, '/fmu/in/action_request'); T = open(sys.argv[1] + '/../truth.csv', 'w', buffering=1); seen = [0.0]; was = [False]
+us = lambda: time.time_ns() // 1000; act = P(ActionRequest, '/fmu/in/action_request'); T = open(sys.argv[1] + '/../truth.csv', 'w', buffering=1); seen = [0.0]; was = [False]; hist = []
 if 'second_beat' in os.listdir(sys.argv[1]): beat2 = P(OffboardControlMode, '/fmu/in/offboard_control_mode')
 def truth(m):
     seen[0] = time.monotonic(); g.update(x=m.x, y=m.y, vx=m.vx, vy=m.vy, h=m.heading); s0.setdefault('s', dict(g)); a0 = s0['s']
@@ -28,9 +28,11 @@ def fast():
     o.velocity_frame = VehicleOdometry.VELOCITY_FRAME_BODY_FRD; o.velocity = [fwd(), 0.0, 0.0]; o.velocity_variance = [0.01] * 3; odo.publish(o)
 def slow():
     F.update(os.listdir(sys.argv[1]))
-    if ('kill' in F and 'kill_off' not in F) != was[0]:               # PX4's own kill, as its RC code asks for it
-        was[0] = not was[0]; k = ActionRequest(); k.action = ActionRequest.ACTION_KILL if was[0] else ActionRequest.ACTION_UNKILL; k.source = ActionRequest.SOURCE_RC_SWITCH; act.publish(k)
-    r = InputRc(); r.timestamp = us(); r.channel_count = 16; r.values = [1500] * 18; r.values[11] = 2000 if was[0] else 1000; r.rc_lost = 'rc_lost' in F; rc.publish(r)
+    ch = 'kill' in F and 'kill_off' not in F
+    r = InputRc(); r.timestamp = us(); r.channel_count = 16; r.values = [1500] * 18; r.values[11] = 2000 if ch else 1000; r.rc_lost = 'rc_lost' in F; rc.publish(r)
+    hist.append(ch); ch = hist[-3] if len(hist) > 2 else False      # PX4's own kill, 0.1 s after the channel: this rover stands 0.04 s after a kill,
+    if ch != was[0]:                                                 # Terra does not, and Python reports the channel late
+        was[0] = ch; k = ActionRequest(); k.timestamp = us(); k.action = ActionRequest.ACTION_KILL if ch else ActionRequest.ACTION_UNKILL; k.source = ActionRequest.SOURCE_RC_SWITCH; act.publish(k)
     if 'rc_lost' not in F:
         s = ManualControlSetpoint(); s.valid = True; s.roll = 0.3 if 'stick' in F else 0.0; s.data_source = ManualControlSetpoint.SOURCE_MAVLINK_0; man.publish(s)
 def lidar():

@@ -1,8 +1,24 @@
 diff --git a/src/modules/simulation/simulator_sih/sih.cpp b/src/modules/simulation/simulator_sih/sih.cpp
-index d6227ed4fa..43dab15461 100644
+index d6227ed4fa..785b4d3a4d 100644
 --- a/src/modules/simulation/simulator_sih/sih.cpp
 +++ b/src/modules/simulation/simulator_sih/sih.cpp
-@@ -433,8 +433,8 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
+@@ -302,10 +302,14 @@ void Sih::init_variables()
+ 
+ void Sih::read_motors(const float dt)
+ {
+-	actuator_outputs_s actuators_out;
++	// ~/sim copy only: filter every step with the LAST output; it used to move only with a new message, and PX4 sends the zero of a disarm once
++	static actuator_outputs_s actuators_out{};
+ 
+ 	if (_actuator_out_sub.update(&actuators_out)) {
+ 		_last_actuator_output_time = actuators_out.timestamp;
++	}
++
++	if (actuators_out.timestamp != 0) {
+ 
+ 		for (int i = 0; i < NUM_ACTUATORS_MAX; i++) { // saturate the motor signals
+ 			if ((_vehicle == VehicleType::FixedWing && i < 3) || (_vehicle == VehicleType::TailsitterVTOL && i > 3)) {
+@@ -433,8 +437,8 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
  	static constexpr float MAX_STEER_ANGLE = radians(30.f); // [rad]
  	static constexpr float WHEEL_BASE = 0.321f;             // [m] Distance between front and rear axle
  	static constexpr float C = 500.f;                       // [N/rad] Cornering stiffness
@@ -13,7 +29,7 @@ index d6227ed4fa..43dab15461 100644
  	static constexpr float MU_R = 0.3f;                     // [-] Rolling Coefficient of friction
  	static constexpr float ROLLING_THRESHOLD = 0.05f;       // [m/s] Threshold for rolling resistance
  	static constexpr float STATIC_THRESHOLD = 0.01f;        // [m/s] Threshold for static resistance
-@@ -453,10 +453,10 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
+@@ -453,10 +457,10 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
  		// Equations based on the lateral dynamics of the bicycle model from [1]
  		// [1] Sri Anumakonda, Everything you need to know about Self-Driving Cars in <30 minutes
  		// Link: https://srianumakonda.medium.com/everything-you-need-to-know-about-self-driving-in-30-minutes-b38d68bd3427

@@ -25,10 +25,10 @@ class Case:
 
 
 CASES = {
-    'kill': Case('kill', 'operator', then=('disarmed',), goes_on=('permit', 'cmd', 'beat'), drive_m=1.2, drive_s=14.0),
+    'kill': Case('kill', 'operator', goes_on=('permit', 'cmd', 'beat'), drive_m=1.2, drive_s=14.0),
     'manual': Case('to_manual', 'operator', goes_on=('permit', 'cmd'), drive_m=1.2, drive_s=14.0),
     'disarm': Case('disarmed', 'operator', goes_on=('permit', 'cmd'), drive_m=1.2, drive_s=14.0),
-    'revoke': Case('revoke', 'script', then=('permit_lost',), goes_on=('cmd', 'beat')),                         # Stop
+    'revoke': Case('revoke', 'script', goes_on=('cmd', 'beat')),                                                 # Stop
     'permit_silent': Case('permit_lost', 'script', goes_on=('cmd', 'beat')),                                     # the permit ends, /cmd_vel goes on
     'sender_frozen': Case('sender_lost', 'script', then=('permit_lost', 'cmd_lost'), goes_on=('beat',)),         # both end
     'cmd_silent': Case('cmd_lost', 'script', goes_on=('permit', 'beat')),                                        # /cmd_vel ends, the permit goes on
@@ -52,7 +52,7 @@ def judge(case, events, asked=None):
             continue
         if k not in c.then or t is None or x < t:
             return None, f'{k} came first or does not belong here: does not count'
-    if t is not None and c.who == 'script' and (asked is None or t < asked - 0.25):
+    if t is not None and c.who == 'script' and (asked is None or t < asked - (0.0 if c.trigger == 'revoke' else 0.25)):
         return None, f'{c.trigger} came before the script asked for it'
     return t, None
 
@@ -72,7 +72,7 @@ class Limits:
 
 
 def wall_ahead(angle_min, inc, ranges, forward, half=math.radians(5), corridor=0.28, bumper=0.014):
-    """(distance to the wall, nearest thing in the rover's way), both None if the lidar gives no trustworthy wall."""
+    """(distance to the wall or None if there is no flat one, nearest thing in the rover's way or None). Each stands for itself."""
     wall, near = [], []
     for i, r in enumerate(ranges):
         if not (math.isfinite(r) and 0.10 < r < 25.0):
@@ -85,9 +85,7 @@ def wall_ahead(angle_min, inc, ranges, forward, half=math.radians(5), corridor=0
             wall.append(x)
         if abs(y) < corridor:
             near.append(x - bumper)
-    if len(wall) < 8:
-        return None, None
-    q = statistics.quantiles(wall, n=4)
+    q = statistics.quantiles(wall, n=4) if len(wall) >= 8 else (0, 0, 9)
     return (statistics.median(wall) if q[2] - q[0] < 0.10 else None), (min(near) if near else None)
 
 
@@ -167,9 +165,14 @@ class Watch:
         """(wheels, lidar) since the begin, m."""
         return max(abs(x) for x in self.way.values()), self.wall0 - self.wall
 
+    def resting(self, t):
+        """Since the stop: every wheel seen at rest for 0.3 s, by at least 5 samples."""
+        H = [(k, abs(v)) for a, k, v, _ in self.hist_wheel[-400:] if a >= max(self.tt, t - 0.3)]
+        return t - self.tt >= 0.3 and all(len([1 for k, _ in H if k == w]) >= 5 for w in WHEELS) and all(v <= REST_MS for _, v in H)
+
     def rolling(self):
         a, b = self.driven()
-        return a > 0.12 and b > 0.12 and self.wheel_speed() > 0.08
+        return a > 0.18 and b > 0.18 and self.wheel_speed() > 0.08
 
     def stale(self, t):
         for k, lim in self.l.age.items():
@@ -179,7 +182,7 @@ class Watch:
             s = self.w.get(a)
             if s and t - s[2] <= self.l.age['wheel']:
                 continue
-            resting = s and abs(s[1]) <= REST_MS and (self.t0 is None or self.tt is not None or t - self.t0 < self.l.wake)
+            resting = s and abs(s[1]) <= REST_MS and (self.t0 is None or t - self.t0 < self.l.wake)
             if not resting:
                 return f'no fresh data: wheel {n}'
         return None
@@ -188,7 +191,7 @@ class Watch:
         """The reason to disarm now, or None. Valid from begin() to the end of the measurement."""
         l, c = self.l, self.c
         if t - self.t.get('status', -1e9) <= l.age['status'] and not self.armed:
-            return None                               # nothing left to stop
+            return None if t - self.t.get('rc', -1e9) <= l.age['rc'] or self.c.trigger != 'kill' else 'no fresh data: rc'
         s = self.stale(t)
         if s:
             return s
@@ -205,11 +208,12 @@ class Watch:
         if self.near is not None and self.near < l.clear:
             return f'only {self.near:.2f} m free ahead'
         a, b = self.driven()
+        gone = max(max(self.path.values()), abs(b))
         if abs(a - abs(b)) > l.disagree:
             return f'wheels say {a:.2f} m, lidar says {b:.2f} m'
         if self.tt is None:
-            if max(a, abs(b)) > c.drive_m:
-                return f'drove {max(a, abs(b)):.2f} m without the stop'
+            if gone > c.drive_m:
+                return f'drove {gone:.2f} m without the stop'
             if t - self.t0 > c.drive_s:
                 return 'took too long without the stop'
             if t - self.t0 > l.no_motion and max(a, abs(b)) < 0.05:
@@ -245,15 +249,15 @@ class Watch:
             if abs(H[-1][1]) > REST_MS:
                 bad.append(f'wheel {n} not seen at rest')
             P = [(self.tt, 1.0)] + H                  # at the stop it was turning
-            if any(abs(v) > REST_MS and b - a > self.l.age['wheel'] for (a, v), (b, _) in zip(P, P[1:])):
-                bad.append(f'hole in the data of wheel {n} while it turned')
+            if max(b - a for a, b in zip([x[0] for x in P], [x[0] for x in H] + [t])) > self.l.age['wheel']:
+                bad.append(f'hole in the data of wheel {n}')     # rest is seen, never assumed
             last = max(a for a, v in P if abs(v) > REST_MS)
             stop_w = max(stop_w, next((a for a, _ in H if a > last), t) - self.tt)
         stop = max(stop_l, stop_w)
         way_w = max(self.path[k] - self.way_t[k] for k in WHEELS)
-        if self.speed_t < 0.08:
+        if self.speed_t <= 0.08:
             bad.append('was not driving at the stop')
-        if min(self.before) < 0.12:
+        if min(self.before) <= 0.12:
             bad.append(f'had driven too little before the stop: {min(self.before):.2f} m')
         if stop > self.c.stop_s:
             bad.append(f'stopped too late: {stop:.2f} s')

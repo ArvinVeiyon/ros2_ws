@@ -86,9 +86,9 @@ def test_a_moved_stick_ends_the_test():
     s.stick = 0.3; assert s.until(1.0) == 'a stick was moved'
 
 
-def test_wheel_asleep_after_a_real_zero_is_fine_but_after_motion_not():
-    s = World(); s.settle(); assert s.until(5.0) is None
-    s.lie = dict(dead='wheel'); assert s.until(2.0) is None and s.w.result(s.t)['ok']
+def test_a_silent_wheel_is_never_rest():
+    s = World(); s.settle(); assert s.until(4.0) is None
+    s.lie = dict(dead='wheel'); assert 'wheel RR' in s.until(2.0)
     s = World(stop_after=1.0); s.settle()
     while s.trig is None: assert s.until(0.01) is None
     s.lie = dict(dead='wheel'); assert 'wheel RR' in s.until(2.0)
@@ -97,6 +97,8 @@ def test_wheel_asleep_after_a_real_zero_is_fine_but_after_motion_not():
 def test_disarmed_needs_nothing():
     s = World(); s.settle(); s.until(2.0); s.w.status(s.t, False, AUTONAV); s.w.wheel(s.t, 10, 1e6, 9.0)
     assert s.w.check(s.t) is None
+    k = World('kill'); k.settle(); k.until(2.0); k.w.status(k.t, False, AUTONAV)
+    assert k.w.check(k.t) is None and 'rc' in k.w.check(k.t + 0.8)       # disarmed or not: the kill must stay visible
 
 
 def test_wall():
@@ -113,6 +115,8 @@ def test_wall():
     r = scan(3.0); r[int(f / inc) - 7:int(f / inc) + 1] = [1.0] * 8      # half wall, half door frame
     assert wall_ahead(0.0, inc, r, f)[0] is None
     assert wall_ahead(0.0, inc, [float('nan')] * n, f) == (None, None)
+    r = [float('inf')] * n; r[int(f / inc) - 3:int(f / inc) + 4] = [0.4] * 7     # Codex 17:40: seven returns, no wall, but something is there
+    assert wall_ahead(0.0, inc, r, f)[0] is None and wall_ahead(0.0, inc, r, f)[1] < 0.4
 
 
 def test_a_stop_noticed_late_is_measured_from_when_it_happened():
@@ -155,7 +159,7 @@ def test_only_the_right_event_first(case):
     c, ask = CASES[case], 5.0 if CASES[case].who == 'script' else None
     good = {'permit_lost': 5.0, 'cmd_lost': 5.05} if case == 'sender_frozen' else {c.trigger: 5.0}
     assert judge(case, good, ask) == (5.0, None) and judge(case, {}, ask) == (None, None)
-    for other in ('kill', 'to_manual', 'left_autonav', 'disarmed', 'revoke', 'permit_lost', 'cmd_lost', 'beat_lost', 'kill_released', 'armed_again', 'mode_changed'):
+    for other in ('kill', 'to_manual', 'left_autonav', 'disarmed', 'revoke', 'permit_lost', 'cmd_lost', 'beat_lost', 'kill_released', 'kill_lost', 'permit_back', 'cmd_back', 'armed_again', 'mode_changed'):
         if other in good: continue
         assert judge(case, {**good, other: 4.5}, ask)[1], (case, other, 'before')
         assert bool(judge(case, {**good, other: 5.6}, ask)[1]) == (other not in c.then or case == 'sender_frozen' and other in good), (case, other, 'after')
@@ -164,3 +168,23 @@ def test_only_the_right_event_first(case):
 
 def test_frozen_sender_needs_both_ends_together():
     assert judge('sender_frozen', {'permit_lost': 5.0, 'cmd_lost': 5.6}, 5.0)[1]
+
+
+def test_codex_one_almost_zero_then_silence_is_no_pass():
+    w = Watch('kill'); w.status(0, True, AUTONAV)
+    for a in WHEELS: w.wheel(0.0, a, 0.0, 0.0)
+    w.scan(0.0, 4.0, 3.9); w.attitude(0, 0.0); w.begin(0.0)
+    for i in range(1, 36):
+        for a in WHEELS: w.wheel(i * .04, a, i * .04, 0.15)
+        w.scan(i * .04, 4.0 - i * .006, 3.0)
+    w.trigger(1.4)
+    for a in WHEELS: w.wheel(1.49, a, 1.49, 0.019)
+    assert not w.resting(1.8)
+    for i in range(1, 50): w.scan(1.4 + i * .1, w.wall, 3.0)
+    assert any('hole' in x for x in w.result(6.3)['why'])
+
+
+def test_resting_needs_all_wheels():
+    s = World(stop_after=0.4); s.settle()
+    while s.trig is None: s.until(0.01)
+    assert not s.w.resting(s.t); s.until(0.5); assert not s.w.resting(s.t); s.until(0.5); assert s.w.resting(s.t)

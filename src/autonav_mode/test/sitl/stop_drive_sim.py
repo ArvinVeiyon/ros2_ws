@@ -5,14 +5,17 @@ import json, os, shutil, signal, subprocess, sys, time, glob
 from concurrent.futures import ThreadPoolExecutor
 from guard_test import B, SIM, ros_env
 TOOL = os.environ.get('STOP_DRIVE', os.path.expanduser('~/.cache/ros2_ws_dev/tools/autonav_stop_drive.py'))
+sys.path.insert(0, os.path.dirname(TOOL))
+from stop_drive_logic import CASES as RULES
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEAF = {'motion_permit.required': 'false'}
 CASES = {  # name: (case, fault, autonav parameters, must pass, text expected in the reason)
     'revoke': ('revoke', None, {}, True, ''), 'permit_silent': ('permit_silent', None, {}, True, ''), 'sender_frozen': ('sender_frozen', None, {}, True, ''),
     'cmd_silent': ('cmd_silent', None, {}, True, ''), 'program_frozen': ('program_frozen', None, {}, True, ''),
     'manual': ('manual', 'manual', {}, True, ''), 'disarm': ('disarm', 'disarm', {}, True, ''), 'kill': ('kill', 'kill', {}, True, ''),
-    'x_ignores_stop': ('revoke', None, DEAF, False, 'after the stop'),                    # autonav_mode does not obey: the watcher must
-    'x_ignores_stop_and_disarm': ('revoke', 'no_disarm', DEAF, False, 'after the stop'),  # and the disarm command is lost too
+    'x_ignores_stop': ('revoke', None, DEAF, False, 'too late'),                 # autonav_mode does not obey: the watcher must
+    'x_ignores_stop_and_disarm': ('revoke', 'no_disarm', DEAF, False, 'too late'),  # and the disarm command is lost too: the sender's end, then the frozen program
+    'x_person_no_disarm': ('kill', 'person', {}, False, 'free ahead'),
     'x_wheel_dead': ('kill', 'wheel_dead', {}, False, 'wheel RR'), 'x_old_wheels': ('kill', 'old_wheels', {}, False, 'wheel'), 'x_scan_dead': ('kill', 'scan_dead', {}, False, 'wall'),
     'x_slip': ('kill', 'slip', {}, False, 'wheels say'), 'x_person': ('kill', 'person', {}, False, 'free ahead'), 'x_rc_lost': ('kill', 'rc_lost', {}, False, 'transmitter'),
     'x_nobody_stops': ('kill', None, {}, False, 'without the stop'), 'x_watcher_killed': ('kill', 'watcher_kill', {}, False, None),
@@ -23,7 +26,7 @@ CASES = {  # name: (case, fault, autonav parameters, must pass, text expected in
 }
 
 
-def run(name, inst):
+def run(name, inst, again=True):
     case, fault, par, must, text = CASES[name]; dom, port = 70 + inst, 8870 + inst
     d = f'{SIM}/runs/drive_{name}'; shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/root')
     env = {**ros_env(dom, port), 'PX4_PARAM_EKF2_GPS_CTRL': '0', 'PX4_PARAM_EKF2_EV_CTRL': '4', 'PX4_PARAM_COM_ARM_WO_GPS': '1', 'PX4_PARAM_RO_SPEED_P': '0.3', 'PX4_PARAM_RO_MAX_THR_SPEED': '1.0', 'PX4_PARAM_RO_SPEED_TH': '0.02', 'PYTHONUNBUFFERED': '1'}; procs = {}
@@ -59,14 +62,14 @@ def run(name, inst):
             sh('commander', 'mode', 'ext1'); time.sleep(.3); sh('commander', 'arm'); time.sleep(.3)
             s = status(); return field(s, 'arming_state') == '2' and field(s, 'nav_state') == '23'
         if fault == 'armed_before': wait('armed', arm, 20)
-        start('watch', ['python3', TOOL, case, '--sim', '--mode-pid', str(procs['mode'].pid), '--wait', '30', '--out', d] + (['--sim-no-disarm'] if fault == 'no_disarm' else []))
+        start('watch', ['python3', TOOL, case, '--sim', '--mode-pid', str(procs['mode'].pid), '--wait', '30', '--out', d] + (['--sim-no-disarm'] if 'disarm' in name and name != 'disarm' else []))
         wait('READY', lambda: 'READY' in text_of() or procs['watch'].poll() is not None, 20)
         if procs['watch'].poll() is None: wait('armed', arm, 20)
         wait('DRIVING', lambda: 'DRIVING' in text_of() or procs['watch'].poll() is not None, 25)
         if fault and fault != 'no_disarm' and procs['watch'].poll() is None:
             if fault == 'kill_early': say('kill')
             else:
-                wait('rolling', lambda: speed() > 0.1, 6); time.sleep(1.2 if must else 0.5)
+                wait('rolling', lambda: speed() > 0.1, 6); time.sleep(2.0 if must else 0.5)          # the watcher wants > 0.12 m before the stop
                 if fault == 'manual': sh('commander', 'mode', 'manual')
                 elif fault == 'disarm': sh('commander', 'disarm', '-f')
                 elif fault == 'kill_release': say('kill'); time.sleep(0.6); say('kill_off')
@@ -82,7 +85,7 @@ def run(name, inst):
     except Exception as e:
         err = repr(e)
     finally:
-        subprocess.run(['pkill', '-KILL', '-f', f'autonav_stop_drive.py.*--out {d}'])
+        subprocess.run(['pkill', '-KILL', '-f', f'autonav_stop_drive.py.*--out {d}( |$)'])
         for p in procs.values():
             try: os.killpg(p.pid, signal.SIGCONT); os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError: pass
@@ -99,7 +102,8 @@ def run(name, inst):
             if not res: why.append('no result')
             elif res['ok'] != must: why.append(f'result ok={res["ok"]}')
             elif text not in ' '.join(res['why']): why.append('another reason than expected')
-        if 'error' in L: why.append('no usable PX4 log')
+        elif end['armed'] and end['speed'] > 0.02: why.append('watcher gone and still driving')
+        if ('error' in L or not L) and fault != 'second_beat': why.append('no usable PX4 log')
         T = [tuple(map(float, l.split(','))) for l in open(f'{d}/truth.csv') if l.count(',') == 2 and l.endswith('\n')]
         if res and res.get('stop_at') and must:                    # the true motion decides whether the watcher measured right
             t0 = res['stop_at']; A = [x for x in T if x[0] >= t0]
@@ -107,8 +111,11 @@ def run(name, inst):
             L['truth'] = dict(stop_s=round(last, 2), way_m=round(way, 3))
             if res['stop_s'] < last - 0.12: why.append('the watcher saw the stop too early')
             if max(res['way_wheels_m'], res['way_lidar_m']) < way - 0.02: why.append('the watcher measured the way too short')
-            if last > 2.0 or way > 0.45: why.append('really not a good stop')
+            if max((b[0] - a[0] for a, b in zip(A, A[1:])), default=9) > 0.3 or len(A) < 30: why.append('holes in the true motion')
+            if last > RULES[case].stop_s or way > RULES[case].stop_m: why.append('really not a good stop')
         if fault not in ('kill_early', 'second_beat', 'armed_before') and max((x[2] for x in T), default=0) < 0.1: why.append('did not drive')
+    if again and must is not None and (res or {}).get('why') == ['does not move'] or (again and (err and 'rolling' in err or why == ['holes in the true motion'])):      # PX4's simulated rover controller never woke up, or no usable comparison
+        return run(name, inst, False)
     return name, not why, why, res, end, {k: L.get(k) for k in ('last_drive_cmd', 'disarm', 'speed_before', 'way_after_cmd', 'stood_still', 'error', 'truth') if k in L}
 
 
