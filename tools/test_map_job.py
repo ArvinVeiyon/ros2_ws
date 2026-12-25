@@ -81,7 +81,9 @@ def test_whole_job(tmp_path):
     json.dump({'map_sha256': 'other', 'zones': []}, open(d + 'nogo.json', 'w')); assert h.c('status')['stage'] == 'needs_zones'
     json.dump({'map_sha256': r['sha256'], 'zones': []}, open(d + 'nogo.json', 'w')); assert h.c('status')['stage'] == 'ready'
     assert (h.c('status')['warning'], h.c('status')['test_needs']) == ('not_tested', None)
-    json.dump({'runs': [], 'operator_accepted_utc': 'x'}, open(h.maps + '/m.reloc.json', 'w')); assert h.c('status')['stage'] == 'accepted'
+    json.dump({'runs': [], 'operator_accepted_utc': 'x'}, open(h.maps + '/m.reloc.json', 'w')); assert h.c('status')['stage'] == 'ready'     # a yes without the files it was for
+    p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'map_job.py'), 'accept', 'm'], env=h.env, input=json.dumps({'sha256': r['sha256']}), capture_output=True, text=True)
+    assert json.loads(p.stdout)['stage'] == 'accepted', p
 
 
 @pytest.mark.parametrize('build,why', [('dies', 'build_died'), ('empty', 'map_empty')])

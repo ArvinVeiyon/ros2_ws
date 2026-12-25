@@ -34,12 +34,14 @@ QUIET = {'map': ('match_too_old', 'rtabmap_silent', 'pose_stale', 'confirming'),
 
 def start_refusal(line, epoch=None, sha256=None):
     """What the operator saw when pressing Start, against the position now: (reason, facts) or None.
-    A guard that was not sent (None) is not checked; a position that is not there never matches one that was."""
+    Both are always needed (Codex 12-25, F2); a position that is not there never matches one that was."""
     line = line or {}
     facts = {'epoch': line.get('epoch'), 'sha256': line.get('reference_id')}
-    if sha256 is not None and sha256 != facts['sha256']:
+    if epoch is None or sha256 is None:
+        return 'guard_missing', facts
+    if sha256 != facts['sha256']:
         return 'map_changed', facts
-    if epoch is not None and epoch != facts['epoch']:
+    if epoch != facts['epoch']:
         return 'position_changed', facts
     return None
 

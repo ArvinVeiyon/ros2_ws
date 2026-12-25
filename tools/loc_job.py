@@ -194,7 +194,7 @@ def start(name, sha, db_size, db_mtime, seed=None):
     if why:
         say(1, ok=False, error='refused', reason={'recording': 'recording_running', 'building': 'build_running'}[why])
     j = job()
-    if j and all(j['alive'].values()) and j['map'] == name and j['sha256'] == sha:
+    if j and all(j['alive'].values()) and j['map'] == name and j['sha256'] == sha and j.get('db') == [int(db_size), int(db_mtime)]:
         say(0, **{**report(j), 'already': True})
     if j and stop(j):                                  # another map, or half dead: clear it first
         say(1, ok=False, error='refused', reason='old_job_does_not_stop')
@@ -221,7 +221,14 @@ def start(name, sha, db_size, db_mtime, seed=None):
     os.makedirs(DIR, exist_ok=True)
     if shutil.disk_usage(DIR).free < 2 * os.path.getsize(db) + 2e9:
         say(1, ok=False, error='refused', reason='disk_full')
-    shutil.copy(db, f'{DIR}/{name}.db')
+    h = hashlib.sha256()                               # of what RTAB-Map really gets
+    with open(db, 'rb') as f, open(f'{DIR}/{name}.db', 'wb') as g:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+            g.write(b)
+    yes = read(f'{MAPS}/{name}.reloc.json')
+    if yes.get('operator_accepted_utc') and yes.get('db_sha256') != h.hexdigest():      # same size and date, other content
+        say(1, ok=False, error='refused', reason='map_changed_since_accept')
     files = ['rtabmap_localization', 'rtabmap_lidar', 'rtabmap_visicp'] + (['rtabmap_legacy_crop'] if roi[3] else [])
     params = [a for f in files for a in ('--params-file', f'{CFG}/{f}.yaml')]
     cmds = {
@@ -235,8 +242,8 @@ def start(name, sha, db_size, db_mtime, seed=None):
                     *(['-p', 'initial_pose:={:.3f} {:.3f} 0 0 0 {:.4f}'.format(*seed)] if seed else [])],
         'manager': [WS + '/install/rover_nav_manager/lib/rover_nav_manager/nav_manager', '--ros-args',
                     '-p', 'use_sim_time:=' + SIM, '-p', f'map_name:={name}', '-p', f'map_image:={png}',
-                    '-p', f'spool:={SPOOL}', '-p', 'display_only:=true']}
-    j = {'map': name, 'sha256': sha, 'boot': boot(), 'started_t': time.time(), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'procs': {}}
+                    '-p', f'spool:={SPOOL}', '-p', 'display_only:=true', '-p', f'map_db_sha256:={h.hexdigest()}']}
+    j = {'map': name, 'sha256': sha, 'db': [int(db_size), int(db_mtime)], 'boot': boot(), 'started_t': time.time(), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'procs': {}}
     for n, c in cmds.items():
         p = subprocess.Popen(['nice', '-n', '5', *c], stdin=subprocess.DEVNULL, stdout=open(f'{DIR}/{n}.log', 'w'),
                              stderr=subprocess.STDOUT, start_new_session=True, cwd=DIR)

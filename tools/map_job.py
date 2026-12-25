@@ -19,6 +19,7 @@ MAPS/<map>.reloc.json: the yes, and `runs` = the drives that count. One that say
  Image in EXPORT/<map>/: <map>.png (cleaned; its sha256 never changes again),
 <map>_raw.png (before cleaning), <map>.yaml, meta.json (as map-get writes it).
 """
+import fcntl
 import hashlib
 import json
 import math
@@ -33,8 +34,9 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-sys.path.insert(0, HERE)
+sys.path[:0] = [HERE, HERE + '/../src/rover_nav_manager']
 import loc_job as J  # noqa: E402
+from rover_nav_manager import revision  # noqa: E402
 
 MAPS, EXPORT, FIELD = J.MAPS, J.EXPORT, J.HOME + '/rover_data/field'
 PID, LAST = MAPS + '/.build.pid', MAPS + '/.last_job'
@@ -107,15 +109,6 @@ def zones_ok(name, sha):
     return J.read(f'{EXPORT}/{name}/nogo.json').get('map_sha256') == sha
 
 
-def zones_id(name):
-    """Identity of the zone file: the operator's yes is for these zones, an edit asks again (stage `ready`). The yes itself
-    stays: loc_auto.py finds the position on accepted maps only, and zones do not change how a place is recognised."""
-    try:
-        return hashlib.sha256(open(f'{EXPORT}/{name}/nogo.json', 'rb').read()).hexdigest()
-    except OSError:
-        return None
-
-
 def testing(t):
     """A drive is being judged, or will go on by itself right after this boot."""
     return bool(t) and t['state'] == 'running' and (alive(t) or t.get('boot') != J.boot() and uptime() < RESUME_S)
@@ -152,7 +145,19 @@ def tests(name, j):
         out.append({'bag': t['bag'], 'accepted': 0, 'total': 0, 'start_dist_m': None, 'passed': False, 'counts': False,
                     'reason': 'stopped' if t['state'] == 'stopped' else 'check_died', 'start_yaw_diff_deg': None})
     out.sort(key=lambda x: str(x['bag']))                  # the names start with date and time
-    return out, r.get('operator_accepted_utc') if r.get('accepted_zones', zones_id(name)) == zones_id(name) else None
+    return out, r.get('operator_accepted_utc') if same_revision(name, r) else None
+
+
+def same_revision(name, r):
+    """Is the yes for the files as they are now? The map file by its size only (status is asked often): the nav manager
+    compares its sha256 before it drives."""
+    a = r.get('accepted_revision') or {}
+    try:
+        size = os.path.getsize(f'{MAPS}/{name}.db')
+    except OSError:
+        return False
+    return revision.problem(a, **{**revision.exported(f'{EXPORT}/{name}', name), 'db_sha256': a.get('db_sha256')}) is None \
+        and a.get('db_size') == size
 
 
 def warn(name, t, built):
@@ -585,16 +590,26 @@ def accept(name):
         refuse('not_ready', stage=st)
     if sha != j['sha256']:
         refuse('sha_mismatch', sha256=j['sha256'])
-    f = f'{MAPS}/{name}.reloc.json'
-    db, h = f'{MAPS}/{name}.db', hashlib.sha256()
-    with open(db, 'rb') as g:
-        for b in iter(lambda: g.read(1 << 20), b''):
-            h.update(b)
-    r = J.read(f)
-    if r.get('db_sha256') != h.hexdigest():      # nothing, or test drives of another map file
-        r = {'runs': []}
-    J.write(f, {**r, 'mode': 'visicp', 'db_size': os.path.getsize(db), 'db_sha256': h.hexdigest(),
-                'operator_accepted_utc': utc(), 'accepted_zones': zones_id(name)})
+    f, db, d = f'{MAPS}/{name}.reloc.json', f'{MAPS}/{name}.db', f'{EXPORT}/{name}'
+    with open(d + '/.zones.lock', 'w') as lock:  # zones-put holds the same one: the yes is for ONE version of all four files
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st, meta = os.stat(db), J.read(d + '/meta.json')
+        if (meta.get('db_size'), meta.get('db_mtime')) != (st.st_size, int(st.st_mtime)):
+            refuse('map_export_outdated')        # the picture was made from another map file
+        rev = {'db_sha256': revision.sha(db), 'db_size': st.st_size, **revision.exported(d, name)}
+        after = os.stat(db)
+        if (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns):
+            refuse('map_changed')
+        if rev['image_sha256'] != sha:
+            refuse('sha_mismatch', sha256=rev['image_sha256'])
+        if not all(rev.values()) or not zones_ok(name, sha):
+            refuse('not_ready', stage=stage(name, j)[0])
+        r = J.read(f)
+        if r.get('db_sha256') != rev['db_sha256']:   # nothing, or test drives of another map file
+            r = {'runs': []}
+        J.write(f, {**r, 'mode': 'visicp', 'db_size': st.st_size, 'db_sha256': rev['db_sha256'],
+                    'operator_accepted_utc': utc(), 'accepted_revision': rev})
+        os.sync()
     J.say(0, **status(name))
 
 

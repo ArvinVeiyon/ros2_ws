@@ -8,7 +8,7 @@ start-up per poll):
                       overtaken by an older goto); older than CMD_MAX_AGE_S => dropped, not executed
   reply/<id>.json     the answer, written atomically; abandoned replies are deleted after REPLY_MAX_AGE_S
   status.json         core.status() + stamp, rewritten at 2 Hz and after every command
-  keepalive           touched ONLY by nav-status polls; a CHANGE of its mtime renews the lease
+  keepalive           touched ONLY by nav-watch, for a beat that proves G-Control hears us; a CHANGE of its mtime renews the lease
                       (measured on this node's monotonic clock, so a wall-clock step cannot fake it)
 
 Nav2: navigate_to_pose (one goal per step) and compute_path_to_pose (plan-preview), map frame
@@ -59,6 +59,7 @@ from rtabmap_msgs.msg import Info
 from std_msgs.msg import Header
 from tf2_ros import Buffer, TransformListener
 
+from . import revision
 from .core import Inputs, Limits, NavCore, finite
 from .localisation import LocLimits, LocMonitor
 from .position import PositionArbiter, PositionLimits, map_report, start_refusal
@@ -154,6 +155,11 @@ class NavManager(Node):
         self.nogo_file, self.nogo, self.nogo_key = Path(os.path.expanduser(f)), None, None
         # The place the operator selected (Vinoth 12-25: indoor or outdoor, by hand). Only a saved map so far.
         f = self.declare_parameter('map_image', '').value or self.nogo_file.parent / f'{self.core.map_name}.png'
+        acc = self.declare_parameter('accepted_file', '').value or f'~/rover_data/maps/{self.core.map_name}.reloc.json'
+        self.accepted_file, self.accepted, self.accepted_key = Path(os.path.expanduser(acc)), None, None
+        # sha256 of the file RTAB-Map was started with, from whoever started it. Unknown = no driving.
+        self.db_sha = self.declare_parameter('map_db_sha256', '').value or None
+        self.nogo_sha, self.yaml_sha = None, (None, None)
         self.map_image, self.image_id = Path(os.path.expanduser(str(f))), (None, None)
         self.loc_image = None                       # sha256 of the image the matches so far belong to
         pl = PositionLimits(fix_max_age_s=self.core.limits.fix_max_age_s)
@@ -189,8 +195,10 @@ class NavManager(Node):
         self.create_timer(0.5, self.guarded(self.check_publishers))
         self.create_timer(1.0, self.guarded(self.check_setup))
         self.create_timer(1.0, self.guarded(self.check_nogo))
+        self.create_timer(1.0, self.guarded(self.check_accepted))
         self.create_timer(1.0, self.guarded(self.check_image))
         self.check_nogo()
+        self.check_accepted()
         self.check_image()
         self.get_logger().info(f'nav manager up, spool {self.spool}, limits {vars(self.core.limits)}')
 
@@ -368,16 +376,45 @@ class NavManager(Node):
             return 'position_wait_not_enabled'
         return None
 
+    def check_accepted(self):
+        """(Re)read what the operator accepted when that file changes."""
+        try:
+            st = self.accepted_file.stat()
+            key = (st.st_ctime_ns, st.st_ino, st.st_size)
+            if key != self.accepted_key:
+                self.accepted, self.accepted_key = None, None
+                self.accepted = json.loads(self.accepted_file.read_text()).get('accepted_revision')
+                self.accepted_key = key
+        except (OSError, ValueError, AttributeError):
+            self.accepted = self.accepted_key = None
+
+    def revision_problem(self):
+        """Is what is loaded exactly what the operator accepted? None = yes. Cheap: files are read only when they change."""
+        served, yaml = self.setup_of('map_server'), None      # judge_position checks that it was not touched after loading
+        if served and isinstance(served[0], str):
+            try:
+                st = os.stat(served[0])
+                key = (served[0], st.st_ctime_ns, st.st_ino, st.st_size)
+                if key != self.yaml_sha[0]:
+                    self.yaml_sha = key, revision.sha(served[0])
+                yaml = self.yaml_sha[1]
+            except OSError:
+                pass
+        return revision.problem(self.accepted, db_sha256=self.db_sha, image_sha256=self.position.reference_id,
+                                yaml_sha256=yaml, zones_sha256=self.nogo_sha if self.nogo else None)
+
     # ------------------------------------------------------------ no-go zones
     def check_nogo(self):
         """(Re)load the zones when the file changes, and check they belong to the image Nav2 has loaded."""
         try:
             st = self.nogo_file.stat()
-            key = (st.st_mtime_ns, st.st_size)
+            key = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size)
             if key != self.nogo_key:
                 self.nogo, self.nogo_ok_t, self.nogo_error = None, -math.inf, 'nogo_invalid'
                 self.nogo_key = key
-                self.nogo = Zones.load(self.nogo_file)
+                raw = self.nogo_file.read_bytes()        # judged and used: the same bytes
+                self.nogo_sha = hashlib.sha256(raw).hexdigest()
+                self.nogo = Zones(json.loads(raw))
         except FileNotFoundError:
             self.nogo, self.nogo_key, self.nogo_error = None, None, 'nogo_missing'
             return
@@ -514,9 +551,9 @@ class NavManager(Node):
                       px4_armed=bool(vs and vs.arming_state == VehicleStatus.ARMING_STATE_ARMED) and not latched,
                       px4_age_s=now - self.vs_t, pose=pose, pose_age_s=age,
                       fix_age_s=now - self.loc.fix_t, loc_problem=problem,
-                      setup_problem=self.setup_problem() or self.nogo_problem(pose),
+                      setup_problem=self.setup_problem() or self.nogo_problem(pose) or self.revision_problem(),
                       eph=self.eph if now - self.eph_t <= EPH_MAX_AGE_S else None,
-                      poll_age_s=now - self.ka_seen)
+                      poll_age_s=now - self.ka_seen, rev=revision.ident(self.accepted))
 
     # ------------------------------------------------------------ loop
     def tick(self):
@@ -563,18 +600,22 @@ class NavManager(Node):
                 steps = [req.get('goal')] if kind == 'goto' else req.get('steps')
                 bad = self.goal_refused(steps)
                 r = {'ok': False, 'error': 'refused', 'reason': bad} if bad else \
-                    self.core.load(kind, steps, now, name=req.get('name'), plan_id=req.get('plan_id'))
+                    self.core.load(kind, steps, now, name=req.get('name'), plan_id=req.get('plan_id'),
+                                   rev=revision.ident(self.accepted))
                 self.reply(rid, {**r, 'status': self.core.status(now)})
         elif cmd == 'start':                        # the ONLY command that drives
             pid, seq = req.get('plan_id'), req.get('stop_seq')
-            if not (pid is None or isinstance(pid, str)) or \
-                    not (seq is None or (isinstance(seq, int) and not isinstance(seq, bool))):
+            if pid is None or seq is None or req.get('epoch') is None or req.get('sha256') is None:
+                self.reply(rid, {'ok': False, 'error': 'refused', 'reason': 'guard_missing',
+                                 'needs': ['plan_id', 'stop_seq', 'epoch', 'sha256'], 'status': self.core.status(now)})
+                self.write_status()
+                return
+            if not isinstance(pid, str) or not isinstance(seq, int) or isinstance(seq, bool):
                 self.reply(rid, {'ok': False, 'error': 'rejected', 'reason': 'plan_id must be a string, stop_seq an int'})
                 self.write_status()
                 return
             epoch, sha = req.get('epoch'), req.get('sha256')
-            if not (epoch is None or (isinstance(epoch, int) and not isinstance(epoch, bool))) or \
-                    not (sha is None or isinstance(sha, str)):
+            if not isinstance(epoch, int) or isinstance(epoch, bool) or not isinstance(sha, str):
                 self.reply(rid, {'ok': False, 'error': 'rejected', 'reason': 'epoch must be an int, sha256 a string'})
                 self.write_status()
                 return
@@ -585,8 +626,6 @@ class NavManager(Node):
                 self.write_status()
                 return
             r, actions = self.core.start(now, inp, plan_id=pid, stop_seq=seq)
-            if r.get('ok'):
-                self.ka_seen = now                  # the lease starts with the job
             self.run(actions)
             self.reply(rid, {**r, 'status': self.core.status(now)})
         elif cmd == 'stop':                         # end the leg now, keep the job (G-Control Stop)

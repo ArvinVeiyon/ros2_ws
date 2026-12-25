@@ -12,7 +12,7 @@ Inputs the node supplies each tick (Inputs):
   loc_problem  localisation.LocMonitor's verdict on the pose Nav2 uses, None = confirmed
   setup_problem  wrong map loaded, or the downstream motion permit is not enforced; None = verified
   eph          PX4 vehicle_local_position.eph (m) or None
-  poll_age_s   seconds since G-Control last polled nav-status (keep-alive)
+  poll_age_s   seconds since G-Control last proved that it hears us (keep-alive, nav-watch)
 
 Actions out (tuples): ('send_goal', x, y, yaw) · ('cancel',) · ('speed_limit', m_s)
 
@@ -83,7 +83,8 @@ class Inputs:
     loc_problem: str = 'no_match'
     setup_problem: str = 'not_verified'
     eph: float = None
-    poll_age_s: float = 0.0
+    poll_age_s: float = math.inf
+    rev: str = None                    # name of the accepted map version in use (revision.ident)
 
 
 @dataclass
@@ -93,6 +94,7 @@ class Plan:
     name: str = None
     plan_id: str = None
     loaded: float = 0.0
+    rev: str = None
 
 
 @dataclass
@@ -106,6 +108,7 @@ class Job:
     pos_bad_since: float = None
     distance_remaining: float = None
     plan_id: str = None
+    rev: str = None
     stopped_waiting: bool = False      # stopped during a wait => the resume restarts that wait
     goal_accepted: bool = False        # Nav2 accepted the goal of the current leg
 
@@ -167,6 +170,8 @@ class NavCore:
             return 'px4_not_in_autonav'
         if not inp.px4_armed:
             return 'not_armed'                       # the companion never arms
+        if not inp.poll_age_s <= self.limits.keepalive_s:
+            return 'no_link'                         # Start itself proves nothing: G-Control must be hearing us (F1)
         if inp.setup_problem is not None:
             return inp.setup_problem
         if not self.localised(inp):
@@ -185,7 +190,7 @@ class NavCore:
         return self.state in KEPT and self.job is not None and self.plan is None
 
     # ---------------------------------------------------------------- commands
-    def load(self, kind, steps, now, name=None, plan_id=None):
+    def load(self, kind, steps, now, name=None, plan_id=None, rev=None):
         """goto-load / mission-load: validate + store, NEVER drive. Works disarmed. While a goto runs, a
         loaded goto is the pending re-target (swapped in by the next start, without a stop). Over a stopped
         (kept) job, the new plan replaces it."""
@@ -200,19 +205,24 @@ class NavCore:
             return {'ok': False, 'error': 'rejected', 'reason': 'plan_id must be a printable string of 1-64 chars'}
         if self._active() and not (kind == 'goto' and self.job.kind == 'goto'):
             return {'ok': False, 'error': 'rejected', 'reason': f'a {self.job.kind} is active -- nav-cancel first'}
-        self.plan = Plan(kind=kind, steps=steps, name=name, plan_id=plan_id, loaded=now)
+        self.plan = Plan(kind=kind, steps=steps, name=name, plan_id=plan_id, loaded=now, rev=rev)
         if not self._active():
             self.state, self.reason, self.job = 'loaded', None, None
         return {'ok': True, 'accepted': True, 'steps': len(steps), 'plan_id': plan_id}
 
     def start(self, now, inp, plan_id=None, stop_seq=None):
         """nav-start: the ONLY thing that makes the rover drive. A newer loaded plan wins; otherwise a
-        stopped job continues at its current step. plan_id / stop_seq = the START GUARD (None = unguarded)."""
-        if stop_seq is not None and stop_seq != self.stop_seq:
+        stopped job continues at its current step. plan_id / stop_seq = the START GUARD, always needed: a Start
+        without them could be an old one, held up on the link (Codex 12-25, F2)."""
+        if plan_id is None or stop_seq is None:
+            return {'ok': False, 'error': 'refused', 'reason': 'guard_missing'}, []
+        if stop_seq != self.stop_seq:
             return {'ok': False, 'error': 'refused', 'reason': 'stale_start', 'stop_seq': self.stop_seq}, []
         effective = self.plan if self.plan is not None else (self.job if self.resumable() else None)
-        if plan_id is not None and effective is not None and effective.plan_id != plan_id:
+        if effective is not None and effective.plan_id != plan_id:
             return {'ok': False, 'error': 'refused', 'reason': 'plan_changed', 'plan_id': effective.plan_id}, []
+        if effective is not None and effective.rev != inp.rev:       # made for another map version: look at it again
+            return {'ok': False, 'error': 'refused', 'reason': 'map_changed'}, []
         if self.plan is None and self.resumable():
             return self._resume(now, inp)
         if self.plan is None:
@@ -227,7 +237,7 @@ class NavCore:
         if refusal:
             return {'ok': False, 'error': 'refused', 'reason': refusal}, []
         p, self.plan = self.plan, None
-        self.job = Job(kind=p.kind, steps=p.steps, name=p.name, plan_id=p.plan_id,
+        self.job = Job(kind=p.kind, steps=p.steps, name=p.name, plan_id=p.plan_id, rev=p.rev,
                        started=self.job.started if retarget else now)
         self.state, self.reason = 'running', ('retarget' if retarget else None)
         s = p.steps[0]
@@ -342,6 +352,8 @@ class NavCore:
             return self._abort('disarmed')
         if inp.setup_problem is not None:
             return self._abort(inp.setup_problem)
+        if self.job.rev != inp.rev:
+            return self._abort('map_changed')           # another version was accepted meanwhile
         if inp.poll_age_s > self.limits.keepalive_s:
             return self._abort('link_lost', state='holding')
         if now - self.job.started > self.limits.max_mission_s:

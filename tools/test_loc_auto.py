@@ -1,4 +1,6 @@
 """Decisions of loc_auto.Auto against a fake world, and loc_job's files. No ROS. Run: python3 -m pytest tools/test_loc_auto.py"""
+import hashlib
+import sqlite3
 import json
 import os
 import time
@@ -232,3 +234,41 @@ def test_wishes_and_holds_end_with_the_boot(tmp_path, monkeypatch):
     assert J.intent() == {} and J.hold() is None and J.job() is None
     J.write(J.HOLD, {'boot': J.boot(), 't': time.time(), 'reason': 'recording'})
     assert J.hold() == 'recording'
+
+
+def test_a_map_file_swapped_after_the_yes_is_not_loaded(tmp_path, monkeypatch):
+    """Same name, size and date, other content (Codex 12-25, F3)."""
+    class Said(Exception):
+        pass
+
+    def say(code, **kw):
+        raise Said(kw.get('reason') or kw.get('error'))
+    maps, exp, png = tmp_path / 'm', tmp_path / 'e' / 'a', b'picture'
+    maps.mkdir(), exp.mkdir(parents=True)
+    (exp / 'a.png').write_bytes(png)
+    db = maps / 'a.db'
+    c = sqlite3.connect(db)
+    c.execute('create table Info (parameters text)')
+    c.execute("insert into Info values ('Kp/RoiRatios:0 0 0 0;Vis/RoiRatios:0 0 0 0;')")
+    c.commit(), c.close()
+    for k, v in dict(MAPS=str(maps), EXPORT=str(tmp_path / 'e'), DIR=str(tmp_path / 'd'), say=say, busy=lambda: None, job=lambda: None).items():
+        monkeypatch.setattr(J, k, v)
+    monkeypatch.setattr(J.subprocess, 'run', lambda *a, **k: type('P', (), {'returncode': 1}))
+    monkeypatch.setattr(J.subprocess, 'Popen', lambda *a, **k: (_ for _ in ()).throw(Said('would start')))
+    st = os.stat(db)
+
+    def start():
+        try:
+            J.start('a', hashlib.sha256(png).hexdigest(), st.st_size, int(st.st_mtime))
+        except Said as e:
+            return str(e)
+    yes = {'operator_accepted_utc': 'x', 'db_sha256': hashlib.sha256(db.read_bytes()).hexdigest()}
+    (maps / 'a.reloc.json').write_text(json.dumps(yes))
+    assert start() == 'would start' and (tmp_path / 'd' / 'a.db').read_bytes() == db.read_bytes()
+    b = bytearray(db.read_bytes())
+    b[-1] ^= 1
+    db.write_bytes(b)
+    os.utime(db, (st.st_mtime, st.st_mtime))
+    assert start() == 'map_changed_since_accept'
+    (maps / 'a.reloc.json').write_text(json.dumps({**yes, 'operator_accepted_utc': None}))       # by hand, to look at it
+    assert start() == 'would start'

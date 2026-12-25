@@ -222,9 +222,10 @@ def test_start_is_for_the_position_the_operator_saw():
     a = arb()
     line = a.update(0, 0, rep(), O)
     e, s = line['epoch'], line['reference_id']
-    assert start_refusal(line) is None and start_refusal(line, e, s) is None and start_refusal(line, e) is None
+    assert start_refusal(line, e, s) is None
+    assert start_refusal(line)[0] == start_refusal(line, e)[0] == start_refusal(line, None, s)[0] == 'guard_missing'
     assert start_refusal(line, e + 1, s) == ('position_changed', {'epoch': e, 'sha256': s})
-    assert start_refusal(line, e, 'other')[0] == 'map_changed' and start_refusal(line, sha256='')[0] == 'map_changed'
+    assert start_refusal(line, e, 'other')[0] == 'map_changed' and start_refusal(line, e, '')[0] == 'map_changed'
     lost = a.update(0.1, 0, rep(problem='position_jump'), O)
     assert start_refusal(lost, e, s)[0] == 'position_changed'
-    assert start_refusal(None, e, s)[0] == 'map_changed' and start_refusal(None, e)[0] == 'position_changed'
+    assert start_refusal(None, e, s)[0] == 'map_changed' and start_refusal(None, e)[0] == 'guard_missing'

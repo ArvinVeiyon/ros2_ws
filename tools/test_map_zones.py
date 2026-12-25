@@ -1,4 +1,5 @@
 """map_zones.py and `map_job.py accept` as separate programs in their own HOME, with a made-up 4 x 4 m map."""
+import fcntl
 import hashlib
 import json
 import os
@@ -101,7 +102,10 @@ def test_accept_and_edit_afterwards(h):
     rel = h.maps + '/m.reloc.json'
     assert acc()['reason'] == 'not_ready'
     h.put(('A', SQ)); assert h.stage() == 'ready'
-    open(h.maps + '/m.db', 'w').write('x'); sha = hashlib.sha256(b'x').hexdigest()
+    db = lambda b: (open(h.maps + '/m.db', 'w').write(b), os.utime(h.maps + '/m.db', (1e9, 1e9)))              # noqa: E731
+    db('x'); sha = hashlib.sha256(b'x').hexdigest()
+    assert acc()['reason'] == 'map_export_outdated'                                # the picture is of another map file
+    json.dump({'db_size': 1, 'db_mtime': 10 ** 9}, open(h.d + '/meta.json', 'w'))
     run = lambda b, y: {'test_bag': b, 'accepted': 99, 'total': 100, 'start_yaw_diff_deg': y}                # noqa: E731
     json.dump({'mode': 'visicp', 'db_sha256': sha, 'runs': [run('t1', 3), run('t2', 175)]}, open(rel, 'w')); assert h.stage() == 'ready'
     assert acc('0' * 64)['reason'] == 'sha_mismatch' and h.run('map_job', 'accept', 'm', stdin='x')['ok'] is False and h.stage() == 'ready'
@@ -110,4 +114,30 @@ def test_accept_and_edit_afterwards(h):
     assert h.put(('A', SQ), ('B', [[-1, 1], [0, 1], [0, 1.5]]))['changed'] and h.stage() == 'ready'
     assert json.load(open(rel))['operator_accepted_utc'] and len(json.load(open(rel))['runs']) == 2           # position keeps working
     assert acc()['stage'] == 'accepted'
+    a = json.load(open(rel))['accepted_revision']
+    assert a == {'db_sha256': sha, 'db_size': 1, 'image_sha256': h.sha, 'yaml_sha256': hashlib.sha256(open(h.d + '/m.yaml', 'rb').read()).hexdigest(),
+                 'zones_sha256': hashlib.sha256(open(h.d + '/nogo.json', 'rb').read()).hexdigest()}
+    y = open(h.d + '/m.yaml').read()
+    open(h.d + '/m.yaml', 'w').write(y.replace('0.05', '0.06')); assert h.stage() == 'ready'          # other scale: ask again
+    open(h.d + '/m.yaml', 'w').write(y); assert h.stage() == 'accepted'
+    db('xy'); assert h.stage() == 'ready'
+    db('x'); assert h.stage() == 'accepted'
+    q = json.load(open(rel)); del q['accepted_revision']; json.dump(q, open(rel, 'w')); assert h.stage() == 'ready'  # a yes for nothing in particular
     assert h.run('map_job', 'accept', 'zz', stdin='{}')['reason'] == 'unknown_map'
+
+
+def test_accept_waits_for_a_running_zone_edit(h):
+    h.put(('A', SQ))
+    open(h.maps + '/m.db', 'w').write('x')
+    json.dump({'db_size': 1, 'db_mtime': int(os.stat(h.maps + '/m.db').st_mtime)}, open(h.d + '/meta.json', 'w'))
+    with open(h.d + '/.zones.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        p = subprocess.Popen([sys.executable, T + '/map_job.py', 'accept', 'm'], env=h.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        p.stdin.write(json.dumps({'sha256': h.sha})); p.stdin.close()
+        time.sleep(1.5)
+        assert p.poll() is None and not os.path.exists(h.maps + '/m.reloc.json')
+        z = json.load(open(h.d + '/nogo.json')); z['zones'][0]['name'] = 'edited'
+        json.dump(z, open(h.d + '/nogo.json', 'w'))
+    assert json.loads(p.stdout.read())['stage'] == 'accepted'
+    a = json.load(open(h.maps + '/m.reloc.json'))['accepted_revision']
+    assert a['zones_sha256'] == hashlib.sha256(open(h.d + '/nogo.json', 'rb').read()).hexdigest()      # the edited file, not the old one

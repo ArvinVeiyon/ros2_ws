@@ -1,6 +1,15 @@
 import math
 
-from rover_nav_manager.core import Inputs, Limits, NavCore
+from rover_nav_manager import revision
+from rover_nav_manager.core import Inputs, Limits
+from rover_nav_manager.core import NavCore as Real
+
+
+class NavCore(Real):
+    """Start as G-Control sends it: with what the status shows now, unless a test says otherwise."""
+    def start(self, now, inp, **kw):
+        p = self.plan or (self.job if self.resumable() else None)
+        return super().start(now, inp, **{'plan_id': p.plan_id if p else 'none', 'stop_seq': self.stop_seq, **kw})
 
 OK = dict(px4_autonav=True, px4_armed=True, px4_age_s=0.1, pose=(0.0, 0.0, 0.0), pose_age_s=0.1, fix_age_s=0.5,
           loc_problem=None, setup_problem=None,
@@ -500,3 +509,48 @@ def test_each_leg_needs_its_own_goal_acceptance():
     c.goal_accepted()
     c.nav_result(True, 1.0)
     assert c.state == 'running' and not c.motion_permitted()
+
+
+# ------------------------------------------------------------------ Codex 2026-12-25: F1, F2, F3
+def test_start_without_guards_is_refused_also_on_resume_and_retarget():
+    c = NavCore()
+    for prepare in (lambda: c.load('goto', G, 0.0), lambda: (c.start(0.0, inp()), c.stop()),
+                    lambda: (c.start(0.0, inp()), c.load('goto', G, 0.0))):
+        prepare()
+        before = c.state
+        for kw in ({'plan_id': None}, {'stop_seq': None}, {'plan_id': None, 'stop_seq': None}):
+            r, a = c.start(0.0, inp(), **kw)
+            assert r['reason'] == 'guard_missing' and a == [] and c.state == before
+
+
+def test_start_needs_a_proven_link():
+    c = NavCore()
+    c.load('goto', G, 0.0)
+    for age in (5.1, math.inf, math.nan):
+        r, a = c.start(0.0, inp(poll_age_s=age))
+        assert r['reason'] == 'no_link' and a == [] and c.state == 'loaded'
+    assert Inputs().poll_age_s == math.inf                             # nothing known = no link
+    c.start(0.0, inp())
+    c.stop()
+    assert c.start(1.0, inp(poll_age_s=6.0))[0]['reason'] == 'no_link'  # a resume too
+
+
+def test_a_plan_belongs_to_the_accepted_map_version():
+    c = NavCore()
+    c.load('goto', G, 0.0, rev='v1')
+    assert c.start(0.0, inp(rev='v2'))[0]['reason'] == 'map_changed' == c.start(0.0, inp())[0]['reason']
+    assert c.start(0.0, inp(rev='v1'))[0]['ok'] and c.tick(1.0, inp(rev='v1')) == [] and c.state == 'running'
+    assert ('cancel',) in c.tick(2.0, inp(rev='v2')) and (c.state, c.reason) == ('stopped', 'map_changed')
+    assert c.start(3.0, inp(rev='v2'))[0]['reason'] == 'map_changed' and c.start(3.0, inp(rev='v1'))[0]['resumed']
+
+
+def test_revision():
+    a = {k: str(i) * 64 for i, k in enumerate(revision.KEYS)}
+    assert revision.problem({**a, 'db_size': 3}, **a) is None and revision.ident(a) == revision.ident({**a, 'db_size': 3})
+    for k in a:
+        why = 'zones_changed_since_accept' if k == 'zones_sha256' else 'map_changed_since_accept'
+        assert revision.problem(a, **{**a, k: 'f' * 64}) == why and revision.ident({**a, k: 'f' * 64}) != revision.ident(a)
+        assert revision.problem(a, **{**a, k: None}) == 'map_not_verified'
+        assert revision.problem({**a, k: None}, **{**a, k: None}) == 'map_not_accepted' and revision.ident({**a, k: ''}) is None
+    assert revision.problem(None, **a) == revision.problem({}, **a) == revision.problem([], **a) == 'map_not_accepted'
+    assert revision.problem(a) == 'map_not_verified' and revision.ident(None) is None and revision.sha('/nowhere') is None

@@ -24,6 +24,7 @@ os.environ.update(ROS_DOMAIN_ID='43' if PART == '2' else '42', ROS_AUTOMATIC_DIS
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import rclpy                                                                    # noqa: E402
+from rover_nav_manager import revision                                          # noqa: E402
 from action_msgs.msg import GoalStatus, GoalStatusArray                         # noqa: E402
 from fake_px4 import FakeRover                                                  # noqa: E402
 from nav_msgs.msg import OccupancyGrid                                          # noqa: E402
@@ -40,6 +41,7 @@ SPOOL = W + '/spool'
 MAPS = W + '/maps'
 ZONE = [[4.0, 4.0], [6.0, 4.0], [6.0, 6.0], [4.0, 6.0]]
 fails = []
+DB = 'd' * 64
 
 
 def write_zones(zones=(ZONE,), sha=None):
@@ -48,6 +50,15 @@ def write_zones(zones=(ZONE,), sha=None):
     with open(MAPS + '/new', 'w') as f:
         json.dump(doc, f)
     os.replace(MAPS + '/new', MAPS + '/nogo.json')
+
+
+def accept(**kw):
+    """What map-accept writes: the four files as they are now."""
+    a = {'db_sha256': DB, 'image_sha256': revision.sha(MAPS + '/m.png'), 'yaml_sha256': revision.sha(MAPS + '/house_map_v4.yaml'),
+         'zones_sha256': revision.sha(MAPS + '/nogo.json'), **kw}
+    with open(MAPS + '/acc', 'w') as f:
+        json.dump({'accepted_revision': a}, f)
+    os.replace(MAPS + '/acc', MAPS + '/reloc.json')
 
 
 class FakeCostmap:
@@ -103,7 +114,13 @@ def status():
     return json.load(open(SPOOL + '/status.json'))
 
 
-def cmd(**c):
+def cmd(bare=False, **c):
+    """Start gets what G-Control sends with it: what the status shows now, unless the test says otherwise."""
+    if c.get('cmd') == 'start' and not bare:
+        s = status()
+        p = s.get('plan') or s.get('job') or {}
+        c = {'plan_id': p.get('plan_id') or 'none', 'stop_seq': s['stop_seq'], 'epoch': s['position']['epoch'],
+             'sha256': s['position']['reference_id'] or '0' * 64, **c}
     rid = str(time.time_ns())
     tmp = f'{SPOOL}/.{rid}'
     json.dump(c, open(tmp, 'w'))
@@ -136,6 +153,7 @@ def main():
         open(f'{MAPS}/{n}.yaml', 'w').write('image: m.png\n')
     open(MAPS + '/m.png', 'wb').write(b'image')
     write_zones()
+    accept()
     rclpy.init()
     r = FakeRover()
     r.nav, r.arm = 23, 2
@@ -162,7 +180,8 @@ def main():
     log = open(W + '/mgr.log', 'w')
     mgr = subprocess.Popen(['ros2', 'run', 'rover_nav_manager', 'nav_manager', '--ros-args', '-p', 'spool:=' + SPOOL,
                             '-p', 'map_name:=house_map_v4', '-p', f'nogo_file:={MAPS}/nogo.json',
-                            '-p', f'map_image:={MAPS}/m.png'], stdout=log, stderr=log, start_new_session=True)
+                            '-p', f'map_image:={MAPS}/m.png', '-p', f'accepted_file:={MAPS}/reloc.json',
+                            '-p', 'map_db_sha256:=' + DB], stdout=log, stderr=log, start_new_session=True)
 
     def driving(t=1.0):
         a = len(permits)
@@ -311,7 +330,10 @@ def main():
             check('everything else right: shows the position, setup_problem display_only', ok)
             n = len(permits)
             rep = []
-            for i, c in enumerate((load, dict(cmd='start'))):
+            p = ds['position']
+            os.utime(sp + '/keepalive')
+            for i, c in enumerate(({**load, 'plan_id': 'p'}, dict(cmd='start', plan_id='p', stop_seq=ds['stop_seq'], epoch=p['epoch'],
+                                                                  sha256=p['reference_id']))):
                 json.dump(c, open(f'{sp}/.c{i}', 'w'))
                 os.replace(f'{sp}/.c{i}', f'{sp}/cmd/{i}_{i}.json')
                 for _ in range(40):
@@ -383,6 +405,35 @@ def main():
             serve_map()
             check('  Nav2 reloads it: accepted', wait(lambda s: s['setup_problem'] is None, 4))
 
+            print('B3. exactly what was accepted')
+            os.rename(MAPS + '/reloc.json', MAPS + '/away')
+            check('never accepted: refused', wait(lambda s: s['setup_problem'] == 'map_not_accepted', 3) and
+                  cmd(cmd='start').get('reason') in ('map_not_accepted', 'map_changed'))
+            os.rename(MAPS + '/away', MAPS + '/reloc.json')
+            check('  accepted: ready', wait(lambda s: s['setup_problem'] is None, 3), str(status()['setup_problem']))
+            accept(db_sha256='e' * 64)
+            check('RTAB-Map runs on another map file, same name: refused', wait(
+                lambda s: s['setup_problem'] == 'map_changed_since_accept', 3))
+            accept()
+            write_zones((ZONE, [[4.5, 4.5], [5.0, 4.5], [5.0, 5.0]]))
+            check('zones edited after the yes: refused', wait(lambda s: s['setup_problem'] == 'zones_changed_since_accept', 4),
+                  str(status()['setup_problem']))
+            write_zones()
+            open(MAPS + '/house_map_v4.yaml', 'a').write('origin: [9, 9, 0]\n')
+            time.sleep(0.1)
+            serve_map()
+            check('other scale or origin, same picture: refused', wait(lambda s: s['setup_problem'] == 'map_changed_since_accept', 4),
+                  str(status()['setup_problem']))
+            open(MAPS + '/house_map_v4.yaml', 'w').write('image: m.png\n')
+            time.sleep(0.1)
+            serve_map()
+            check('  all as accepted: drives', drive(), str(status()))
+            accept(zones_sha256='e' * 64)
+            stops('the yes is for something else now', 1.5, 'zones_changed_since_accept')
+            accept()
+            check('  drives again', drive(), str(status()))
+            cmd(cmd='stop')
+
             print('C. while driving')
             check('drives when everything is right', drive(), str(status()))
             if fails:
@@ -440,6 +491,16 @@ def main():
             check('Start for an older position: refused, nothing moves', cmd(cmd='start', epoch=e - 1, sha256=sha).get('reason')
                   == 'position_changed' and driving(0.6) == 0 and status()['state'] != 'running')
             check('Start for another map image: refused', cmd(cmd='start', epoch=e, sha256='0' * 64).get('reason') == 'map_changed')
+            for k in ('plan_id', 'stop_seq', 'epoch', 'sha256'):
+                check(f'Start without {k}: refused', cmd(cmd='start', **{k: None}).get('reason') == 'guard_missing')
+            check('Start with nothing: refused, nothing moves', cmd(bare=True, cmd='start').get('reason') == 'guard_missing' and
+                  driving(0.6) == 0 and status()['state'] != 'running')
+            s = status()
+            time.sleep(5.5)                              # nobody proves the link
+            p = json.load(open(SPOOL + '/status.json'))
+            a = cmd(bare=True, cmd='start', plan_id=s['plan']['plan_id'], stop_seq=s['stop_seq'], epoch=p['position']['epoch'],
+                    sha256=sha)
+            check('Start with all four but no proven link: refused', a.get('reason') == 'no_link', str(a)[:200])
             check('  malformed: refused', cmd(cmd='start', epoch='x').get('error') == 'rejected')
             r.pose_corr = [3.0, 0.0]                     # the position jumps after the operator looked
             wait(lambda s: s['position']['epoch'] != e, 6)
