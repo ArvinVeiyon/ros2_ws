@@ -7,7 +7,7 @@ for t in disarm_guard speed_guard position_wait motion_permit; do ~/sim/ros/buil
 cp src/autonav_mode/test/sitl/*.py ~/sim/scripts/
 echo "== new cases"; nice python3 src/autonav_mode/test/sitl/bridge_test.py unused too_fast backwards_cmd rolls_back no_stop stop_button stop_manual stop_kill 2>&1 | grep -E "^(PASS|FAIL)|Error"
 echo "== drives"; export ROS_DOMAIN_ID=42 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
-Z=$HOME/map_export/Trial_House/nogo.json     # the areas Terra may not enter
+Z=$HOME/sim/zones_Trial_House.json      # the areas Terra may not enter; fresh copy: scp roz@10.10.10.11:map_export/Trial_House/nogo.json $Z
 nice python3 src/rover_nav_manager/test/offline/drive_sim.py ~/map_export/Trial_House $Z \
  "straight_2m_from_here:-0.985,-2.566,-0.179:0.98,-2.92" \
  "out_and_back:-0.985,-2.566,-0.179:0.9,-2.8;-0.9,-2.55" \
