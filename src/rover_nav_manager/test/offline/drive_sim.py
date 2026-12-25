@@ -3,7 +3,9 @@
 motion permit is fresh, publishes /odom + TF, and its lidar sees the map's walls and boxes that are NOT on the map. No PX4, no collision
 stop of autonav_mode, ideal wheels: it checks routes and driving around things, not stopping distances.
 
+    VIEW=1: repeats the scenarios until it is stopped (tools/drive_view.sh shows it live in Foxglove).
     drive_sim.py <map export dir> <zones json or -> <scenario ...>     scenario = name:x,y,yaw:gx,gy[:box x,y,half size][:blocked]"""
+import itertools
 import json
 import math
 import os
@@ -24,6 +26,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Header
+from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import StaticTransformBroadcaster
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -51,6 +54,9 @@ class Rover(FakeRover):
         st.header.frame_id, st.child_frame_id, st.transform.rotation.w = 'base_link', 'lidar_link', 1.0
         self.static = StaticTransformBroadcaster(self.n)
         self.static.sendTransform(st)
+        self.view = self.n.create_publisher(MarkerArray, '/sim/view', 1)
+        self.goal, self.word = None, ''
+        self.n.create_timer(0.2, self.show)
         self.n.create_timer(0.02, self.move)
         self.n.create_timer(0.1, self.scan)
         edge = []
@@ -132,6 +138,27 @@ class Rover(FakeRover):
         self.sc.publish(m)
         self.track.append((round(self.odom[0], 2), round(self.odom[1], 2), round(self.yaw, 2), round(self.cmd[0], 2), round(self.cmd[1], 2)))
 
+    def show(self):
+        """Body, front, box, goal and one line of text for a viewer."""
+        def m(i, kind, xy, size, rgb, z=0.1, text=''):
+            k = Marker(ns='sim', id=i, type=kind, action=Marker.ADD if xy else Marker.DELETE, text=text)
+            k.header.frame_id, k.header.stamp, k.pose.orientation.w = 'map', self.n.get_clock().now().to_msg(), 1.0
+            k.scale.x, k.scale.y, k.scale.z = size
+            k.color.r, k.color.g, k.color.b, k.color.a = *rgb, 0.9
+            if xy:
+                k.pose.position.x, k.pose.position.y, k.pose.position.z = float(xy[0]), float(xy[1]), z
+            return k
+        c, s, (x, y) = math.cos(self.yaw), math.sin(self.yaw), self.odom[:2]
+        body = m(0, Marker.CUBE, (x - 0.02 * c, y - 0.02 * s), (0.73, 0.45, 0.2), (0.1, 0.4, 1.0))
+        front = m(1, Marker.ARROW, (x, y), (0.6, 0.08, 0.08), (1.0, 1.0, 1.0), 0.25)
+        self.q(body.pose.orientation)
+        self.q(front.pose.orientation)
+        b = self.box
+        self.view.publish(MarkerArray(markers=[
+            body, front, m(2, Marker.CUBE, b, (2 * b[2] if b else 0.1,) * 2 + (0.4,), (1.0, 0.5, 0.0), 0.2),
+            m(3, Marker.CYLINDER, self.goal, (0.3, 0.3, 0.05), (0.1, 0.8, 0.2)),
+            m(4, Marker.TEXT_VIEW_FACING, (x, y + 0.6), (0.2, 0.2, 0.2), (0.9, 0.1, 0.6), 0.5, f'{self.word}  {self.v:.2f} m/s')]))
+
     def touches(self):
         """The body's outline on a wall or the box?"""
         c, s = math.cos(self.yaw), math.sin(self.yaw)
@@ -139,6 +166,7 @@ class Rover(FakeRover):
 
 
 def main(folder, zones, *scen):
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))           # so that `finally` ends Nav2 and the manager
     d, name = pathlib.Path(folder).expanduser(), pathlib.Path(folder).name
     T = pathlib.Path(tempfile.mkdtemp(prefix='drive_sim_'))
     os.environ['NAV_SPOOL'], os.environ['ROS_LOG_DIR'] = str(T / 'spool'), str(T / 'log')
@@ -198,7 +226,8 @@ def main(folder, zones, *scen):
         up = lambda: 'Managed nodes are active' in (T / 'nav2.log').read_text()
         spin(60, up)
         spin(4)
-        for n, s, g, box, blocked in S:
+        for n, s, g, box, blocked in itertools.cycle(S) if os.environ.get('VIEW') else S:
+            r.goal, r.word = g, n
             r.nav, r.arm = 4, 1
             place(s)
             spin(4)
@@ -228,7 +257,10 @@ def main(folder, zones, *scen):
             print('PASS' if ok else 'FAIL', n, f'{time.monotonic() - t0:.0f} s, {way:.1f} m driven, {off:.2f} m from the goal, top {r.vmax:.2f} m/s,'
                   f' touched {hit[:2] or "nothing"}, state {st.get("state")} {st.get("reason")}, start {ans.get("ok")} {ans.get("error", "")} {ans.get("reason", "")}',
                   'track', r.track[::20], flush=True)
+            r.word = f'{n}: {"arrived" if ok else "NOT arrived"}'
             cmd(cmd='cancel')
+            if os.environ.get('VIEW'):
+                spin(6)
     finally:
         for p in procs:
             os.killpg(p.pid, signal.SIGINT)
