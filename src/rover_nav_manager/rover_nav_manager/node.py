@@ -61,7 +61,7 @@ from tf2_ros import Buffer, TransformListener
 
 from .core import Inputs, Limits, NavCore, finite
 from .localisation import LocLimits, LocMonitor
-from .position import PositionArbiter, PositionLimits, map_report
+from .position import PositionArbiter, PositionLimits, map_report, start_refusal
 from .nogo import Zones
 
 PLAN_MAX_POINTS = 200
@@ -570,6 +570,18 @@ class NavManager(Node):
             if not (pid is None or isinstance(pid, str)) or \
                     not (seq is None or (isinstance(seq, int) and not isinstance(seq, bool))):
                 self.reply(rid, {'ok': False, 'error': 'rejected', 'reason': 'plan_id must be a string, stop_seq an int'})
+                self.write_status()
+                return
+            epoch, sha = req.get('epoch'), req.get('sha256')
+            if not (epoch is None or (isinstance(epoch, int) and not isinstance(epoch, bool))) or \
+                    not (sha is None or isinstance(sha, str)):
+                self.reply(rid, {'ok': False, 'error': 'rejected', 'reason': 'epoch must be an int, sha256 a string'})
+                self.write_status()
+                return
+            other = start_refusal(self.position_line, epoch, sha)     # this tick's position, judged in inputs()
+            if other:
+                self.reply(rid, {'ok': False, 'error': 'refused', 'reason': other[0], **other[1],
+                                 'status': self.core.status(now)})
                 self.write_status()
                 return
             r, actions = self.core.start(now, inp, plan_id=pid, stop_seq=seq)

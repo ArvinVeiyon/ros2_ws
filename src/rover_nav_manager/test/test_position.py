@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'rover_preview'))
 from rover_nav_manager.localisation import LocMonitor                                          # noqa: E402
-from rover_nav_manager.position import PositionArbiter, Report, gps_report, map_report         # noqa: E402
+from rover_nav_manager.position import PositionArbiter, Report, gps_report, map_report, start_refusal  # noqa: E402
 from rover_preview.alignment import Alignment                                                  # noqa: E402
 from rover_preview.geo import LocalCartesian                                                   # noqa: E402
 
@@ -216,3 +216,15 @@ def test_gps_faults_take_the_right_to_drive_at_once_and_it_must_requalify(fault,
 def test_untrusted_fc_heading_never_drives():
     feed = outdoors('none')
     assert not any(feed(k)['drive_valid'] for k in range(1, 30))
+
+
+def test_start_is_for_the_position_the_operator_saw():
+    a = arb()
+    line = a.update(0, 0, rep(), O)
+    e, s = line['epoch'], line['reference_id']
+    assert start_refusal(line) is None and start_refusal(line, e, s) is None and start_refusal(line, e) is None
+    assert start_refusal(line, e + 1, s) == ('position_changed', {'epoch': e, 'sha256': s})
+    assert start_refusal(line, e, 'other')[0] == 'map_changed' and start_refusal(line, sha256='')[0] == 'map_changed'
+    lost = a.update(0.1, 0, rep(problem='position_jump'), O)
+    assert start_refusal(lost, e, s)[0] == 'position_changed'
+    assert start_refusal(None, e, s)[0] == 'map_changed' and start_refusal(None, e)[0] == 'position_changed'

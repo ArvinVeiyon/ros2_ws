@@ -260,6 +260,9 @@ class World:
         p = (load(J.SPOOL + '/status.json') or {}).get('position') or {}
         if p.get('state') != 'valid' or not p.get('odom') or not p.get('reference_id'):
             return
+        i = J.intent()
+        if i.get('here') and ((J.job() or {}).get('started_t') or 0) * 1e9 < i['gen']:
+            return              # a job from before the operator said where it is: its position must not outvote them
         new = {'map': p['map'], 'sha256': p['reference_id'], 'pose': [p['x'], p['y'], p['yaw']], 'odom': p['odom'],
                'boot': J.boot(), 'gid': self.gid(), 't': time.time()}
         old = load(PLACE) or {} if now - self.disk_t > 20.0 else None

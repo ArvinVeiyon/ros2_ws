@@ -48,6 +48,8 @@ sleep 5; want 6 '"phase":"valid".*"auto":true' 'watcher restarted, position kept
 python3 $H/loc_job.py stop >/dev/null; sleep 4; want 4 '"running":false.*"reason":"operator_stop".*"phase":"not_running"' 'stays off after the operator stop'
 python3 $H/loc_job.py here A 3 4 0.25 >/dev/null; want 15 '"phase":"valid".*"start_from":"operator"' 'starts again where the operator says'
 grep -q 'initial_pose:=3.000 4.000 0 0 0 0.2500' $T/args && echo 'ok   from that position' || { echo "FAIL args: $(cat $T/args)"; F=1; }
+sleep 3; python3 $H/loc_job.py here A 7 8 0.75 >/dev/null; sleep 2; want 15 '"phase":"valid".*"start_from":"operator"' 'operator corrects a position that was valid'
+grep -q 'initial_pose:=7.000 8.000 0 0 0 0.7500' $T/args && echo 'ok   from the corrected place' || { echo "FAIL args: $(cat $T/args)"; F=1; }
 sleep 2; python3 $H/loc_job.py hold building >/dev/null; want 6 '"reason":"building"' 'paused for a build'
 python3 $H/loc_job.py release >/dev/null; want 15 '"phase":"valid".*"start_from":"last_place"' 'back from the last place'
 grep -q 'initial_pose:=1.000 2.000 0 0 0 0.5000' $T/args && echo 'ok   the remembered one' || { echo "FAIL args: $(cat $T/args)"; F=1; }

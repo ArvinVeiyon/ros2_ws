@@ -150,7 +150,7 @@ def report(j):
         t = os.stat(SPOOL + '/status.json').st_mtime
         if up and -0.5 <= time.time() - t < 2 and t >= j['started_t']:
             pos = json.load(open(SPOOL + '/status.json')).get('position')
-            if pos and (pos.get('map') != j['map'] or pos.get('reference_id') not in (None, j['sha256'])):
+            if pos and (pos.get('map') != j['map'] or pos.get('reference_id') != j['sha256']):
                 pos = None
     except (OSError, ValueError):
         pass

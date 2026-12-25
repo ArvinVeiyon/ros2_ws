@@ -32,6 +32,18 @@ FRAME = {'map': 'map', 'gps': 'site_enu'}
 QUIET = {'map': ('match_too_old', 'rtabmap_silent', 'pose_stale', 'confirming'), 'gps': ('GPS_DEGRADED', 'HEADING_UNTRUSTED')}
 
 
+def start_refusal(line, epoch=None, sha256=None):
+    """What the operator saw when pressing Start, against the position now: (reason, facts) or None.
+    A guard that was not sent (None) is not checked; a position that is not there never matches one that was."""
+    line = line or {}
+    facts = {'epoch': line.get('epoch'), 'sha256': line.get('reference_id')}
+    if sha256 is not None and sha256 != facts['sha256']:
+        return 'map_changed', facts
+    if epoch is not None and epoch != facts['epoch']:
+        return 'position_changed', facts
+    return None
+
+
 @dataclass
 class PositionLimits:
     fix_max_age_s: float = 5.0         # Vinoth 12-24 (map); the same for GPS until measured

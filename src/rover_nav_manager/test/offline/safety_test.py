@@ -172,6 +172,14 @@ def main():
             time.sleep(0.1)
         return len(permits) - a
 
+    def go(x, y):
+        """Move as wheels can, 2 m/s: a step at once is an odometry_reset and voids the matches."""
+        x0, y0 = r.odom[:2]
+        n = max(1, int(max(abs(x - x0), abs(y - y0)) / 0.1))
+        for i in range(1, n + 1):
+            r.odom[:2] = [x0 + (x - x0) * i / n, y0 + (y - y0) * i / n]
+            time.sleep(0.06)
+
     def ready():
         r.match, r.info_on, r.pose_on, r.pose_corr = True, True, True, None
         return wait(lambda s: s['localised'] and s['setup_problem'] is None, 12)
@@ -239,11 +247,11 @@ def main():
             r.match = False
             p = line('estimated', 7, reason='match_too_old')
             check('  new epoch', p['epoch'] != e)
-            r.odom[0] += 0.5
-            time.sleep(1.2)
-            check('  the wheels carry it', abs(status()['position']['x'] - p['x'] - 0.5) < 0.05, str(status()['position']))
+            go(r.odom[0] + 0.5, r.odom[1])
+            time.sleep(0.8)
+            check('  the wheels carry it', abs((status()['position']['x'] or 99) - p['x'] - 0.5) < 0.05, str(status()['position']))
             line('invalid', 20)
-            r.odom[0] -= 0.5
+            go(r.odom[0] - 0.5, r.odom[1])
             check('  back after new matches', ready() and wait(lambda s: s['position']['drive_valid'], 5))
             r.rt.set_parameters([Parameter('database_path', value='/maps/other.db')])
             line('invalid', 4, reason='wrong_map')
@@ -362,13 +370,13 @@ def main():
             stops('planner costmap goes silent', 7.5, 'nogo_not_active')
             cm.alive = True
             check('drives', drive(), str(status()))
-            r.odom[:2] = [3.4, 5.0]                      # 0.25 m before the zone with the nose, all else healthy
+            go(3.4, 5.0)                                 # 0.25 m before the zone with the nose, all else healthy
             check('  near a zone, body clear: still drives', driving() >= 7 and status()['setup_problem'] is None,
                   str(status()['setup_problem']))
-            r.odom[0] = 3.7                              # nose at 4.045: 4.5 cm inside
+            go(3.7, 5.0)                                 # nose at 4.045: 4.5 cm inside
             stops('body touches a zone', 1.0, 'in_nogo_zone')
             check('  Start refused there', cmd(cmd='start').get('reason') == 'in_nogo_zone')
-            r.odom[:2] = [-0.34, -0.56]
+            go(-0.34, -0.56)
             time.sleep(1)
             os.replace(shutil.copy(MAPS + '/m.png', MAPS + '/m2.png'), MAPS + '/m.png')     # same bytes, new file
             check('map image replaced after Nav2 loaded it: refused', wait(lambda s: s['setup_problem'] == 'nogo_wrong_map', 3))
@@ -426,6 +434,24 @@ def main():
         if PART in ('2', ''):
             print('D. Nav2 goals')
             ready()
+            cmd(**load)
+            p = status()['position']
+            e, sha = p['epoch'], p['reference_id']
+            check('Start for an older position: refused, nothing moves', cmd(cmd='start', epoch=e - 1, sha256=sha).get('reason')
+                  == 'position_changed' and driving(0.6) == 0 and status()['state'] != 'running')
+            check('Start for another map image: refused', cmd(cmd='start', epoch=e, sha256='0' * 64).get('reason') == 'map_changed')
+            check('  malformed: refused', cmd(cmd='start', epoch='x').get('error') == 'rejected')
+            r.pose_corr = [3.0, 0.0]                     # the position jumps after the operator looked
+            wait(lambda s: s['position']['epoch'] != e, 6)
+            check('  the position jumped since: refused', cmd(cmd='start', epoch=e, sha256=sha).get('reason') == 'position_changed'
+                  and driving(0.6) == 0)
+            ready()
+            wait(lambda s: s['position']['drive_valid'], 12)
+            p = status()['position']
+            check('Start for the position now: drives', cmd(cmd='start', epoch=p['epoch'], sha256=p['reference_id'])['ok'] and
+                  wait(lambda s: s['state'] == 'running', 3) and driving() >= 5)
+            cmd(cmd='cancel')
+            time.sleep(2.0)
             nav.accept_delay = 1.5
             cmd(**load)
             cmd(cmd='start')
