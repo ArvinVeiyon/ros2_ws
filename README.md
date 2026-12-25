@@ -28,6 +28,9 @@ ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collis
   - `rov_ext` (`rov_ext_cpp`)
   - `collision_manual_mode`
   - `rov_collision_stop` (`rov_collision_stop_cpp`)
+- Rover driving (Terra):
+  - `rover_odometry`, `rover_ekf_bridge`, `autonav_mode`: run on the companion
+  - `rover_nav2` (Nav2 settings, launch files), `rover_nav_manager` (goals, Start, safety checks): run on ROZ-NAV2
 - Python service/control packages:
   - `rc_control`
   - `tfmini_sensor`
@@ -51,6 +54,42 @@ ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collis
 - `collision_manual_mode`: `collision_manual_node` executable
 - `rov_manual_cpp`: `rov_manual` executable
 - `rov_ext_cpp`: `rov_ext` executable
+
+## Services (read from both Pis, 2026-12-26)
+Look: `systemctl status <name>`; log: `journalctl -u <name>`. Details per service: [`docs/setup_manual.md`](docs/setup_manual.md) Part C.
+
+**Companion `Vind-Roz` (10.10.10.10)**
+
+| Service | At boot | What it does |
+|---|---|---|
+| `mavlink.router` | on | MAVLink between the flight controller and G-Control |
+| `microxrce-agent` | on | flight controller topics in ROS 2 (`/fmu/...`) |
+| `rc_control_node` | on | functions on the RC channels |
+| `rover-odometry` | on | wheel speed → `/odom` |
+| `rover-autonav-mode` | on | the AutoNav mode, collision stop, disarm guard |
+| `rover-ekf-bridge` | on, silent | wheel speed → flight controller, only after "Terra is on the floor" in G-Control |
+| `vision_streaming` | on | video to G-Control |
+| `wifibroadcast` / `wifibroadcast@drone` | on | WFB radio link |
+| `pxlabs-wfb-wifi-guard` | on | sets the radio cards' roles at boot, WFB first |
+| `nav2-peer-power` | on | switches ROZ-NAV2 off when the companion is switched off (not on a reboot) |
+| `ext5v-logger` | on | logs the 5 V supply |
+| `system_files_sync.timer` | on | daily backup of the system files |
+| `rover-autonav-watchdog`, `rover-camera`, `rover-scan`, `rover-scan-3d`, `rover-nav2`, `tfmini` | off | not used here (camera and scans run on ROZ-NAV2; `tfmini` is for the drone) |
+
+**ROZ-NAV2 (10.10.10.11, `ssh roz@10.10.10.11` from the companion)**
+
+| Service | At boot | What it does |
+|---|---|---|
+| `rover-camera` | on | Gemini 336L camera |
+| `rover-lidar` | on | D500 lidar → `/scan_lidar` |
+| `rover-scan` | on | depth image → `/scan`, used by the collision stop |
+| `rover-scan-3d` | on | height-aware `/scan_3d` |
+| `rover-loc-auto` (user service) | on | finds the position on the saved map by itself; starts RTAB-Map, the manager and Nav2 |
+| `rover-map-job` (user service) | on, ends by itself | continues making a map after a power cut |
+| `rover-nav2` | off | the older Nav2 start; **Nav2 has no service of its own now**, `rover-loc-auto` starts it when the position is valid |
+
+User services: `systemctl --user status rover-loc-auto`, `journalctl --user -u rover-loc-auto`. The companion's services (`rover-odometry`, `rover-autonav-mode`,
+`rover-ekf-bridge`, MAVLink, WFB ...) are masked on ROZ-NAV2, so that they can never run twice.
 
 ## Important Config Files
 - RC mapping: `src/rc_control/config/rc_mapping.yaml`
@@ -82,18 +121,18 @@ ros2 pkg list | rg "rc_control|tfmini_sensor|vision_streaming|rov_collision_stop
 
 ## Typical Workflow
 ```bash
-git checkout main_dev
+git checkout main
 git pull --ff-only
 # make changes
 git add <files>
 git commit -m "your message"
-git push origin main_dev
+git push origin main
 ```
 
 ## Release Workflow
 ```bash
-# from main_dev after validation
+# from the work branch (now: map-create) after validation and installing
 git checkout main
-git merge --ff-only main_dev
+git merge --ff-only map-create
 git push origin main
 ```

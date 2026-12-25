@@ -316,18 +316,20 @@ yaml is live.
 
 ## C1. Service summary
 
+**Two computers (2026-12-26): the complete list for both is in [`../README.md`](../README.md) → Services.** The camera and scan units run on ROZ-NAV2.
+
 | Service | State | Purpose |
 |---|---|---|
-| `rover-camera` | ✅ enabled | Orbbec Gemini 336L wrapper — depth, colour, IMU, point cloud |
-| `rover-scan` | ✅ enabled | depth image → `/scan` **and** the `base_link→camera_link` TF |
-| `rover-scan-3d` | enabled, **inactive** | height-aware `/scan_3d`, runs *alongside* `rover-scan` |
+| `rover-camera` | ✅ enabled on ROZ-NAV2, disabled on the companion | Orbbec Gemini 336L wrapper — depth, colour, IMU, point cloud |
+| `rover-scan` | ✅ enabled on ROZ-NAV2, disabled on the companion | depth image → `/scan` **and** the `base_link→camera_link` TF |
+| `rover-scan-3d` | ✅ enabled on ROZ-NAV2, disabled on the companion | height-aware `/scan_3d`, runs *alongside* `rover-scan` |
 | `rover-odometry` | ✅ enabled | VESC eRPM → `/odom` + `odom→base_link` TF |
 | `rover-autonav-mode` | ✅ enabled | PX4 custom mode "AutoNav" + the collision reflex |
-| `rover-nav2` | **disabled on purpose** | the six Nav2 servers — this is what publishes `/cmd_vel`, i.e. what MOVES the rover. Manual start per run (C6b) |
+| `rover-nav2` | **disabled on purpose** | the six Nav2 servers — this is what publishes `/cmd_vel`, i.e. what MOVES the rover. Older start by hand (C6b); for drives on a saved map `rover-loc-auto` on ROZ-NAV2 starts Nav2 |
 | `rc_control_node` | ✅ enabled | RC-channel actions: camera switch, shutdown |
 | `microxrce-agent` | ✅ enabled | uXRCE-DDS bridge on `ttyAMA4` |
 | `mavlink.router` | ✅ enabled | MAVLink fan-out, incl. `tcp:5760` |
-| `vision_streaming` | enabled, **inactive** | FPV H.264 stream |
+| `vision_streaming` | ✅ enabled, running | FPV H.264 stream |
 | `rover-ekf-bridge` | ✅ enabled since 2026-12-26, **silent until the floor is confirmed** (C10.3) | EV → PX4; wheels-up limit-cycle hazard |
 | `tfmini` | **disabled** | ⚠️ **must be enabled for the DRONE** |
 
