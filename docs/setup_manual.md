@@ -610,6 +610,8 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   the proved answer LEFT the rover (`keepalive` holds that CLOCK_MONOTONIC time), so link dead → hold is 5 s at most (1.5 m at
   0.30 m/s), also after a frozen manager wakes up; the collision reflex and the RC work all that time. ⚠️ Known: two G-Controls at
   once share one lease, and a client that acknowledges answers it never got would be believed.
+- ⚠️ **Known (12-25, also before the new gate, 24 of 24 tries offline):** a new goal + Start within ~3 s of a Start ends in `goal_not_settled`: no motion,
+  Start again. ⬜ Safe, but a nuisance when re-targeting quickly.
 - **Speed cap:** 0.30 m/s, through Nav2's speed limit.
 
 **Guaranteed stops live in `autonav_mode` (C6), downstream of Nav2, not here:**

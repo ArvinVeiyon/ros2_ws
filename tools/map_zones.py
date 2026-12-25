@@ -101,13 +101,20 @@ def get(name):
     if sha is None:
         refuse('map_not_exported')
     f = f'{J.EXPORT}/{name}/nogo.json'
-    d = J.read(f)
-    if os.path.exists(f) and not isinstance(d.get('zones'), list):
+    try:
+        raw = open(f, 'rb').read()               # shown and named: the same bytes
+    except OSError:
+        raw = None
+    try:
+        d = json.loads(raw) if raw is not None else {}
+    except ValueError:
+        d = {}
+    if raw is not None and not (isinstance(d, dict) and isinstance(d.get('zones'), list)):
         refuse('zones_unreadable')
     # saved = the operator has answered for THIS image; other_image = these zones belong to an older picture
     here = d.get('map_sha256') == sha
     J.say(0, ok=True, map=name, sha256=sha, saved=here, other_image=bool(d) and not here,
-          zones_id=file_id(name), zones_sha256=d.get('map_sha256'), zones=d.get('zones', []),
+          zones_id=raw and hashlib.sha256(raw).hexdigest(), zones_sha256=d.get('map_sha256'), zones=d.get('zones', []),
           no_glass=bool(d.get('no_glass')), updated_utc=d.get('updated_utc'))
 
 

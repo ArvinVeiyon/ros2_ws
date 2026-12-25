@@ -184,6 +184,7 @@ def main():
         mp.publish(m)
     serve_map()
     log = open(W + '/mgr.log', 'w')
+    t_mgr = time.monotonic()
     mgr = subprocess.Popen(['ros2', 'run', 'rover_nav_manager', 'nav_manager', '--ros-args', '-p', 'spool:=' + SPOOL,
                             '-p', 'map_name:=house_map_v4', '-p', f'nogo_file:={MAPS}/nogo.json',
                             '-p', f'map_image:={MAPS}/m.png', '-p', f'accepted_file:={MAPS}/reloc.json',
@@ -493,6 +494,12 @@ def main():
 
         if PART in ('2', ''):
             print('D. Nav2 goals')
+            time.sleep(0.5)
+            beat(SPOOL, ago=time.monotonic() - t_mgr + 0.05)
+            time.sleep(0.3)
+            a = json.load(open(SPOOL + '/status.json'))
+            a = cmd(bare=True, cmd='start', plan_id='x', stop_seq=a['stop_seq'], epoch=a['position']['epoch'], sha256='0' * 64)
+            check('a proof from before the manager started is not used', a['ok'] is False and nav.goals == 0, str(a)[:200])
             ready()
             cmd(**load)
             p = status()['position']
@@ -573,7 +580,11 @@ def main():
             time.sleep(0.4)
             check('an older FollowPath still drives: permit withdrawn', driving() == 0)
             fp.publish(GoalStatusArray())
+            s = status()                                 # the leg ends by itself 3.0 s after the disturbance
             check('  it ended: still nothing while its speed fades out (1.6 s)', driving(1.6) == 0)
+            check('  the leg ends', wait(lambda s: 'goal_not_settled' in str(s['reason']), 3), str(status()['reason']))
+            a = cmd(cmd='start', stop_seq=s['stop_seq'])
+            check('  a Start from before that end: refused', a.get('reason') == 'stale_start', str(a)[:300])
             check('  then drives again', drive(), str(status()))
             nav.srv.destroy()
             stops('Nav2 disappears', 3.0)

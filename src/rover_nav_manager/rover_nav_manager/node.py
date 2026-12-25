@@ -132,6 +132,7 @@ class NavManager(Node):
         for f in (self.spool / 'cmd').iterdir():    # nothing queued before a restart may execute
             f.unlink(missing_ok=True)
         (self.spool / 'keepalive').unlink(missing_ok=True)       # a proof from before this start counts for nothing
+        self.born = self.mono()
         self.ka_seen = -math.inf                    # when G-Control was last proved to hear us
 
         self.vs, self.vs_t, self.exit_latched = None, -math.inf, False
@@ -538,7 +539,7 @@ class NavManager(Node):
             pass
         try:
             m = float((self.spool / 'keepalive').read_text()[:40])
-            if self.ka_seen < m <= now:              # never from the future (another boot), never backwards
+            if max(self.ka_seen, self.born) < m <= now:      # not from the future or before this start, never backwards
                 self.ka_seen = m
         except (OSError, ValueError):
             pass
