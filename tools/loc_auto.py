@@ -29,6 +29,7 @@ TRY_S = 90.0             # to a confirmed match: 7-50 s seen on 12-25
 SEED_S = 30.0            # a right last place matched within 5 s in replays
 REST_S = 120.0           # after a complete search without a match, before the next one
 LOST_S = 300.0           # lost this long: maybe carried to another place, search again
+STOP_AGAIN_S = 5.0       # after a refused stop
 CRASHES, CRASH_WINDOW_S = 3, 600.0
 PLACE = J.DIR + '/place.json'
 SENSORS = ('camera', 'lidar', 'wheels')
@@ -82,12 +83,17 @@ def carried(place, boot, gid, odom):
     return p if all(map(math.isfinite, p)) else None
 
 
+class Refused(Exception):
+    """The running job may not be stopped now; the text is the reason."""
+
+
 class Auto:
     """The decisions. World = everything outside (io): candidates(), intent(), hold(), busy(), status(), start(m), stop()."""
 
     def __init__(self, io, last_map=None):
         self.io, self.last_map = io, last_map
-        self.gen = None
+        self.gen, self.auto = None, True
+        self.now, self.ask_t, self.no_stop = 0.0, -1e9, None
         self.line = {}
         self.reset()
 
@@ -105,9 +111,18 @@ class Auto:
             self.line['guess'] = self.io.guess()
         return self.line
 
+    def stop(self):
+        """Stop the job, or Refused: then it still runs and nothing that was decided counts (Codex 12-26, fifth look)."""
+        if self.now >= self.ask_t:
+            r = self.io.stop()
+            if r.get('ok'):
+                return
+            self.ask_t, self.no_stop = self.now + STOP_AGAIN_S, r.get('reason') or r.get('error') or 'stop_failed'
+        raise Refused(self.no_stop)
+
     def off(self, reason):
         if self.io.status()['map']:
-            self.io.stop()
+            self.stop()
         self.map = None
         return self.say('not_running', reason=reason)
 
@@ -115,6 +130,22 @@ class Auto:
         return sorted(c, key=lambda m: m[0] != self.last_map)          # last used first, else as registered
 
     def tick(self, now, missing):
+        self.now = now
+        before = {k: list(v) if isinstance(v, list) else v for k, v in vars(self).items() if k not in ('ask_t', 'no_stop')}
+        try:
+            return self.decide(now, missing)
+        except Refused as e:
+            vars(self).update(before)                                  # decided again at the next tick
+            st = self.io.status()
+            if not st['running']:
+                return self.say('not_running', reason=str(e))
+            m = self.map
+            if self.was_valid and m and m[0] == st['map']:
+                phase = st['state'] if st['state'] in ('valid', 'estimated') else 'lost'
+                return self.say(phase, reason=None if phase == 'valid' else str(e), map=m[0], sha256=m[1])
+            return self.say('searching', reason=str(e), trying=st['map'])
+
+    def decide(self, now, missing):
         it = self.io.intent()
         self.auto = it.get('mode', 'auto') == 'auto'
         if it.get('gen') != self.gen:                                  # the operator decided something new
@@ -153,7 +184,7 @@ class Auto:
             self.map = None
         if missing:
             if st['map']:
-                self.io.stop()
+                self.stop()
             return self.say('waiting_sensors', waiting_for=missing)
         if now < self.rest_until:
             return self.say('no_map_match')
@@ -191,7 +222,7 @@ class Auto:
                 return self.say('estimated', reason=st['reason'], **here)
             self.lost_t = self.lost_t or now
             if now - self.lost_t > LOST_S and len(cand) > 1:
-                self.io.stop()
+                self.stop()
                 self.reset()
                 return self.say('searching')
             if missing:
@@ -201,7 +232,7 @@ class Auto:
             self.t0 = now
             return self.say('waiting_sensors', waiting_for=missing, trying=m[0])
         if now - self.t0 >= SEED_S and self.seed and len(cand) > 1:    # not there after all: compare the maps as usual
-            self.io.stop()
+            self.stop()
             self.map, self.queue, self.seed, self.skip = None, None, None, True
             return self.say('searching')
         if now - self.t0 < TRY_S:
@@ -213,7 +244,7 @@ class Auto:
 
     def verdict(self, now, m, fits):
         """Several candidates: note the result of this one, go to the next, decide after the last."""
-        self.io.stop()
+        self.stop()
         self.map = None
         self.fits += [m] if fits else []
         self.queue = [x for x in self.queue if x != m]

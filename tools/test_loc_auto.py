@@ -16,6 +16,7 @@ class W:
         self.maps, self.fits, self.first = maps, fits, first
         self.it, self.h, self.run, self.t, self.starts, self.stops, self.refuse = {}, None, None, 0, [], 0, None
         self.die, self.state, self.at, self.seeds = False, None, (None, None, None), []
+        self.keep, self.asked = None, 0            # keep = why the running job may not be stopped
 
     def candidates(self): return [M[n] for n in self.maps]
     def intent(self): return self.it
@@ -41,7 +42,11 @@ class W:
         return dict(ok=True)
 
     def stop(self):
+        self.asked += 1
+        if self.keep:
+            return dict(ok=False, error='refused', reason=self.keep)
         self.run, self.stops = None, self.stops + 1
+        return dict(ok=True)
 
 
 def go(a, w, n, missing=()):
@@ -182,6 +187,35 @@ def test_operator_stop_and_recording():
     assert go(a, w, 40)[-1] == ('valid', 'A')
     w.it = {'mode': 'off', 'gen': 3}
     go(a, w, 50); assert a.line['reason'] == 'operator_stop' and w.run is None
+
+
+def test_refused_stop_is_not_taken_for_a_stop():
+    w = W('AB', 'AB'); a = A.Auto(w); w.keep = 'disarm_first'          # A fits, B is still to be compared
+    s = go(a, w, 60)
+    assert w.starts == ['A'] and w.run == 'A' and s[-1] == ('searching', 'A') and a.line['reason'] == 'disarm_first'
+    assert a.fits == [] and a.queue[0] == M['A'] and w.asked <= 10     # not counted twice, not asked every second
+    w.keep = None
+    go(a, w, 60); assert w.starts == ['A', 'B'] and a.line['fits'] == ['A', 'B']
+
+
+def test_refused_stop_keeps_showing_the_map_that_runs():
+    w = W('AB', 'A'); a = A.Auto(w); assert go(a, w, 250)[-1] == ('valid', 'A')
+    n, w.state, w.keep = len(w.starts), 'invalid', 'px4_unknown'
+    assert go(a, w, 400) == [('lost', 'A')] and a.line['reason'] == 'px4_unknown' and len(w.starts) == n
+    w.state = None
+    assert go(a, w, 5) == [('valid', 'A')] and a.line['reason'] is None
+    w.h = 'recording'                                                  # a hold that may not stop it: still shown as running
+    assert go(a, w, 8) == [('valid', 'A')] and w.run == 'A'
+    w.keep = None
+    assert go(a, w, 8)[-1] == ('not_running', None) and w.run is None and a.line['reason'] == 'recording'
+
+
+def test_refused_stop_of_a_dead_job():
+    w = W(); a = A.Auto(w); go(a, w, 40)
+    w.die, w.keep = True, 'px4_unknown'
+    assert go(a, w, 1, ['lidar']) == [('not_running', None)] and a.line['reason'] == 'px4_unknown'
+    w.keep = None; go(a, w, 8, ['lidar']); w.die = False
+    assert go(a, w, 40)[-1] == ('valid', 'A')
 
 
 def test_restarted_service_adopts_the_running_job():
