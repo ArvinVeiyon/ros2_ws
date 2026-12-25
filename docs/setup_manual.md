@@ -523,6 +523,12 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   `no_map_match`. ✅ Fix installed 12-25 10:30 (⬜ prove it with a second power-on): `waiting_for: ["clock"]` until both Pis agree within 1 s, and
   `systemd/roz-nav2-timesyncd.conf` (replaces `/etc/systemd/timesyncd.conf.d/10-companion.conf` there) retries every
   ≤ 32 s. (2) After that the camera, parked 0.46 m from furniture, found no match until the rover was turned ~31°.
+- **Map creation by itself (12-25, `tools/map_job.py` + `map_clean.py`; ⬜ offline tests only, NOT installed, no real build yet):**
+  `rover-map record-start <label> --purpose map` → drive → `record-stop` → build → remove obstacle cells the rover's body
+  (shrunk 8 cm) drove over → cleaned image, sha256 fixed. `map-create-status` says the stage; `map-create <bag> <map>`
+  retries a failed one without driving again. Continues alone after a power cut (`systemd/rover-map-job.service`).
+  Job file `~/rover_data/maps/<map>.job.json`, log `<map>.job.log`. Existing maps are never overwritten.
+  On `Indoor_House_nocrop` the cleaning finds 14 cells, 13 of them in the upper doorway.
 - **Wheel odometry restart (12-25):** a step the rover cannot make, or a gap > 1 s, voids the matches at once
   (`odometry_reset`). Before, the pose moved by metres and stayed `valid` until the next match.
 - **No-go zones (12-25, `nogo.py`; the balcony door is GLASS, the lidar can't see it):** `nogo.json` beside the map

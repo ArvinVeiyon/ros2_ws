@@ -1,0 +1,15 @@
+# ROZ-NAV2, USER service of roz (linger on): continues a map creation that a power cut interrupted. Does nothing otherwise.
+#   cp ~/ros2_ws/systemd/rover-map-job.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#   systemctl --user enable rover-map-job        Undo: systemctl --user disable rover-map-job
+[Unit]
+Description=Rover map creation: continue after a power cut (ROZ-NAV2)
+Before=rover-loc-auto.service
+
+[Service]
+Type=exec
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash; source %h/ros2_ws/install/setup.bash; exec python3 %h/ros2_ws/tools/map_job.py resume'
+KillMode=mixed
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target
