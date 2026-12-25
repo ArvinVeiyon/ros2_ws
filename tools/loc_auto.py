@@ -34,7 +34,8 @@ PLACE = J.DIR + '/place.json'
 SENSORS = ('camera', 'lidar', 'wheels')
 CLOCK_S = 1.0            # wheel data is stamped by the companion: further apart than this, nothing can be matched
 WAIT = {'recording_running': 'recording', 'build_running': 'building', 'rtabmap_running': 'map_tool_running',
-        'nav_manager_running': 'navigation_running', 'busy': 'busy'}      # refusals that pass by themselves
+        'nav_manager_running': 'navigation_running', 'busy': 'busy',
+        'disarm_first': 'disarm_first', 'px4_unknown': 'px4_unknown'}      # refusals that pass by themselves
 
 
 def load(path):

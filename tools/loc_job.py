@@ -103,12 +103,43 @@ def accept_outdated(j):
     return fresh and s.get('px4_disarmed') is True and s.get('state') not in ('running', 'waiting', 'waiting_position')
 
 
-def driving():
-    """Armed in AutoNav, or a goal on its way, as the manager said within the last 2 s."""
+PX4_ASK = """
+import rclpy, time
+from px4_msgs.msg import VehicleStatus
+from rclpy.qos import qos_profile_sensor_data
+rclpy.init(); n = rclpy.create_node('loc_job_px4'); got = []
+n.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v1', got.append, qos_profile_sensor_data)
+end = time.monotonic() + 4
+while not got and time.monotonic() < end: rclpy.spin_once(n, timeout_sec=0.2)
+if got: print('PX4', got[-1].arming_state, got[-1].nav_state)
+"""
+
+
+def px4_says():
+    """(arming_state, nav_state) from PX4 itself, or None. ~2 s, so only when the manager cannot tell."""
+    cmd = os.environ.get('LOC_PX4') or f"source /opt/ros/jazzy/setup.bash; source {WS}/install/setup.bash; exec python3 -c \"$PX4_ASK\""
+    try:
+        r = subprocess.run(['bash', '-c', cmd], env={**os.environ, 'PX4_ASK': PX4_ASK}, capture_output=True, text=True, timeout=10).stdout
+        w = next(x.split() for x in r.splitlines() if x.startswith('PX4 '))
+        return int(w[1]), int(w[2])
+    except (subprocess.TimeoutExpired, StopIteration, ValueError, IndexError):
+        return None
+
+
+def keep_running():
+    """Why the job that is there may not be replaced now, or None. Fails closed (Codex 12-25, point 10): a silent manager proves nothing,
+    then PX4 is asked, and no answer is a no. Armed in Manual is fine: nothing drives by this job. The operator's Stop always works."""
     s = read(SPOOL + '/status.json')
-    p = s.get('px4') or {}
-    return -0.5 <= time.time() - s.get('stamp_utc', 0) < 2 and bool(
-        p.get('armed') and p.get('autonav') or s.get('state') in ('running', 'waiting', 'waiting_position'))
+    if -0.5 <= time.time() - s.get('stamp_utc', 0) < 2:
+        if s.get('px4_disarmed') is True:
+            return None
+        p = s.get('px4') or {}
+        if p.get('armed') and p.get('autonav') or s.get('state') in ('running', 'waiting', 'waiting_position'):
+            return 'disarm_first'
+    v = px4_says()
+    if v is None:
+        return 'px4_unknown'
+    return None if v[0] == 1 or v == (2, 0) else 'disarm_first'
 
 
 def make_mask(name):
@@ -244,8 +275,9 @@ def start(name, sha, db_size, db_mtime, seed=None):
     if j and all(j['alive'].values()) and j['map'] == name and j['sha256'] == sha and j.get('db') == [int(db_size), int(db_mtime)] \
             and not accept_outdated(j):
         say(0, **{**report(j), 'already': True})
-    if j and driving():                                # any restart below would end the drive
-        say(1, ok=False, error='refused', reason='disarm_first')
+    why = keep_running() if j else None                # any restart below would end the drive
+    if why:
+        say(1, ok=False, error='refused', reason=why)
     if j and stop(j):                                  # another map, or half dead: clear it first
         say(1, ok=False, error='refused', reason='old_job_does_not_stop')
     if subprocess.run(['pgrep', '-x', 'rtabmap'], capture_output=True).returncode == 0:
@@ -366,6 +398,9 @@ def main(cmd, *a):
     if cmd == 'hold':
         write(HOLD, {'boot': boot(), 't': time.time(), 'reason': a[0]})
     j = job()
+    why = keep_running() if j and cmd == 'auto-stop' else None      # nobody pressed anything: the same rule as a restart
+    if why:
+        say(1, ok=False, error='refused', reason=why)
     left = stop(j) if j else []
     say(1 if left else 0, ok=not left, running=bool(left), was_running=bool(j))
 
