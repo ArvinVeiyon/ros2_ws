@@ -640,13 +640,13 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   last command to motors off (≈ 1 m at 0.30 m/s, plus rolling out). G-Control Stop goes through the companion too: only RC → Manual (sticks in the middle) or kill ch12 stop it.
   ⛔ **A firmware fix was declined by the operator 12-25 (FC firmware stays as it is), so this risk stays open:** AutoNav only with a person holding the
   transmitter, kill ch12 ready. ROZ-NAV2 hanging is covered: `autonav_mode` goes to zero within 0.3 s.
-- ⬜ **Disarm guard (`disarm_guard.hpp`; built 12-25, simulator passed, OFF by default, NOT installed): PX4 disarms ~1.1 s after the companion goes
+- ✅ **Disarm guard (`disarm_guard.hpp`; INSTALLED 12-25 16:38, operator yes; on in `map_nav.yaml`; ⬜ not yet tried armed): PX4 disarms ~1.1 s after the companion goes
   silent**, no firmware change (operator prefers disarm). AutoNav registers with `replaceInternalMode(OFFBOARD)`, so PX4's offboard signal check applies
   to it; the control loop sends `/fmu/in/offboard_control_mode` after each finished cycle. Silent for `COM_OF_LOSS_T` (1 s) with `COM_OBL_RC_ACT` = 7
   → disarm. The guard withholds the heartbeat when the position is bad for `disarm_guard.position_lost_s` (3 s; output zero from the first
   moment), when PX4 leaves AutoNav by itself or drops the mode, and when `vehicle_status` is > 2 s old. It sends no disarm command, so it cannot hit a pilot who
   has just taken Manual. ⚠️ Needs BOTH `disarm_guard.enabled` + `position_wait.enabled` here and `COM_OBL_RC_ACT` = 7 on the FC (0 in the 09-14 backup;
-  the operator's yes). Never on a drone: it would disarm in the air. ⚠️ Residual: only the speed messages lost while the heartbeat arrives.
+  set to 7 by the operator 12-25, read back). Not 5 (Hold): indoors that falls to Land, 3.1 s instead of 1.1 s (simulator). Undo the program: `~/deploy_backup_20261225/autonav_mode_before_guard/`. Never on a drone: it would disarm in the air. ⚠️ Residual: only the speed messages lost while the heartbeat arrives.
   - **Simulator (`~/sim`, README there; scripts `src/autonav_mode/test/sitl`), PX4 a52c38b07d unchanged, last drive command or beat → motors off:** program frozen,
     killed, link dead, link away 3 s, mode dropped by PX4, transmitter lost, GPS or odometry lost: 1.0-1.1 s (today's version 3.3-3.4 s; position
     lost: zero at once, disarm 1.1 s instead of 2.0 s later). 0.5 s pause: drives on. Manual before or after a freeze: stays armed. Restart of the program: stays disarmed.
