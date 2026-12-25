@@ -4,7 +4,11 @@ motion permit is fresh, publishes /odom + TF, and its lidar sees the map's walls
 stop of autonav_mode, ideal wheels: it checks routes and driving around things, not stopping distances.
 
     VIEW=1: repeats the scenarios until it is stopped (tools/drive_view.sh shows it live in Foxglove).
-    drive_sim.py <map export dir> <zones json or -> <scenario ...>     scenario = name:x,y,yaw:gx,gy[:box x,y,half size][:blocked]"""
+    drive_sim.py <map export dir> <zones json or -> <scenario ...>     scenario = name:x,y,yaw:gx,gy[:box ...][:blocked|:safe]
+    box = x,y,half size            stands there before Start (as many as wanted)
+          x,y,half@d               appears after d metres driven
+          x,y,half@d/x0,y0[/t]     stands at x0,y0 and walks to x,y (1 m/s) after d metres driven; goes back after t seconds
+    blocked = must stop; safe = may arrive or stop, but must not touch anything"""
 import itertools
 import json
 import math
@@ -37,13 +41,13 @@ from rover_nav_manager import revision  # noqa: E402
 from rover_nav_manager.nogo import BODY, Zones  # noqa: E402
 import nogo_mask  # noqa: E402
 
-BEAMS, RANGE = 240, 6.0
+BEAMS, RANGE = 500, 6.0          # as the D500 (502 per turn, 8 Hz); with 240 the rays leave gaps and old obstacles are never cleared
 
 
 class Rover(FakeRover):
     def __init__(self, name, occ, res, org):
         super().__init__(name, (0.0, 0.0))
-        self.occ, self.res, self.org, self.box = occ, res, org, None
+        self.occ, self.res, self.org, self.boxes, self.way = occ, res, org, [], 0.0
         self.yaw, self.cmd, self.cmd_t, self.permit_t, self.v, self.w = 0.0, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0
         self.track, self.vmax, self.back, self.closest, self.t = [], 0.0, False, 9.0, time.monotonic()
         self.sub = [self.n.create_subscription(Twist, '/cmd_vel', self.on_cmd, 10),
@@ -58,7 +62,7 @@ class Rover(FakeRover):
         self.goal, self.word = None, ''
         self.n.create_timer(0.2, self.show)
         self.n.create_timer(0.02, self.move)
-        self.n.create_timer(0.1, self.scan)
+        self.n.create_timer(0.125, self.scan)
         edge = []
         for (ax, ay), (bx, by) in zip(BODY, BODY[1:] + BODY[:1]):
             edge += [(ax + (bx - ax) * k / 12, ay + (by - ay) * k / 12) for k in range(12)]
@@ -70,14 +74,31 @@ class Rover(FakeRover):
     def on_permit(self, _):
         self.permit_t = time.monotonic()
 
+    def there(self):
+        return [b['at'] for b in self.boxes if b['at']]
+
+    def walk(self, dt):
+        for b in self.boxes:
+            if self.way < b['after']:
+                continue
+            if not b['at']:
+                b['at'] = list(b['end'])
+            b['t'] += dt
+            if b['stay'] and b['t'] > b['stay']:
+                b['end'], b['stay'] = b['home'], None
+            dx, dy = b['end'][0] - b['at'][0], b['end'][1] - b['at'][1]
+            k = min(1.0, 1.0 * dt / max(math.hypot(dx, dy), 1e-6))
+            b['at'][0] += k * dx
+            b['at'][1] += k * dy
+
     def hit(self, x, y):
         i, j = np.floor((x - self.org[0]) / self.res).astype(int), np.floor((y - self.org[1]) / self.res).astype(int)
         h, w = self.occ.shape
         ok = (i >= 0) & (i < w) & (j >= 0) & (j < h)
         o = np.zeros(x.shape, bool)
         o[ok] = self.occ[h - 1 - j[ok], i[ok]]
-        if self.box:
-            o |= (abs(x - self.box[0]) < self.box[2]) & (abs(y - self.box[1]) < self.box[2])
+        for b in self.there():
+            o |= (abs(x - b[0]) < b[2]) & (abs(y - b[1]) < b[2])
         return o
 
     def move(self):
@@ -93,6 +114,8 @@ class Rover(FakeRover):
         self.odom[0] += self.v * math.cos(self.yaw) * dt
         self.odom[1] += self.v * math.sin(self.yaw) * dt
         self.vmax = max(self.vmax, self.v)
+        self.way += abs(self.v) * dt
+        self.walk(dt)
 
     def q(self, r):
         r.z, r.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
@@ -144,6 +167,7 @@ class Rover(FakeRover):
             k = Marker(ns='sim', id=i, type=kind, action=Marker.ADD if xy else Marker.DELETE, text=text)
             k.header.frame_id, k.header.stamp, k.pose.orientation.w = 'map', self.n.get_clock().now().to_msg(), 1.0
             k.scale.x, k.scale.y, k.scale.z = size
+            k.lifetime.sec = 1                           # a viewer that stays connected must not keep what an older run drew
             k.color.r, k.color.g, k.color.b, k.color.a = *rgb, 0.9
             if xy:
                 k.pose.position.x, k.pose.position.y, k.pose.position.z = float(xy[0]), float(xy[1]), z
@@ -153,11 +177,18 @@ class Rover(FakeRover):
         front = m(1, Marker.ARROW, (x, y), (0.6, 0.08, 0.08), (1.0, 1.0, 1.0), 0.25)
         self.q(body.pose.orientation)
         self.q(front.pose.orientation)
-        b = self.box
+        b = self.there()
         self.view.publish(MarkerArray(markers=[
-            body, front, m(2, Marker.CUBE, b, (2 * b[2] if b else 0.1,) * 2 + (0.4,), (1.0, 0.5, 0.0), 0.2),
+            body, front, *[m(10 + i, Marker.CUBE, b[i] if i < len(b) else None, (2 * b[i][2] if i < len(b) else 0.1,) * 2 + (0.4,), (1.0, 0.5, 0.0), 0.2)
+                           for i in range(8)],
             m(3, Marker.CYLINDER, self.goal, (0.3, 0.3, 0.05), (0.1, 0.8, 0.2)),
             m(4, Marker.TEXT_VIEW_FACING, (x, y + 0.6), (0.2, 0.2, 0.2), (0.9, 0.1, 0.6), 0.5, f'{self.word}  {self.v:.2f} m/s')]))
+
+    def gap(self):
+        """Distance from the body's outline to the nearest box (0 = touching)."""
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        x, y = self.odom[0] + c * self.edge[:, 0] - s * self.edge[:, 1], self.odom[1] + s * self.edge[:, 0] + c * self.edge[:, 1]
+        return min([float(np.hypot(np.maximum(abs(x - b[0]) - b[2], 0), np.maximum(abs(y - b[1]) - b[2], 0)).min()) for b in self.there()], default=9.0)
 
     def touches(self):
         """The body's outline on a wall or the box?"""
@@ -170,7 +201,7 @@ def main(folder, zones, *scen):
     d, name = pathlib.Path(folder).expanduser(), pathlib.Path(folder).name
     T = pathlib.Path(tempfile.mkdtemp(prefix='drive_sim_'))
     os.environ['NAV_SPOOL'], os.environ['ROS_LOG_DIR'] = str(T / 'spool'), str(T / 'log')
-    os.environ['ROVER_NAV2_CONFIG'] = str(SRC / 'rover_nav2/config')
+    os.environ.setdefault('ROVER_NAV2_CONFIG', str(SRC / 'rover_nav2/config'))      # a copy with other values can be tried
     os.environ['PYTHONPATH'] = f'{SRC}/rover_nav_manager:' + os.environ.get('PYTHONPATH', '')
     m = yaml.safe_load(open(d / f'{name}.yaml'))
     for e in ('png', 'yaml'):
@@ -189,19 +220,26 @@ def main(folder, zones, *scen):
         ex.add_node(n)
 
     def place(s):
-        r.odom[:2], r.yaw, r.v, r.w, r.box = [s[0], s[1]], s[2], 0.0, 0.0, None
+        r.odom[:2], r.yaw, r.v, r.w, r.boxes, r.way = [s[0], s[1]], s[2], 0.0, 0.0, [], 0.0
 
     S = []
     for a in scen:
         f = a.split(':')
         S.append((f[0], *[[float(v) for v in x.split(',')] for x in f[1:3]],
-                  next(([float(v) for v in x.split(',')] for x in f[3:] if ',' in x), None), 'blocked' in f[3:]))
+                  [x for x in f[3:] if ',' in x], next((x for x in f[3:] if x in ('blocked', 'safe')), '')))
     place(S[0][1])
     procs = [subprocess.Popen(c, stdout=open(T / f'{n}.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True) for n, c in (
         ('nav2', ['ros2', 'launch', str(SRC / 'rover_nav2/launch/nav2_map_nav.launch.py'), f'map:={T}/{name}.yaml']),
         ('mgr', [sys.executable, '-c', 'from rover_nav_manager.node import main; main()', '--ros-args', '-p', f'spool:={T}/spool', '-p', f'map_name:={name}', '-p',
                  f'nogo_file:={T}/nogo.json', '-p', f'accepted_file:={T}/reloc.json', '-p', 'map_db_sha256:=' + 'd' * 64]))]
     spool = pathlib.Path.home() / 'codex-work/scripts/rover_map/nav_spool.py'
+
+    def box(a):
+        a, first, stay = (a.split('/') + ['', ''])[:3]
+        end, _, after = a.partition('@')
+        end = [float(v) for v in end.split(',')]
+        at = [*map(float, first.split(',')), end[2]] if first else None if after else list(end)
+        return {'end': end, 'after': float(after or 0), 'at': at, 'home': list(at or end), 't': 0.0, 'stay': float(stay) if stay else None}
 
     def spin(s, until=lambda: False):
         end = time.monotonic() + s
@@ -226,7 +264,7 @@ def main(folder, zones, *scen):
         up = lambda: 'Managed nodes are active' in (T / 'nav2.log').read_text()
         spin(60, up)
         spin(4)
-        for n, s, g, box, blocked in itertools.cycle(S) if os.environ.get('VIEW') else S:
+        for n, s, g, boxes, want in itertools.cycle(S) if os.environ.get('VIEW') else S:
             r.goal, r.word = g, n
             r.nav, r.arm = 4, 1
             place(s)
@@ -234,8 +272,9 @@ def main(folder, zones, *scen):
             loaded = cmd(cmd='load', kind='goto', goal={'x': g[0], 'y': g[1]})
             r.nav, r.arm = 23, 2
             spin(1)
-            r.box = box
-            r.track, r.vmax, r.back = [], 0.0, False
+            r.boxes = [box(a) for a in boxes]
+            spin(3)                                      # what stands there is seen before Start
+            r.track, r.vmax, r.back, r.closest = [], 0.0, False, 9.0
             hit, st = [], status()
             ans = cmd(cmd='start', plan_id=(st.get('plan') or {}).get('plan_id') or 'none', stop_seq=st.get('stop_seq'), epoch=st['position']['epoch'],
                       sha256=st['position']['reference_id'])
@@ -243,21 +282,24 @@ def main(folder, zones, *scen):
             over = lambda: status().get('state') not in ('running', 'loaded', 'waiting_start') or status().get('reason') not in (None, '')
 
             def done():
+                r.closest = min(r.closest, r.gap())
                 if r.touches():
                     hit.append((round(r.odom[0], 2), round(r.odom[1], 2)))
                 return time.monotonic() - t0 > 2 and over()
-            spin(45, done)
+            spin(60, done)
             st = status()
+            spin(1)                                      # let it come to rest
             off = math.dist(r.odom[:2], g)
             way = sum(math.dist(a[:2], b[:2]) for a, b in zip(r.track, r.track[1:]))
             zone = any(z.body_in((x, y, 0.0)) for x, y in ())
             ok = loaded.get('ok') and ans.get('ok') and not hit and not r.back and r.vmax <= 0.31 and not zone and (
-                off > 0.5 and r.v < 0.02 if blocked else off < 0.45)
+                r.way > 0.3 and r.v < 0.02 if want == 'safe' else off > 0.5 and r.v < 0.02 if want else off < 0.45)
             bad += not ok
             print('PASS' if ok else 'FAIL', n, f'{time.monotonic() - t0:.0f} s, {way:.1f} m driven, {off:.2f} m from the goal, top {r.vmax:.2f} m/s,'
+                  f' box gap {r.closest:.2f} m,'
                   f' touched {hit[:2] or "nothing"}, state {st.get("state")} {st.get("reason")}, start {ans.get("ok")} {ans.get("error", "")} {ans.get("reason", "")}',
                   'track', r.track[::20], flush=True)
-            r.word = f'{n}: {"arrived" if ok else "NOT arrived"}'
+            r.word = f'{n}: {"arrived" if off < 0.45 else "stopped"}'
             cmd(cmd='cancel')
             if os.environ.get('VIEW'):
                 spin(6)

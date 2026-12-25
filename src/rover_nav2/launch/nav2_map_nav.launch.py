@@ -11,6 +11,7 @@ beside it (nogo.json -> tools/nogo_mask.py); a map that needs no zones has a nog
 """
 
 import os
+import tempfile
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -24,6 +25,11 @@ def generate_launch_description():
     config = os.environ.get('ROVER_NAV2_CONFIG', os.path.join(pkg, 'config'))      # tests: the files beside them, not the installed ones
     flat = os.path.join(config, 'nav2_forward_flat.yaml')
     overlay = os.path.join(config, 'nav2_map_overlay.yaml')
+
+    # A plain {name: value} here loses against the file's `bt_navigator:` section, silently: so it is a file with that section too.
+    tree = tempfile.NamedTemporaryFile('w', prefix='nav2_tree_', suffix='.yaml', delete=False)
+    tree.write(f"bt_navigator:\n  ros__parameters:\n    default_nav_to_pose_bt_xml: '{os.path.join(config, 'keep_route.xml')}'\n")
+    tree.close()
 
     use_sim_time = LaunchConfiguration('use_sim_time')
     autostart = LaunchConfiguration('autostart')
@@ -62,7 +68,8 @@ def generate_launch_description():
              name='behavior_server', output='screen', parameters=common),
 
         Node(package='nav2_bt_navigator', executable='bt_navigator',
-             name='bt_navigator', output='screen', parameters=common),
+             name='bt_navigator', output='screen',
+             parameters=common + [tree.name]),
 
         Node(package='nav2_velocity_smoother', executable='velocity_smoother',
              name='velocity_smoother', output='screen', parameters=common,

@@ -29,6 +29,8 @@ global_costmap:
   global_costmap:
     ros__parameters:
       global_frame: map
+      # Routes keep 10 cm more than the outline the follower checks, so that cutting a corner a little does not stop the drive.
+      footprint_padding: 0.10
       rolling_window: false          # sized from the static map
       # Unknown is NOT free on a saved map: outside the mapped room is unknown, and planning through it
       # would send the rover into space nobody has seen. Plan only in mapped free space (planner below).
@@ -97,6 +99,10 @@ planner_server:
 
 controller_server:
   ros__parameters:
+    # [s] something in the way: stand still (zero speed) and wait for a new route or a free way, then give up. 0.3 (flat file) ended the drive at once.
+    failure_tolerance: 30.0
+    progress_checker:
+      movement_time_allowance: 40.0      # must be longer than that wait (flat file: 25)
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
       desired_linear_vel: 0.30

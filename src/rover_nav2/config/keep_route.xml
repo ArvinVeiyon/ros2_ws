@@ -1,0 +1,20 @@
+<!-- Replans twice a second. One failed replanning keeps the last good route: the follower's own collision check (live lidar, real outline) still
+     stops the rover. No first route = the drive fails at once. No recovery movements: Terra cannot pivot and does not reverse. -->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <Sequence name="RouteThenDrive">
+      <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased" error_code_id="{compute_path_error_code}"/>
+      <PipelineSequence name="DriveWithReplanning">
+        <RateController hz="2.0">
+          <ForceSuccess>
+            <Sequence name="NewRoute">
+              <ComputePathToPose goal="{goal}" path="{new_path}" planner_id="GridBased" error_code_id="{replan_error_code}"/>
+              <SetBlackboard value="{new_path}" output_key="path"/>
+            </Sequence>
+          </ForceSuccess>
+        </RateController>
+        <FollowPath path="{path}" controller_id="FollowPath" error_code_id="{follow_path_error_code}"/>
+      </PipelineSequence>
+    </Sequence>
+  </BehaviorTree>
+</root>

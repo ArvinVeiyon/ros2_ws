@@ -2,7 +2,7 @@
 # The whole chain OFFLINE (domain 42, localhost, throwaway HOME): loc_job.py -> real Nav2 + real manager + fake rover, on an exported map
 # (needs ~/map_export/$MAP from `rover-map map-get`). Nothing reaches the rover. ~2 min.   tools/test_drive_ready.sh [map] [goal x y] [start x,y]
 exec 9>/tmp/loc_tests.lock; flock 9
-set -u; MAP=${1:-Trial_House}; GX=${2:--0.60}; GY=${3:-0.30}; export FAKE_MAP=$MAP FAKE_START=${4:--0.40,1.20}
+set -u; MAP=${1:-Trial_House}; GX=${2:-1.50}; GY=${3:--2.50}; export FAKE_MAP=$MAP FAKE_START=${4:--0.50,-2.60}   # large room: in the small one Terra has no room to turn
 export ROS_DOMAIN_ID=42 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 T=$(mktemp -d); H=$(cd "$(dirname "$0")" && pwd); W=$(cd $H/.. && pwd); REAL=$HOME
 set +u; source /opt/ros/jazzy/setup.bash; source $REAL/ros2_ws/install/setup.bash; set -u
