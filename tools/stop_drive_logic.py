@@ -57,6 +57,22 @@ def judge(case, events, asked=None):
     return t, None
 
 
+def by_revoke(setpoints, asked, last_permit, timeout=0.3):
+    """Did the revoke itself stop the driving, or only the permit running out? setpoints: (time, m/s) that autonav_mode sent to PX4.
+    None = the revoke did it; else the reason."""
+    after = [(t, abs(v)) for t, v in setpoints if t > asked]
+    first = next((t for t, v in after if v < 0.005), None)
+    if not any(abs(v) > 0.05 for t, v in setpoints if asked - 0.3 < t <= asked):
+        return 'autonav_mode was not driving at the revoke'
+    if first is None:
+        return 'autonav_mode never went to zero'
+    if any(v >= 0.005 for t, v in after if t > first):
+        return 'autonav_mode drove again after the revoke'
+    if first >= last_permit + timeout - 0.03:
+        return 'the permit had run out by then: does not prove the revoke'
+    return None
+
+
 @dataclass
 class Limits:
     speed: float = 0.27          # m/s, 0.15 asked for
@@ -191,8 +207,7 @@ class Watch:
         """The reason to disarm now, or None. Valid from begin() to the end of the measurement."""
         l, c = self.l, self.c
         if t - self.t.get('status', -1e9) <= l.age['status'] and not self.armed:
-            if self.c.trigger != 'kill':
-                return None                           # the kill must be seen to the end, over a living transmitter link
+            # disarmed or not: the kill switch and its radio link must be seen alive to the end
             return 'no fresh data: rc' if t - self.t.get('rc', -1e9) > l.age['rc'] else None if self.rc_ok else 'transmitter lost'
         s = self.stale(t)
         if s:

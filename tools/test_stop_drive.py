@@ -1,6 +1,6 @@
 import math
 import pytest
-from stop_drive_logic import AUTONAV, CASES, WHEELS, Watch, judge, wall_ahead
+from stop_drive_logic import AUTONAV, CASES, WHEELS, Watch, by_revoke, judge, wall_ahead
 
 
 class World:
@@ -160,7 +160,7 @@ def test_only_the_right_event_first(case):
     c, ask = CASES[case], 5.0 if CASES[case].who == 'script' else None
     good = {'permit_lost': 5.0, 'cmd_lost': 5.05} if case == 'sender_frozen' else {c.trigger: 5.0}
     assert judge(case, good, ask) == (5.0, None) and judge(case, {}, ask) == (None, None)
-    for other in ('kill', 'to_manual', 'left_autonav', 'disarmed', 'revoke', 'permit_lost', 'cmd_lost', 'beat_lost', 'kill_released', 'kill_lost', 'permit_back', 'cmd_back', 'armed_again', 'mode_changed'):
+    for other in ('kill', 'to_manual', 'left_autonav', 'disarmed', 'revoke', 'permit_lost', 'cmd_lost', 'beat_lost', 'kill_released', 'kill_lost', 'permit_back', 'cmd_back', 'beat_back', 'armed_again', 'mode_changed'):
         if other in good: continue
         assert judge(case, {**good, other: 4.5}, ask)[1], (case, other, 'before')
         assert bool(judge(case, {**good, other: 5.6}, ask)[1]) == (other not in c.then or case == 'sender_frozen' and other in good), (case, other, 'after')
@@ -189,3 +189,16 @@ def test_resting_needs_all_wheels():
     s = World(stop_after=0.4); s.settle()
     while s.trig is None: s.until(0.01)
     assert not s.w.resting(s.t); s.until(0.5); assert not s.w.resting(s.t); s.until(0.5); assert s.w.resting(s.t)
+
+
+def test_the_revoke_must_have_done_it():
+    sp = lambda zero, again=99: [(i * .02, 0.15 if i * .02 < zero or i * .02 >= again else 0.0) for i in range(400)]
+    assert by_revoke(sp(5.05), 5.0, 4.95) is None
+    assert 'run out' in by_revoke(sp(5.24), 5.0, 4.95) and 'never' in by_revoke(sp(99), 5.0, 4.95)
+    assert 'again' in by_revoke(sp(5.05, 6.0), 5.0, 4.95) and 'not driving' in by_revoke(sp(4.0), 5.0, 4.95)
+
+
+@pytest.mark.parametrize('case', ['revoke', 'program_frozen'])
+def test_radio_lost_after_the_disarm_counts_in_every_case(case):
+    s = World(case); s.settle(); s.until(2.0); s.w.status(s.t, False, AUTONAV); assert s.w.check(s.t) is None
+    s.w.rc(s.t, False); assert s.w.check(s.t) == 'transmitter lost'

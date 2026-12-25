@@ -26,20 +26,20 @@ import time
 
 import rclpy
 from geometry_msgs.msg import Twist
-from px4_msgs.msg import EscStatus, InputRc, ManualControlSetpoint, OffboardControlMode, VehicleAttitude, VehicleCommand, VehicleLocalPosition, VehicleStatus
+from px4_msgs.msg import EscStatus, FailsafeFlags, InputRc, ManualControlSetpoint, OffboardControlMode, RoverSpeedSetpoint, VehicleAttitude, VehicleCommand, VehicleLocalPosition, VehicleStatus
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Header
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from stop_drive_logic import AUTONAV, CASES, MANUAL, REST_HOLD, STREAMS, WHEELS, Watch, judge, wall_ahead  # noqa: E402
+from stop_drive_logic import AUTONAV, CASES, MANUAL, REST_HOLD, STREAMS, WHEELS, Watch, by_revoke, judge, wall_ahead  # noqa: E402
 
 QOS = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
 SPEED, ERPM_TO_MS, KILL_CH, KILL_US = 0.15, 0.0039, 12, 1700
 LIDAR_FORWARD = math.pi / 2                      # /scan_lidar_raw is mounted at yaw -90 deg
 GAP = 0.25                                       # s without a message = the stream has ended
 MIN_WALL, MAX_WALL = 2.5, 6.0
-CLEARED = ('kill',)
+CLEARED = ()      # ⛔ NONE. Operator 12-25: Claude never drives the vehicle itself; it moves only from G-Control through AutoNav. Simulator only.
 now = time.monotonic
 
 
@@ -69,15 +69,14 @@ def born(pid):
 
 
 def freeze(pid, start):
-    """SIGSTOP, and never a wake-up: a helper of its own ENDS that very process after 10 s, also if this script dies."""
+    """SIGSTOP. The process is never woken. finish() ends it, only once the rover is confirmed disarmed; if this script dies before, it stays frozen
+    (PX4 has disarmed then, AutoNav is missing in G-Control): sudo systemctl restart rover-autonav-mode, disarmed."""
     fd = os.pidfd_open(pid)                       # a handle on the process itself: it cannot end up at another one with the same number
-    if born(pid) != start:
+    try:
+        if born(pid) == start:
+            signal.pidfd_send_signal(fd, signal.SIGSTOP)
+    finally:
         os.close(fd)
-        return
-    subprocess.Popen([sys.executable, '-ISc', f'import signal, time; time.sleep(10); signal.pidfd_send_signal({fd}, signal.SIGKILL)'],
-                     pass_fds=(fd,), start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    signal.pidfd_send_signal(fd, signal.SIGSTOP)
-    os.close(fd)
 
 
 def sender(token):
@@ -85,6 +84,7 @@ def sender(token):
     rclpy.init()
     n = rclpy.create_node('stop_drive_sender')
     cmd, per = n.create_publisher(Twist, '/cmd_vel', 1), n.create_publisher(Header, '/nav_manager/motion_permit', 1)
+    lock = threading.Lock()                       # no permit may slip out after the revoke
     st = dict(cmd=True, permit=True, ok=-1e9, started=False, end=False)
 
     def on_ok(m):
@@ -100,8 +100,9 @@ def sender(token):
         for line in sys.stdin:
             w = line.strip()
             if w == 'revoke':
-                st['permit'] = False
-                permit('revoke')
+                with lock:
+                    st['permit'] = False
+                    permit('revoke')
             elif w in ('permit', 'cmd'):
                 st[w] = False
         st['end'] = True
@@ -122,8 +123,9 @@ def sender(token):
             continue
         born_t = born_t or now()
         st['started'] = True
-        if st['permit'] and k % 2 == 0:
-            permit(me)
+        with lock:
+            if st['permit'] and k % 2 == 0:
+                permit(me)
         if st['cmd']:
             t = Twist()
             t.linear.x = SPEED
@@ -165,7 +167,10 @@ class Drive:
         S(ManualControlSetpoint, '/fmu/out/manual_control_setpoint', self.on_stick)
         S(Header, '/nav_manager/motion_permit', self.on_permit)
         S(Twist, '/cmd_vel', self.on_cmd)
-        S(OffboardControlMode, '/fmu/in/offboard_control_mode', lambda m: self.last.__setitem__('beat', now()))
+        S(OffboardControlMode, '/fmu/in/offboard_control_mode', self.on_beat)
+        S(RoverSpeedSetpoint, '/fmu/in/rover_speed_setpoint', self.on_setpoint)
+        S(FailsafeFlags, '/fmu/out/failsafe_flags', self.on_flags)
+        self.setpoints, self.permit_sent, self.signal_lost = [], 0.0, None
         self.ok_pub = self.n.create_publisher(Header, '/stop_drive/watch', QOS)
         self.vc = self.n.create_publisher(VehicleCommand, '/fmu/in/vehicle_command', QOS)
         self.pos_ok, self.sysid = False, 1
@@ -265,6 +270,20 @@ class Drive:
             if self.w.t0 is None or x > 0.05:
                 self.row('stick', round(x, 3))
 
+    def on_beat(self, m):
+        self.last['beat'] = now()
+        if 'beat' in self.over:
+            self.event('beat_back')
+
+    def on_setpoint(self, m):
+        self.setpoints.append((now(), float(m.speed_body_x)))
+        self.row('setpoint', round(float(m.speed_body_x), 3))
+
+    def on_flags(self, m):
+        if self.w.t0 is not None and m.offboard_control_signal_lost and self.signal_lost is None:
+            self.signal_lost = now()
+            self.row('signal_lost')
+
     def on_permit(self, m):
         if self.withdrawn is None:
             if m.frame_id == 'revoke':
@@ -276,6 +295,8 @@ class Drive:
                 self.foreign = f'permit of someone else: {m.frame_id}'
         if m.frame_id != 'revoke':
             self.last['permit'] = now()
+            if self.withdrawn is None and 'permit' not in self.over:
+                self.permit_sent = now() - max(0.0, time.time() - m.stamp.sec - m.stamp.nanosec / 1e9)      # it runs out from its stamp
         self.row('permit', m.frame_id)
 
     def on_cmd(self, m):
@@ -455,6 +476,9 @@ class Drive:
                 for k in c.goes_on:               # still flowing? else its end would be the reason of the stop
                     if STREAMS[k] in self.events or t - self.last.get(k, -1e9) > GAP:
                         raise Bad(f'{k} did not go on: does not prove this stop')
+                for k in c.need:
+                    if k not in self.events:
+                        raise Bad(f'{k} did not happen within {c.stop_s:.0f} s')
                 self.withdrawn = t
                 if self.a.case == 'kill':         # at rest by the kill alone: now make sure that letting go of it changes nothing
                     self.authorize(False)
@@ -473,7 +497,7 @@ class Drive:
             if why:
                 raise Bad(why)
             if tt is not None and self.w.tt is None:
-                self.w.trigger(tt)
+                self.w.trigger(min(tt, self.asked or tt))      # from the request, not from when it was heard
                 out(f'STOP seen: {c.trigger}')
             if self.w.tt is not None and t - self.w.tt > c.stop_s + REST_HOLD + 0.5:
                 break
@@ -494,6 +518,12 @@ class Drive:
             extra.append(f'not disarmed by a command (reason {self.reason})')
         if self.a.case == 'program_frozen' and self.reason != 14:
             extra.append(f'not disarmed by the failsafe (reason {self.reason})')
+        if self.a.case == 'program_frozen' and (self.signal_lost is None or self.signal_lost > self.events.get('disarmed', 0) + 1.0):
+            extra.append('PX4 did not report the lost signal')
+        if self.a.case == 'revoke':
+            why = by_revoke(self.setpoints, self.asked, self.permit_sent)
+            extra += [why] if why else []
+            res['zero_after_s'] = next((round(t - self.asked, 3) for t, v in self.setpoints if t > self.asked and abs(v) < 0.005), None)
         res['why'] += extra
         res['ok'] = not res['why']
         res['stop_at'] = round(self.w.tt, 3)

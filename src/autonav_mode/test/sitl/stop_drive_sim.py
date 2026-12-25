@@ -15,6 +15,8 @@ CASES = {  # name: (case, fault, autonav parameters, must pass, text expected in
     'manual': ('manual', 'manual', {}, True, ''), 'disarm': ('disarm', 'disarm', {}, True, ''), 'kill': ('kill', 'kill', {}, True, ''),
     'x_ignores_stop': ('revoke', None, DEAF, False, 'too late'),                 # autonav_mode does not obey: the watcher must
     'x_ignores_stop_and_disarm': ('revoke', 'no_disarm', DEAF, False, 'too late'),  # and the disarm command is lost too: the sender's end, then the frozen program
+    'x_late_disarm': ('program_frozen', None, {}, False, 'did not happen within'),       # COM_OF_LOSS_T 5 s: PX4 disarms, but too late
+    'x_kill_while_frozen': ('program_frozen', 'kill_frozen', {}, False, 'kill'),
     'x_person_no_disarm': ('kill', 'person', {}, False, 'free ahead'),
     'x_wheel_dead': ('kill', 'wheel_dead', {}, False, 'wheel RR'), 'x_old_wheels': ('kill', 'old_wheels', {}, False, 'wheel'), 'x_scan_dead': ('kill', 'scan_dead', {}, False, 'wall'),
     'x_slip': ('kill', 'slip', {}, False, 'wheels say'), 'x_person': ('kill', 'person', {}, False, 'free ahead'), 'x_rc_lost': ('kill', 'rc_lost', {}, False, 'transmitter'),
@@ -50,7 +52,7 @@ def run(name, inst, again=True):
         start('agent', ['MicroXRCEAgent', 'udp4', '-p', str(port)])
         start('px4', [f'{B}/bin/px4', '-i', str(inst), '-d', f'{B}/etc'], cwd=d + '/root')
         wait('px4 up', lambda: 'nav_state' in status(), 25)
-        for k, v in (('COM_OBL_RC_ACT', 7), ('COM_RC_IN_MODE', 1)): sh('param', 'set', k, str(v)); assert f': {v}' in sh('param', 'show', k), k
+        for k, v in (('COM_OBL_RC_ACT', 7), ('COM_RC_IN_MODE', 1), ('COM_OF_LOSS_T', 5 if name == 'x_late_disarm' else 1)): sh('param', 'set', k, str(v)); assert f': {v}' in sh('param', 'show', k), k
         if fault == 'second_beat': say('second_beat')
         start('world', ['python3', f'{HERE}/stop_world.py', d + '/fault'])
         q = {'motion_permit.required': 'true', 'motion_permit.max_speed': '0.3', 'position_wait.enabled': 'true', 'collision.enabled': 'false', 'disarm_guard.enabled': 'true'} | par
@@ -68,6 +70,7 @@ def run(name, inst, again=True):
         wait('DRIVING', lambda: 'DRIVING' in text_of() or procs['watch'].poll() is not None, 25)
         if fault and fault != 'no_disarm' and procs['watch'].poll() is None:
             if fault == 'kill_early': say('kill')
+            elif fault == 'kill_frozen': wait('stop', lambda: 'STOP seen' in text_of(), 12); say('kill')
             else:
                 wait('rolling', lambda: speed() > 0.1, 6); time.sleep(2.0 if must else 0.5)          # the watcher wants > 0.12 m before the stop
                 if fault == 'manual': sh('commander', 'mode', 'manual')
@@ -116,7 +119,7 @@ def run(name, inst, again=True):
         if fault not in ('kill_early', 'second_beat', 'armed_before') and max((x[2] for x in T), default=0) < 0.1: why.append('did not drive')
     if again and must is not None and (res or {}).get('why') == ['does not move'] or (again and (err and 'rolling' in err or why == ['holes in the true motion'])):      # PX4's simulated rover controller never woke up, or no usable comparison
         return run(name, inst, False)
-    return name, not why, why, res, end, {k: L.get(k) for k in ('last_drive_cmd', 'disarm', 'speed_before', 'way_after_cmd', 'stood_still', 'error', 'truth') if k in L}
+    return name, not why, why, res, end, {k: L.get(k) for k in ('last_drive_cmd', 'disarm', 'speed_before', 'way_after_cmd', 'stood_still', 'error', 'truth', 'beat_to_disarm') if k in L}
 
 
 if __name__ == '__main__':
