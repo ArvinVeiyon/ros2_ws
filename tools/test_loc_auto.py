@@ -272,3 +272,13 @@ def test_a_map_file_swapped_after_the_yes_is_not_loaded(tmp_path, monkeypatch):
     assert start() == 'map_changed_since_accept'
     (maps / 'a.reloc.json').write_text(json.dumps({**yes, 'operator_accepted_utc': None}))       # by hand, to look at it
     assert start() == 'would start'
+
+
+def test_nav2_waits_for_a_valid_position_on_this_very_map(tmp_path):
+    import nav2_when_placed as N
+    f = tmp_path / 'status.json'
+    put = lambda **p: f.write_text(json.dumps({'position': {'state': 'valid', 'map': 'A', 'reference_id': 's', **p}}))
+    assert not N.placed(f, 'A', 's')
+    put(); assert N.placed(f, 'A', 's') and not N.placed(f, 'B', 's') and not N.placed(f, 'A', 't')
+    assert not N.placed(f, 'A', 's', time.time() + 5)
+    put(state='estimated'); assert not N.placed(f, 'A', 's')

@@ -2,8 +2,8 @@
 """Live position that starts by itself (Vinoth 2026-12-25). Runs on ROZ-NAV2 as the user service rover-loc-auto.
 
 Waits for camera + lidar + wheels and for both Pis to agree on the time, finds which ACCEPTED map this place is, keeps the display running and says
-in one word (`phase`) what is going on. Display only: loc_job.py starts the manager with display_only, which
-can never drive. Contract: ~/pxlabs_docs/codex/outbox/2026-12-25_reply_autostart_contract_and_review.md
+in one word (`phase`) what is going on. loc_job.py decides whether it is display only (it can never
+drive then) or, on a map accepted in G-Control and with the operator's switch, ready for a Start from G-Control. Contract: ~/pxlabs_docs/codex/outbox/2026-12-25_reply_autostart_contract_and_review.md
 
   candidates   accepted by the operator (test drives only warn, Vinoth 12-25), db unchanged since, image exported from it
   one          it keeps running; no match for TRY_S => 'no_map_match', still trying

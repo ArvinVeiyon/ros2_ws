@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""OFFLINE ONLY (domain 42 or 43, localhost): real Nav2 + real manager drive a simulated rover on an exported map. It follows /cmd_vel while the
+motion permit is fresh, publishes /odom + TF, and its lidar sees the map's walls and boxes that are NOT on the map. No PX4, no collision
+stop of autonav_mode, ideal wheels: it checks routes and driving around things, not stopping distances.
+
+    drive_sim.py <map export dir> <zones json or -> <scenario ...>     scenario = name:x,y,yaw:gx,gy[:box x,y,half size][:blocked]"""
+import json
+import math
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+import rclpy
+import yaml
+from geometry_msgs.msg import Twist, TransformStamped
+from nav_msgs.msg import Odometry
+from PIL import Image
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Header
+from tf2_ros import StaticTransformBroadcaster
+
+HERE = pathlib.Path(__file__).resolve().parent
+SRC = HERE.parents[2]
+sys.path[:0] = [str(HERE), str(SRC / 'rover_nav_manager'), str(SRC.parent / 'tools')]
+from fake_px4 import FakeRover  # noqa: E402
+from rover_nav_manager import revision  # noqa: E402
+from rover_nav_manager.nogo import BODY, Zones  # noqa: E402
+import nogo_mask  # noqa: E402
+
+BEAMS, RANGE = 240, 6.0
+
+
+class Rover(FakeRover):
+    def __init__(self, name, occ, res, org):
+        super().__init__(name, (0.0, 0.0))
+        self.occ, self.res, self.org, self.box = occ, res, org, None
+        self.yaw, self.cmd, self.cmd_t, self.permit_t, self.v, self.w = 0.0, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0
+        self.track, self.vmax, self.back, self.closest, self.t = [], 0.0, False, 9.0, time.monotonic()
+        self.sub = [self.n.create_subscription(Twist, '/cmd_vel', self.on_cmd, 10),
+                    self.n.create_subscription(Header, '/nav_manager/motion_permit', self.on_permit, 10)]
+        self.od = self.n.create_publisher(Odometry, '/odom', 10)
+        self.sc = self.n.create_publisher(LaserScan, '/scan_lidar', qos_profile_sensor_data)
+        st = TransformStamped()
+        st.header.frame_id, st.child_frame_id, st.transform.rotation.w = 'base_link', 'lidar_link', 1.0
+        self.static = StaticTransformBroadcaster(self.n)
+        self.static.sendTransform(st)
+        self.n.create_timer(0.02, self.move)
+        self.n.create_timer(0.1, self.scan)
+        edge = []
+        for (ax, ay), (bx, by) in zip(BODY, BODY[1:] + BODY[:1]):
+            edge += [(ax + (bx - ax) * k / 12, ay + (by - ay) * k / 12) for k in range(12)]
+        self.edge = np.array(edge)
+
+    def on_cmd(self, m):
+        self.cmd, self.cmd_t = (m.linear.x, m.angular.z), time.monotonic()
+
+    def on_permit(self, _):
+        self.permit_t = time.monotonic()
+
+    def hit(self, x, y):
+        i, j = np.floor((x - self.org[0]) / self.res).astype(int), np.floor((y - self.org[1]) / self.res).astype(int)
+        h, w = self.occ.shape
+        ok = (i >= 0) & (i < w) & (j >= 0) & (j < h)
+        o = np.zeros(x.shape, bool)
+        o[ok] = self.occ[h - 1 - j[ok], i[ok]]
+        if self.box:
+            o |= (abs(x - self.box[0]) < self.box[2]) & (abs(y - self.box[1]) < self.box[2])
+        return o
+
+    def move(self):
+        t = time.monotonic()
+        dt, self.t = min(t - self.t, 0.1), t
+        go = t - self.cmd_t < 0.5 and t - self.permit_t < 0.3 and self.nav == 23 and self.arm == 2
+        v, w = self.cmd if go else (0.0, 0.0)
+        self.back |= v < -1e-3
+        w = max(-abs(v) / 0.30, min(abs(v) / 0.30, w))      # autonav_mode's no-pivot guard
+        self.v += max(-1.0 * dt, min(1.0 * dt, v - self.v))
+        self.w += max(-2.0 * dt, min(2.0 * dt, w - self.w))
+        self.yaw += self.w * dt
+        self.odom[0] += self.v * math.cos(self.yaw) * dt
+        self.odom[1] += self.v * math.sin(self.yaw) * dt
+        self.vmax = max(self.vmax, self.v)
+
+    def q(self, r):
+        r.z, r.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
+
+    def frames(self):
+        now, out = self.n.get_clock().now().to_msg(), []
+        for parent, child, x, y in (('map', 'odom', 0.0, 0.0), ('odom', 'base_link', *self.odom[:2])):
+            t = TransformStamped()
+            t.header.stamp, t.header.frame_id, t.child_frame_id, t.transform.rotation.w = now, parent, child, 1.0
+            t.transform.translation.x, t.transform.translation.y = x, y
+            if child == 'base_link':
+                self.q(t.transform.rotation)
+            out.append(t)
+        self.tf.sendTransform(out)
+        if not hasattr(self, 'od'):
+            return
+        o = Odometry()
+        o.header.stamp, o.header.frame_id, o.child_frame_id = now, 'odom', 'base_link'
+        o.pose.pose.position.x, o.pose.pose.position.y = self.odom[0], self.odom[1]
+        self.q(o.pose.pose.orientation)
+        o.twist.twist.linear.x, o.twist.twist.angular.z = self.v, self.w
+        self.od.publish(o)
+
+    def rtab(self):
+        class Pub:                                       # the parent writes heading 0: put the real one in
+            def publish(_, p):
+                self.q(p.pose.pose.orientation)
+                self.real.publish(p)
+        if not hasattr(self, 'real'):
+            self.real, self.pp = self.pp, Pub()
+        super().rtab()
+
+    def scan(self):
+        a = np.linspace(-math.pi, math.pi, BEAMS, endpoint=False)
+        r = np.arange(0.05, RANGE, 0.04)
+        x = self.odom[0] + np.outer(r, np.cos(a + self.yaw))
+        y = self.odom[1] + np.outer(r, np.sin(a + self.yaw))
+        h = self.hit(x, y)
+        rng = np.where(h.any(0), r[h.argmax(0)], np.inf)
+        m = LaserScan(angle_min=-math.pi, angle_max=math.pi - 2 * math.pi / BEAMS, angle_increment=2 * math.pi / BEAMS, range_min=0.05,
+                      range_max=RANGE, ranges=rng.astype(np.float32).tolist())
+        m.header.stamp, m.header.frame_id = self.n.get_clock().now().to_msg(), 'lidar_link'
+        self.sc.publish(m)
+        self.track.append((round(self.odom[0], 2), round(self.odom[1], 2), round(self.yaw, 2), round(self.cmd[0], 2), round(self.cmd[1], 2)))
+
+    def touches(self):
+        """The body's outline on a wall or the box?"""
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        return bool(self.hit(self.odom[0] + c * self.edge[:, 0] - s * self.edge[:, 1], self.odom[1] + s * self.edge[:, 0] + c * self.edge[:, 1]).any())
+
+
+def main(folder, zones, *scen):
+    d, name = pathlib.Path(folder).expanduser(), pathlib.Path(folder).name
+    T = pathlib.Path(tempfile.mkdtemp(prefix='drive_sim_'))
+    os.environ['NAV_SPOOL'], os.environ['ROS_LOG_DIR'] = str(T / 'spool'), str(T / 'log')
+    os.environ['PYTHONPATH'] = f'{SRC}/rover_nav_manager:' + os.environ.get('PYTHONPATH', '')
+    m = yaml.safe_load(open(d / f'{name}.yaml'))
+    for e in ('png', 'yaml'):
+        (T / f'{name}.{e}').write_bytes((d / f'{name}.{e}').read_bytes())
+    sha = revision.sha(T / f'{name}.png')
+    (T / 'nogo.json').write_text(json.dumps({'map': name, 'map_sha256': sha, 'zones': json.load(open(zones))['zones'] if zones != '-' else []}))
+    z = Zones.load(T / 'nogo.json')
+    mask, meta, _ = nogo_mask.make(str(T), z)
+    nogo_mask.save(str(T), mask, meta)
+    (T / 'reloc.json').write_text(json.dumps({'accepted_revision': {'db_sha256': 'd' * 64, **revision.exported(str(T), name)}}))
+    occ = np.array(Image.open(T / f'{name}.png').convert('L')) < 90
+    rclpy.init()
+    r = Rover(name, occ, m['resolution'], m['origin'][:2])
+    ex = SingleThreadedExecutor()
+    for n in r.nodes():
+        ex.add_node(n)
+
+    def place(s):
+        r.odom[:2], r.yaw, r.v, r.w, r.box = [s[0], s[1]], s[2], 0.0, 0.0, None
+
+    S = []
+    for a in scen:
+        f = a.split(':')
+        S.append((f[0], *[[float(v) for v in x.split(',')] for x in f[1:3]],
+                  next(([float(v) for v in x.split(',')] for x in f[3:] if ',' in x), None), 'blocked' in f[3:]))
+    place(S[0][1])
+    procs = [subprocess.Popen(c, stdout=open(T / f'{n}.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True) for n, c in (
+        ('nav2', ['ros2', 'launch', str(SRC / 'rover_nav2/launch/nav2_map_nav.launch.py'), f'map:={T}/{name}.yaml']),
+        ('mgr', [sys.executable, '-c', 'from rover_nav_manager.node import main; main()', '--ros-args', '-p', f'spool:={T}/spool', '-p', f'map_name:={name}', '-p',
+                 f'nogo_file:={T}/nogo.json', '-p', f'accepted_file:={T}/reloc.json', '-p', 'map_db_sha256:=' + 'd' * 64]))]
+    spool = pathlib.Path.home() / 'codex-work/scripts/rover_map/nav_spool.py'
+
+    def spin(s, until=lambda: False):
+        end = time.monotonic() + s
+        while time.monotonic() < end and not until():
+            for _ in range(10):
+                ex.spin_once(timeout_sec=0.002)
+            (T / 'spool/keepalive').write_text(open('/proc/uptime').read().split()[0]) if (T / 'spool').exists() else None
+
+    def status():
+        try:
+            return json.loads((T / 'spool/status.json').read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def cmd(**k):
+        p = subprocess.Popen([sys.executable, str(spool), 'cmd', json.dumps(k)], stdout=subprocess.PIPE, text=True)
+        spin(15, lambda: p.poll() is not None)
+        return json.loads(p.stdout.read() or '{}')
+
+    bad = 0
+    try:
+        up = lambda: 'Managed nodes are active' in (T / 'nav2.log').read_text()
+        spin(60, up)
+        spin(4)
+        for n, s, g, box, blocked in S:
+            r.nav, r.arm = 4, 1
+            place(s)
+            spin(4)
+            loaded = cmd(cmd='load', kind='goto', goal={'x': g[0], 'y': g[1]})
+            r.nav, r.arm = 23, 2
+            spin(1)
+            r.box = box
+            r.track, r.vmax, r.back = [], 0.0, False
+            hit, st = [], status()
+            ans = cmd(cmd='start', plan_id=(st.get('plan') or {}).get('plan_id') or 'none', stop_seq=st.get('stop_seq'), epoch=st['position']['epoch'],
+                      sha256=st['position']['reference_id'])
+            t0 = time.monotonic()
+            over = lambda: status().get('state') not in ('running', 'loaded', 'waiting_start') or status().get('reason') not in (None, '')
+
+            def done():
+                if r.touches():
+                    hit.append((round(r.odom[0], 2), round(r.odom[1], 2)))
+                return time.monotonic() - t0 > 2 and over()
+            spin(45, done)
+            st = status()
+            off = math.dist(r.odom[:2], g)
+            way = sum(math.dist(a[:2], b[:2]) for a, b in zip(r.track, r.track[1:]))
+            zone = any(z.body_in((x, y, 0.0)) for x, y in ())
+            ok = loaded.get('ok') and ans.get('ok') and not hit and not r.back and r.vmax <= 0.31 and not zone and (
+                off > 0.5 and r.v < 0.02 if blocked else off < 0.45)
+            bad += not ok
+            print('PASS' if ok else 'FAIL', n, f'{time.monotonic() - t0:.0f} s, {way:.1f} m driven, {off:.2f} m from the goal, top {r.vmax:.2f} m/s,'
+                  f' touched {hit[:2] or "nothing"}, state {st.get("state")} {st.get("reason")}, start {ans.get("ok")} {ans.get("error", "")} {ans.get("reason", "")}',
+                  'track', r.track[::20], flush=True)
+            cmd(cmd='cancel')
+    finally:
+        for p in procs:
+            os.killpg(p.pid, signal.SIGINT)
+        time.sleep(4)
+        for p in procs:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    print('logs', T)
+    return bad
+
+
+if __name__ == '__main__':
+    sys.exit(main(*sys.argv[1:]))

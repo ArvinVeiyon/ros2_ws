@@ -9,7 +9,10 @@
 
 Position on a saved map WITHOUT AutoNav: RTAB-Map in localisation mode on a COPY of the map + rover_nav_manager,
 which judges the matches (its `position` line goes out through `rover-map live`). It cannot drive: the
-manager runs with display_only (no goal, no motion permit, every Start refused). loc_auto.py starts it at boot; `start` and `stop` are the operator's and win until the next boot.
+manager runs with display_only (no goal, no motion permit, every Start refused).
+Driving: only if the file DRIVE exists (the operator's yes to the installation) AND the map has G-Control's Accept record for exactly these
+files. Then Nav2 runs too and the manager takes a Start from G-Control; its own checks stay. No file = display, as before.
+loc_auto.py starts it at boot; `start` and `stop` are the operator's and win until the next boot.
 RTAB-Map's own /map is moved aside: /map belongs to Nav2's map_server.
 Job files: LOC_DIR/job.json (pids + kernel start times, so a reused pid is never taken for ours) and logs.
 """
@@ -35,6 +38,7 @@ CFG = WS + '/src/rover_nav2/config'
 SIM = os.environ.get('LOC_SIM_TIME', 'false')          # true only for replays
 JOB = DIR + '/job.json'
 INTENT, HOLD, AUTO = DIR + '/intent.json', DIR + '/hold.json', DIR + '/auto.json'
+DRIVE = os.environ.get('LOC_DRIVE', HOME + '/.config/rover_autonav/drive')
 HOLD_S = 60.0                      # a hold ends by itself: the recorder / build must be running by then
 AUTO_FRESH_S = 45.0                # loc_auto writes every second, but a start or stop can take it this long
 LOC_KEYS = ('phase', 'waiting_for', 'trying', 'sha256', 'fits', 'auto', 'guess', 'start_from')
@@ -73,6 +77,28 @@ def hold(now=None):
     return h.get('reason') if h.get('boot') == boot() and 0 <= time.time() - h.get('t', 0) < HOLD_S else None
 
 
+def may_drive(name, db_sha):
+    """Nav2 on this map: the operator's switch is there and G-Control's Accept covers exactly these files. -> (bool, why not)"""
+    if not os.path.exists(DRIVE):
+        return False, 'display_only'
+    sys.path.insert(0, WS + '/src/rover_nav_manager')
+    from rover_nav_manager import revision
+    e = revision.exported(f'{EXPORT}/{name}', name)
+    why = revision.problem(read(f'{MAPS}/{name}.reloc.json').get('accepted_revision'), db_sha256=db_sha, **e)
+    if why:
+        return False, why
+    return True, None
+
+
+def make_mask(name):
+    """The blocked areas as Nav2 loads them, freshly from the accepted nogo.json."""
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import nogo_mask
+    d = f'{EXPORT}/{name}'
+    mask, meta, _ = nogo_mask.make(d, nogo_mask.Zones.load(f'{d}/nogo.json'))
+    nogo_mask.save(d, mask, meta)
+
+
 def busy():
     if pid_alive(HOME + '/rover_data/field/.recorder.pid'):
         return 'recording'
@@ -107,7 +133,7 @@ def job():
         j = json.load(open(JOB))
         if j.get('boot') != boot():                    # the rover was switched off meanwhile: not a crash
             return None
-        j['alive'] = {n: n in j['procs'] and up(*j['procs'][n]) for n in ('rtabmap', 'manager')}
+        j['alive'] = {n: n in j['procs'] and up(*j['procs'][n]) for n in ('rtabmap', 'manager', *(['nav2'] if j.get('drive') else []))}
         return j
     except (OSError, ValueError, KeyError):
         return None
@@ -229,6 +255,14 @@ def start(name, sha, db_size, db_mtime, seed=None):
     yes = read(f'{MAPS}/{name}.reloc.json')
     if yes.get('operator_accepted_utc') and yes.get('db_sha256') != h.hexdigest():      # same size and date, other content
         say(1, ok=False, error='refused', reason='map_changed_since_accept')
+    drive, why = may_drive(name, h.hexdigest())
+    if drive:
+        if subprocess.run(['pgrep', '-x', 'controller_serv'], capture_output=True).returncode == 0:     # Linux keeps 15 letters
+            say(1, ok=False, error='refused', reason='nav2_running')
+        try:
+            make_mask(name)
+        except Exception as e:                         # no blocked areas for Nav2 = no driving; the position is still shown
+            drive, why = False, f'nogo_mask: {e}'
     files = ['rtabmap_localization', 'rtabmap_lidar', 'rtabmap_visicp'] + (['rtabmap_legacy_crop'] if roi[3] else [])
     params = [a for f in files for a in ('--params-file', f'{CFG}/{f}.yaml')]
     cmds = {
@@ -242,8 +276,11 @@ def start(name, sha, db_size, db_mtime, seed=None):
                     *(['-p', 'initial_pose:={:.3f} {:.3f} 0 0 0 {:.4f}'.format(*seed)] if seed else [])],
         'manager': [WS + '/install/rover_nav_manager/lib/rover_nav_manager/nav_manager', '--ros-args',
                     '-p', 'use_sim_time:=' + SIM, '-p', f'map_name:={name}', '-p', f'map_image:={png}',
-                    '-p', f'spool:={SPOOL}', '-p', 'display_only:=true', '-p', f'map_db_sha256:={h.hexdigest()}']}
-    j = {'map': name, 'sha256': sha, 'db': [int(db_size), int(db_mtime)], 'boot': boot(), 'started_t': time.time(), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'procs': {}}
+                    '-p', f'spool:={SPOOL}', '-p', 'display_only:=' + ('false' if drive else 'true'), '-p', f'map_db_sha256:={h.hexdigest()}']}
+    if drive:
+        cmds['nav2'] = ['/usr/bin/python3', os.path.dirname(os.path.realpath(__file__)) + '/nav2_when_placed.py', name, sha,
+                        f'{EXPORT}/{name}/{name}.yaml', SPOOL + '/status.json']
+    j = {'drive': drive, 'display_why': why, 'map': name, 'sha256': sha, 'db': [int(db_size), int(db_mtime)], 'boot': boot(), 'started_t': time.time(), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'procs': {}}
     for n, c in cmds.items():
         p = subprocess.Popen(['nice', '-n', '5', *c], stdin=subprocess.DEVNULL, stdout=open(f'{DIR}/{n}.log', 'w'),
                              stderr=subprocess.STDOUT, start_new_session=True, cwd=DIR)

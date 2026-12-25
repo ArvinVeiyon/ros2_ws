@@ -512,6 +512,13 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - **Show the position without AutoNav:** `rover-map loc-start <map>` / `loc-status` / `loc-stop` (RTAB-Map on a copy of the
   map + the manager with `display_only`: no goal, no permit, every Start refused). About one core on ROZ-NAV2; starts by
   itself (next point). Logs and job file: ROZ-NAV2 `~/.cache/rover_loc`. `loc-stop` before AutoNav on a map.
+- **Ready for a Start from G-Control (12-25, ⬜ offline only, NOT installed):** on ROZ-NAV2 the empty file `~/.config/rover_autonav/drive` is the
+  switch (`touch` = on, delete = off; takes effect at the next `loc-start` or power-on). With it, and only on a map whose G-Control Accept covers exactly
+  these files, `loc_job.py` also starts Nav2 (`tools/nav2_when_placed.py`: waits for a valid position, ends if a Nav2 server dies, then
+  `loc_auto` starts it again) and the manager no longer runs with `display_only`. Not accepted, changed since, or no switch → display as before
+  (`display_why` in `job.json`). It never moves by itself: Start in G-Control, armed, in AutoNav. Nav2 log: `~/.cache/rover_loc/nav2.log`.
+  Tests: `tools/test_drive_ready.sh` (whole chain) and `src/rover_nav_manager/test/offline/drive_sim.py` (simulated rover drives on the real map, with
+  boxes). Found there: `default_server_timeout` 20 ms aborted drives on a busy Pi → 1000 ms in `nav2_map_overlay.yaml`.
 - **Position that starts by itself (12-25, `tools/loc_auto.py`, user service `rover-loc-auto` on ROZ-NAV2; ✅ installed 12-25 09:35;
   log: `journalctl --user -u rover-loc-auto`; ✅ real power-on 12-25 10:07, see below; ⬜ power-cut test):** waits for camera + lidar + wheels, tries the operator-accepted
   maps (last used first, all compared; two fit = asks), restarts after a crash (3 in 10 min = gives up with the reason).

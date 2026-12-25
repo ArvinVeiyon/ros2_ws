@@ -97,7 +97,7 @@ class FakeRover:
 def main():
     f = sys.argv[1]
     rclpy.init()
-    r = FakeRover()
+    r = FakeRover(os.environ.get('FAKE_MAP', 'house_map_v4'), tuple(float(v) for v in os.environ.get('FAKE_START', '-0.34,-0.56').split(',')))
 
     def read():
         try:
