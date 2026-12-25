@@ -6,7 +6,9 @@ import glob, json, os, shutil, signal, subprocess, sys, threading, time
 SIM = os.path.expanduser('~/sim'); B = SIM + '/px4/build/px4_sitl_default'; INST = SIM + '/ros/install'
 sys.path.insert(0, os.path.realpath(__file__).split('/autonav_mode/')[0] + '/rover_nav_manager')
 from rover_nav_manager.bridge import Slip  # noqa: E402
-CASES = ['dies_before_autonav', 'silent', 'drive_manager_dies', 'slip', 'swing', 'air', 'bridge_dies', 'bridge_restarts', 'px4_restarts', 'fresh_start', 'wheels_silent']
+CASES = ['dies_before_autonav', 'silent', 'drive_manager_dies', 'slip', 'swing', 'air', 'bridge_dies', 'bridge_restarts', 'px4_restarts', 'fresh_start', 'wheels_silent',
+         'unused', 'too_fast', 'backwards_cmd', 'rolls_back', 'no_stop', 'stop_button', 'stop_manual', 'stop_kill']      # no curves: this body drives straight only
+MAPPED = CASES[CASES.index('unused'):]          # as on a saved map: motion permit, 0.15 m/s
 
 
 class World:
@@ -15,11 +17,12 @@ class World:
         import rclpy
         from geometry_msgs.msg import Twist
         from nav_msgs.msg import Odometry
-        from px4_msgs.msg import RoverThrottleSetpoint, VehicleStatus
+        from px4_msgs.msg import ActionRequest, RoverThrottleSetpoint, VehicleStatus
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import Header, String
         rclpy.init(); self.r = rclpy; n = self.n = rclpy.create_node('sim_world'); self.sh = sh
         self.v, self.cmd, self.req, self.mode, self.thr, self.state, self.states, self.sw = 0.0, 0.0, None, 'floor', 0.0, {}, [], 0; self.quiet = False; self.arm, self.ended = 0, []
+        self.permit, self.wz, self.fake, self.kill, self.path = None, 0.0, None, False, []      # fake: what the wheels report instead of the truth
         self.od, self.tw, self.rq = n.create_publisher(Odometry, '/odom', 10), n.create_publisher(Twist, '/cmd_vel', 1), n.create_publisher(Header, '/nav_manager/bridge_request', 1)
         n.create_subscription(RoverThrottleSetpoint, '/fmu/out/rover_throttle_setpoint', lambda m: setattr(self, 'thr', m.throttle_body_x), qos_profile_sensor_data)
         n.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v1', lambda m: setattr(self, 'arm', m.arming_state), qos_profile_sensor_data)
@@ -29,14 +32,21 @@ class World:
             if s != self.state: self.states.append((round(time.monotonic(), 2), s))
             self.state = s; self.state_t = time.monotonic()
         n.create_subscription(String, '/rover_ekf_bridge/state', st, 1)
+        self.stops = []; n.create_subscription(String, '/autonav_mode/safety_stop', lambda m: self.stops.append((time.monotonic(), json.loads(m.data))), 10)
         def odom():
             if self.mode == 'air': self.v += (max(-0.7, min(0.7, 1.5 * self.thr)) - self.v) * 0.02 / 0.15
             if self.mode == 'swing': self.sw += 1; self.v = 0.25 if self.sw // 30 % 2 else -0.25
             if self.quiet: return
-            m = Odometry(); m.header.stamp = n.get_clock().now().to_msg(); m.twist.twist.linear.x = float(self.v); self.od.publish(m)
-        def cmd(): t = Twist(); t.linear.x = self.cmd; self.tw.publish(t)
+            m = Odometry(); m.header.stamp = n.get_clock().now().to_msg(); m.twist.twist.linear.x = float(self.v if self.fake is None else self.fake); self.od.publish(m)
+        def cmd(): t = Twist(); t.linear.x = self.cmd; t.angular.z = self.wz; self.tw.publish(t)
         def req():
             if self.req: self.rq.publish(Header(frame_id=self.req))
+        ka = n.create_publisher(ActionRequest, '/fmu/in/action_request', qos_profile_sensor_data)
+        pm = n.create_publisher(Header, '/nav_manager/motion_permit', 10)
+        def permit():
+            if self.permit is not None: h = Header(frame_id='sim:1' if self.permit else 'revoke'); h.stamp = n.get_clock().now().to_msg(); pm.publish(h)
+            if self.kill: k = ActionRequest(action=ActionRequest.ACTION_KILL, source=ActionRequest.SOURCE_RC_SWITCH, timestamp=time.time_ns() // 1000); ka.publish(k)
+        n.create_timer(0.1, permit)
         n.create_timer(0.02, odom); n.create_timer(0.05, cmd); n.create_timer(0.5, req)
         threading.Thread(target=rclpy.spin, args=(n,), daemon=True).start()
         threading.Thread(target=self.truth, daemon=True).start()
@@ -48,9 +58,41 @@ class World:
                 try:
                     f = lambda k: float(next(l for l in s.splitlines() if l.strip().startswith(k + ':')).split(':')[1])
                     import math
-                    v = f('vx') * math.cos(f('heading')) + f('vy') * math.sin(f('heading')); self.v = 0.0 if abs(v) < 0.02 else v      # wheels do not report a creep
+                    v = f('vx') * math.cos(f('heading')) + f('vy') * math.sin(f('heading')); self.v = 0.0 if abs(v) < 0.02 else v; self.path.append((time.monotonic(), f('x'), f('y'), v))      # wheels do not report a creep
                 except (StopIteration, ValueError): pass
             time.sleep(0.03)
+
+
+def mapped(name, w, d, armed, sh, val, wait, chk, why, out):
+    """Saved-map drives at 0.15 m/s. Distances are the simulated rover's, NOT Terra's."""
+    log = lambda: open(d + '/mode.log').read()
+    dist = lambda a, b: ((a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** .5
+    time.sleep(4); w.permit = True
+    if name == 'backwards_cmd':
+        w.cmd = -0.3; w.wz = 0.5; p = w.path[-1]; lo = 0.0; t0 = time.monotonic()
+        while time.monotonic() - t0 < 6: lo = min(lo, w.v); time.sleep(.05)
+        out.update(v_min=lo, moved=round(dist(p, w.path[-1]), 2)); chk(lo > -.03 and out['moved'] < .1, 'went backwards'); chk(armed(), 'disarmed'); chk('backwards command' in log(), 'not logged')
+        return why, out
+    w.cmd = 0.3; wait('drives', lambda: w.v > 0.08, 12); time.sleep(6); k = [r[3] for r in w.path if r[0] > time.monotonic() - 4]; out['v'] = round(sum(k) / len(k), 2); out['v_max'] = round(max(k), 2); chk(armed() and 0.08 < out['v'] < 0.2, 'not driving at the cap before the fault')
+    t0 = time.monotonic(); p = w.path[-1]; text = None
+    if name == 'unused': sh('param', 'set', 'EKF2_EV_CTRL', '0'); text = 'wheel_speed_not_used'
+    if name == 'too_fast': w.fake = 0.40; text = 'overspeed'
+    if name == 'rolls_back': w.fake = -0.15; text = 'rolling_back'
+    if name == 'no_stop': w.fake = 0.15; w.cmd = 0.0; text = 'not_stopping'
+    if name == 'stop_button': w.permit = False; w.cmd = 0.0
+    if name == 'stop_manual': sh('commander', 'mode', 'manual')
+    if name == 'stop_kill': w.kill = True
+    if text:
+        while armed() and time.monotonic() - t0 < 12: time.sleep(.05)
+        out['disarmed_after'] = round(time.monotonic() - t0, 2); chk(not armed(), 'NOT DISARMED'); chk(out['disarmed_after'] < 4, 'late'); chk(w.stops and w.stops[0][1]['reason'] == text, f'another reason {w.stops[:1]}')
+        out['seen_after'] = round(w.stops[0][0] - t0, 2) if w.stops else None
+    else:
+        time.sleep(4)
+    time.sleep(1); rows = [r for r in w.path if r[0] >= t0]; end = rows[-1]
+    rest = next((b[0] for a, b in zip(rows[-2::-1], rows[:0:-1]) if abs(a[3]) > .03), t0)      # at rest: never above 0.03 m/s again
+    out.update(rest_after=round(rest - t0, 2), way=round(dist(p, end), 2)); chk(out['way'] < .6, 'rolled too far')
+    if not text: chk(out['rest_after'] < 1.5 and out['way'] < .3, 'stop too late')
+    return why, out
 
 
 def case(name, inst):
@@ -91,7 +133,7 @@ def case(name, inst):
         wait('px4 up', lambda: val('vehicle_status', 'nav_state') != '', 25)
         w = World(inst, sh)
         start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge'])
-        mode = lambda: start('mode', [f'{INST}/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', p] for p in ('position_wait.enabled:=true', 'collision.enabled:=false', 'disarm_guard.enabled:=true')), []))
+        mode = lambda: start('mode', [f'{INST}/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', p] for p in ('position_wait.enabled:=true', 'collision.enabled:=false', 'disarm_guard.enabled:=true') + (('motion_permit.required:=true', 'motion_permit.max_speed:=0.15') if name in MAPPED else ())), []))
         mode()
         wait('AutoNav registered', lambda: 'AutoNav' in sh('commander', 'status'), 25)
         wait('bridge says something', lambda: w.state, 10)
@@ -125,6 +167,7 @@ def case(name, inst):
             chk(not armed(), 'NOT DISARMED'); time.sleep(1); out['state'] = w.state
             chk(w.state.get('reason') == ('wheels_swing' if name == 'swing' else 'wheels_slip') and not w.state['sending'], 'bridge still on')
             return why, out
+        if name in MAPPED: return mapped(name, w, d, armed, sh, val, wait, chk, why, out)
         time.sleep(4); w.cmd = 0.3; wait('drives', lambda: w.v > 0.15, 12); time.sleep(4); out['v'] = v0 = round(w.v, 2); chk(armed() and v0 > 0.15, 'not driving before the fault')
         if name == 'drive_manager_dies':
             w.req = None; time.sleep(8); chk(armed() and w.v > 0.15 and w.state['sending'], 'a dead manager took the speed away')

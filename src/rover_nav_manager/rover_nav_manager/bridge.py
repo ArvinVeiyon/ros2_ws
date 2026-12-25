@@ -13,6 +13,7 @@ prove the floor, so the operator says it, for every loaded goal (Vinoth 12-25: i
 Line: state off | getting_ready | ready_to_arm | in_use, reason, needs_floor (show the button), plan_id to confirm.
 """
 import math
+import time
 import uuid
 from collections import deque
 
@@ -49,7 +50,8 @@ class Slip:
 
 
 class BridgeControl:
-    def __init__(self, eph_max=3.0):
+    def __init__(self, eph_max=3.0, clock=time.time):
+        self.clock = clock
         self.eph_max = eph_max
         self.id = self.plan_id = None
         self.t = 0.0
@@ -59,6 +61,8 @@ class BridgeControl:
         self.slip = None                 # id that slipped, until the bridge has stopped
         self.last_plan = None
         self.cancelled = False           # set by the node on nav-cancel
+        self.last_fault = None           # the last safety stop, shown until the next confirmation
+        self.stop_id = None
 
     def confirm(self, now, plan_id, current, armed, px4_age, placed, gps=False):
         """-> None or why not. current: the loaded plan or a stopped job, NOT a finished one."""
@@ -78,16 +82,42 @@ class BridgeControl:
             self.id = uuid.uuid4().hex[:8]
         self.plan_id, self.t, self.cancelled = current, now, False
         self.was_armed, self.disarmed_t, self.why = False, None, None
+        self.last_fault = None
         return None
 
-    def start_problem(self, bridge):
-        """Start: the wheels feed PX4 now, but on nobody's word (re-armed before the bridge had ended, or this program restarted).
-        Its LAST word counts however old: silence is no sign that it has ended."""
+    def start_problem(self, bridge, bridge_age=0.0, gps=False, fused=False, vel_ok=False):
+        """Start: PX4 must drive on a speed that somebody vouches for. Outdoors that is GPS; else the wheels, on THIS confirmation, and PX4 must
+        say itself that it uses them (Codex 12-26: a missing bridge let Start through). A bridge that sends on nobody's word (re-armed before it had
+        ended, or this program restarted) is refused outdoors too; its LAST word counts however old: silence is no sign that it has ended."""
         b = bridge or {}
-        return 'floor_not_confirmed' if b.get('sending') and (self.id is None or b.get('id') != self.id) else None
+        if b.get('sending') and (self.id is None or b.get('id') != self.id):
+            return 'floor_not_confirmed'
+        if gps:
+            return None
+        if gps is None:
+            return 'gps_unknown'
+        if not bridge or not bridge_age <= BRIDGE_STALE_S:
+            return 'bridge_not_running'
+        if not b.get('sending'):
+            return 'floor_not_confirmed'
+        if b.get('reason'):
+            return b['reason']
+        return None if fused and vel_ok else 'wheel_speed_not_used'
 
     def end(self, why):
         self.id, self.why = None, why
+        if why in FAULTS and not self.last_fault:
+            self.last_fault = {'reason': why, 'stamp_utc': round(self.clock(), 1), 'speed': None}
+
+    def stopped(self, stop):
+        """autonav_mode made a safety stop (/autonav_mode/safety_stop, repeated for 5 s): the word is used up, whatever the reason was."""
+        if not isinstance(stop, dict) or not isinstance(stop.get('reason'), str) or stop.get('id') == self.stop_id:
+            return
+        v = stop.get('speed')
+        self.stop_id = stop.get('id')
+        self.end(stop['reason'])
+        self.last_fault = {'reason': stop['reason'], 'stamp_utc': round(self.clock(), 1),
+                           'speed': v if isinstance(v, (int, float)) and math.isfinite(v) else None}
 
     def update(self, now, current, armed, px4_age, placed, slipping, bridge, bridge_age, vel_ok, eph, ask=None, gps=False):
         """ask: what confirm() would take now. current: id of the loaded plan or kept job. bridge: its last state {'id','sending','reason'} or None."""

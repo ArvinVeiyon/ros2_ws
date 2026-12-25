@@ -383,10 +383,10 @@ def main():
             check('motion permit not enforced: refused', wait(lambda s: s['setup_problem'] == 'motion_permit_not_enforced', 5)
                   and cmd(cmd='start').get('reason') == 'motion_permit_not_enforced')
             r.autonav.set_parameters([Parameter('motion_permit.required', value=True),
-                                      Parameter('motion_permit.max_speed', value=0.35)])
+                                      Parameter('motion_permit.max_speed', value=0.20)])
             time.sleep(2.5)
             check('permit speed cap above our limit: refused', status()['setup_problem'] == 'motion_permit_not_enforced')
-            r.autonav.set_parameters([Parameter('motion_permit.max_speed', value=0.30),
+            r.autonav.set_parameters([Parameter('motion_permit.max_speed', value=0.15),
                                       Parameter('position_wait.enabled', value=False)])
             check('position wait off: refused', wait(lambda s: s['setup_problem'] == 'position_wait_not_enabled', 5))
             r.autonav.set_parameters([Parameter('position_wait.enabled', value=True)])
@@ -632,23 +632,34 @@ def main():
                   a['ok'] and status()['state'] == 'waiting' and driving() == 0 and nav.goals == g, str(a)[:200])
         if PART != '1':
             print('F. position bridge: only after "on the floor", for this goal')
+            cmd(cmd='cancel')
+            r.gps = False
+            ready()
+            cmd(cmd='load', kind='goto', goal={'x': 0.7, 'y': 1.3})
+            check('indoors, no bridge at all: Start is refused', wait(lambda s: s['state'] == 'waiting_start', 5) and cmd(cmd='start').get('reason') == 'bridge_not_running', str(status()))
             req, br = [], {'id': '', 'sending': False, 'reason': 'not_asked'}
             r.n.create_subscription(Header, '/nav_manager/bridge_request', lambda m: req.append(m.frame_id), 10)
             bp = r.n.create_publisher(String, '/rover_ekf_bridge/state', 1)
+
+            unused = []
 
             def bridge():                                # what gate.hpp does
                 what, i = req[-1].split(':') if req else ('off', '')
                 i = br['id'] if r.arm == 2 and br['sending'] else i
                 on = br['sending'] if r.arm == 2 and what != 'fault' else what == 'on' and r.arm == 1
                 br.update(id=i if on else '', sending=on, reason='' if on else 'not_asked')
+                r.fused = on and not unused
                 bp.publish(String(data=json.dumps(br)))
             r.n.create_timer(0.2, bridge)
+            time.sleep(1)
+            word = cmd(cmd='start').get('reason')
             line = lambda st, t=4: wait(lambda s: (s['bridge'] or {}).get('state') == st, t)          # noqa: E731
             cmd(cmd='cancel')
             r.arm = 1
             ready()
             a = cmd(cmd='load', kind='goto', goal={'x': 0.7, 'y': 1.3})
             pid = a['plan_id']
+            check('armed in AutoNav without the word: Start is refused', word == 'floor_not_confirmed', str(word))
             check('a loaded goal alone asks for nothing', wait(lambda s: s['bridge']['needs_floor'] and req, 5) and req[-1].startswith('off:'), str(status()['bridge']))
             check('floor without the yes is refused', cmd(cmd='floor', plan_id=pid).get('reason') == 'on_floor_missing')
             check('floor for another goal is refused', cmd(cmd='floor', plan_id='x', on_floor=True).get('reason') == 'plan_changed')
@@ -666,6 +677,10 @@ def main():
             check('floor for this goal: ready to arm', cmd(cmd='floor', plan_id=pid, on_floor=True)['ok'] and line('ready_to_arm'), str(status()['bridge']))
             r.arm = 2
             check('armed: in use', line('in_use'), str(status()['bridge']))
+            unused.append(1)
+            check('PX4 does not use the wheel speed: Start is refused', line('getting_ready') and cmd(cmd='start').get('reason') == 'wheel_speed_not_used', str(status()['bridge']))
+            unused.clear()
+            line('in_use')
             check('Start drives', wait(lambda s: s['state'] == 'waiting_start', 3) and cmd(cmd='start')['ok'] and wait(lambda s: s['state'] == 'running', 3))
             # Wheels in the air: they turn, the map says it stands.
             for _ in range(60):
@@ -677,6 +692,13 @@ def main():
             check('wheels turn, the map stands still: fault', any(q.startswith('fault:') for q in req), str(req[-3:]))
             r.arm = 1
             check('  then off, and it asks again', wait(lambda s: s['bridge']['reason'] == 'wheels_slip' and s['bridge']['needs_floor'], 8), str(status()['bridge']))
+            check('  and the reason is kept to be seen', (status().get('last_fault') or {}).get('reason') == 'wheels_slip', str(status().get('last_fault')))
+            sp = r.n.create_publisher(String, '/autonav_mode/safety_stop', 10)
+            time.sleep(1)
+            for _ in range(3):
+                sp.publish(String(data='{"id":"1","reason":"overspeed","speed":0.33}'))
+                time.sleep(0.1)
+            check('a safety stop of autonav_mode is shown', wait(lambda s: (s.get('last_fault') or {}).get('reason') == 'overspeed' and s['last_fault']['speed'] == 0.33, 3), str(status().get('last_fault')))
             cmd(cmd='cancel')
         check('manager log has no errors', 'manager error' not in open(W + '/mgr.log').read())
     except SystemExit as e:

@@ -38,7 +38,8 @@ class FakeRover:
         self.vs = self.n.create_publisher(VehicleStatus, '/fmu/out/vehicle_status_v1', qos_profile_sensor_data)
         self.lp = self.n.create_publisher(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1',
                                           qos_profile_sensor_data)
-        self.ef, self.gps = self.n.create_publisher(EstimatorStatusFlags, '/fmu/out/estimator_status_flags', qos_profile_sensor_data), False
+        self.ef, self.gps = self.n.create_publisher(EstimatorStatusFlags, '/fmu/out/estimator_status_flags', qos_profile_sensor_data), True
+        self.fused = False               # gps: as outdoors, so that the older tests need no position bridge. fused: EKF2 uses the wheels
         self.tf = TransformBroadcaster(self.n)
         self.n.create_timer(0.1, self.px4)
         self.n.create_timer(0.05, self.frames)
@@ -47,7 +48,7 @@ class FakeRover:
     def new_autonav(self, required=True):
         self.autonav = rclpy.create_node('autonav_mode')
         self.autonav.declare_parameter('motion_permit.required', required)
-        self.autonav.declare_parameter('motion_permit.max_speed', 0.30)
+        self.autonav.declare_parameter('motion_permit.max_speed', 0.15)
         self.autonav.declare_parameter('position_wait.enabled', True)
         if required:                                 # like the real one
             self.autonav.create_subscription(Header, '/nav_manager/motion_permit', lambda _: None, 10)
@@ -67,7 +68,7 @@ class FakeRover:
         if self.px4_on:
             self.vs.publish(VehicleStatus(nav_state=self.nav, arming_state=self.arm))
             self.lp.publish(VehicleLocalPosition(eph=float(self.eph), xy_valid=self.vel, v_xy_valid=self.vel))
-            self.ef.publish(EstimatorStatusFlags(cs_gnss_pos=self.gps, cs_gnss_vel=self.gps))
+            self.ef.publish(EstimatorStatusFlags(cs_gnss_pos=self.gps, cs_gnss_vel=self.gps, cs_ev_vel=self.fused))
 
     def frames(self):
         now, out = self.n.get_clock().now().to_msg(), []

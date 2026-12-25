@@ -21,6 +21,8 @@ struct DisarmGuardConfig
 {
   double position_lost_s{3.0};   // [s] position bad this long (output already zero) => no heartbeat
   double bridge_timeout{0.8};    // [s] the position bridge silent this long
+  double unused_s{0.5};          // [s] the bridge sends, but PX4 says it does not use it (it says so at once; Codex 12-26)
+  double flags_timeout{3.5};     // [s] PX4 repeats it at 1 Hz
   double guess_s{8.0};           // [s] after its end EKF2 still calls a guessed speed valid for 5 s: AutoNav may not begin
   double status_timeout{2.0};    // [s] vehicle_status older than this proves nothing (PX4 sends it at >= 2 Hz)
 };
@@ -28,7 +30,7 @@ struct DisarmGuardConfig
 class DisarmGuard
 {
 public:
-  enum class Reason {None, PositionLost, LeftMode, WheelFault};
+  enum class Reason {None, PositionLost, LeftMode, WheelFault, WheelsEnded, WheelsNotUsed};
 
   explicit DisarmGuard(const DisarmGuardConfig & c) : _c(c) {}
 
@@ -63,9 +65,9 @@ public:
   }
 
   // rover_ekf_bridge: the wheels swing or slip, so the speed it reports is not the rover's. The loop runs on that speed: end it.
-  void onWheelFault()
+  void onWheelFault(Reason r = Reason::WheelFault)
   {
-    if (_session && _reason == Reason::None) {_reason = Reason::WheelFault;}
+    if (_session && _reason == Reason::None) {_reason = r;}
   }
 
   // rover_ekf_bridge says at 5 Hz whether it feeds the speed. When that ends in a drive that began with it, EKF2 guesses the
@@ -82,16 +84,25 @@ public:
   {
     // Counted in steps: when this program (or the whole Pi) stood still for a second, its messages are still in the queue.
     _bridge_silent += std::min(now_s - _checked_at, 0.15);
+    const double dt = std::min(now_s - _flags_at, 0.15);     // its own clock: a bridge message in between must not take time away
+    _flags_at = now_s;
+    _flags_silent += dt;
+    _unused = _bridge && _session && (!_used || _flags_silent > _c.flags_timeout) ? _unused + dt : 0.0;
+    if (_unused >= _c.unused_s) {onWheelFault(Reason::WheelsNotUsed);}
     _checked_at = now_s;
     if (_bridge && _bridge_silent > _c.bridge_timeout) {
       _bridge = false;
       bridgeEnded(now_s);
     }
     // Entered (or came back from Manual) on a guessed speed.
-    if (now_s < _guess_until) {onWheelFault();}
+    if (now_s < _guess_until) {onWheelFault(Reason::WheelsEnded);}
   }
 
+  // estimator_status_flags: does EKF2 have a real speed, from the wheels or from GPS?
+  void onSpeedSource(bool used) {_used = used; _flags_silent = 0.0;}
+
   // Latched until disarmed or another mode is chosen.
+  bool driving() const {return _session && _active;}
   bool tripped() const {return _reason != Reason::None;}
   Reason reason() const {return _reason;}
 
@@ -112,12 +123,14 @@ private:
   void bridgeEnded(double now_s)
   {
     _guess_until = now_s + _c.guess_s;
-    onWheelFault();
+    onWheelFault(Reason::WheelsEnded);
   }
 
   bool _bridge{false};
   double _guess_until{-1.0};
   double _bridge_silent{0.0}, _checked_at{0.0};
+  bool _used{false};
+  double _flags_silent{0.0}, _unused{0.0}, _flags_at{0.0};
 };
 
 }  // namespace autonav_mode

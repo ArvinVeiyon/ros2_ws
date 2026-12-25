@@ -27,7 +27,7 @@ def running_goto(core=None, now=0.0):
     assert core.load('goto', G, now)['ok']
     r, a = core.start(now, inp())
     assert r['ok'] and core.state == 'running'
-    assert ('send_goal', 1.0, 2.0, None) in a and ('speed_limit', 0.30) in a
+    assert ('send_goal', 1.0, 2.0, None) in a and ('speed_limit', 0.15) in a
     assert not core.motion_permitted()                                # not before Nav2 accepts the goal
     core.goal_accepted()
     return core
@@ -114,7 +114,7 @@ def test_leaving_autonav_stops_keeps_plan_and_never_resumes_by_itself():
     assert s['job']['step'] == 0 and s['job']['resume'] == 'replan_to_goal'
     r, a = c.start(3.0, inp(pose=(0.5, 1.0, 0.0)))                    # continue = re-plan from here
     assert r == {'ok': True, 'resumed': True, 'step': 0} and c.state == 'running'
-    assert a == [('speed_limit', 0.30), ('send_goal', 1.0, 2.0, None)]
+    assert a == [('speed_limit', 0.15), ('send_goal', 1.0, 2.0, None)]
 
 
 def test_status_while_stopped_and_disarmed():
@@ -161,7 +161,7 @@ def test_resume_restarts_a_wait_in_full():
     c.tick(50.0, inp(px4_autonav=False))                              # 49 s into the 60 s wait
     assert c.status(50.0)['job']['resume'] == 'restart_wait'
     r, a = c.start(100.0, inp())
-    assert r['ok'] and a == [('speed_limit', 0.30)] and c.state == 'waiting'   # no goal: already there
+    assert r['ok'] and a == [('speed_limit', 0.15)] and c.state == 'waiting'   # no goal: already there
     assert not c.motion_permitted()
     assert c.tick(159.0, inp()) == []
     assert c.tick(160.0, inp()) == [('send_goal', 2.0, 0.0, None)]
@@ -313,7 +313,7 @@ def test_status_shape():
     s = c.status(1.0)
     assert s['state'] == 'running' and s['pos_source'] == 'map' and s['origin_id'] is None
     assert s['job']['goal'] == {'x': 1.0, 'y': 2.0, 'yaw': None, 'place': None}
-    assert s['limits']['max_speed'] == 0.30 and s['plan'] is None
+    assert s['limits']['max_speed'] == 0.15 and s['plan'] is None
     assert s['plan_loaded'] is False and s['resumable'] is False and s['job']['resume'] is None
 
 
@@ -327,7 +327,7 @@ def test_stop_keeps_job_and_reports_waiting_start():
     s = c.status(1.0)
     assert (s['state'], s['reason'], s['resumable']) == ('waiting_start', 'operator_stop', True)
     assert c.tick(2.0, inp()) == [] and c.state == 'stopped'          # never resumes by itself
-    assert c.start(3.0, inp())[1] == [('speed_limit', 0.30), ('send_goal', 1.0, 2.0, None)]
+    assert c.start(3.0, inp())[1] == [('speed_limit', 0.15), ('send_goal', 1.0, 2.0, None)]
 
 
 def test_stop_during_wait_restarts_it():
@@ -490,7 +490,7 @@ def test_position_lost_during_a_wait_still_restarts_the_wait():       # Codex 12
         c.tick(3.0, end)
         assert c.resumable() and c.status(3.0)['job']['resume'] == 'restart_wait'
         r, a = c.start(4.0, inp())
-        assert r['ok'] and a == [('speed_limit', 0.30)] and c.state == 'waiting' and not c.motion_permitted()
+        assert r['ok'] and a == [('speed_limit', 0.15)] and c.state == 'waiting' and not c.motion_permitted()
     c = running_goto()                                                 # lost while DRIVING: re-plan as before
     c.tick(2.0, inp(fix_age_s=9.0))
     c.tick(3.0, inp())

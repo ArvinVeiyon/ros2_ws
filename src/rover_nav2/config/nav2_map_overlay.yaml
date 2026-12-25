@@ -108,7 +108,7 @@ controller_server:
       movement_time_allowance: 40.0      # must be longer than that wait (flat file: 25)
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
-      desired_linear_vel: 0.30
+      desired_linear_vel: 0.15           # first drives (12-26), the same as the manager's max_speed, which sets it at Start
       use_velocity_scaled_lookahead_dist: false
       lookahead_dist: 0.60               # sharpest arc = lookahead / 2 = 0.30 m, autonav_mode's limit
       min_lookahead_dist: 0.60
@@ -122,7 +122,7 @@ controller_server:
       regulated_linear_scaling_min_radius: 0.60
       regulated_linear_scaling_min_speed: 0.15
       use_cost_regulated_linear_velocity_scaling: false
-      min_approach_linear_velocity: 0.10
+      min_approach_linear_velocity: 0.15 # not lower: 0.10 m/s is about 180 ERPM, where the ESCs turn a command into zero
       approach_velocity_scaling_dist: 0.50
 
 map_server:

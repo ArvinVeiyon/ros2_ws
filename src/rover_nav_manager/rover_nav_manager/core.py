@@ -58,7 +58,7 @@ KEPT = ('stopped', 'holding')
 
 @dataclass
 class Limits:
-    max_speed: float = 0.30            # m/s, indoor (WSL proposal, Vinoth to confirm); <= Nav2's 0.35
+    max_speed: float = 0.15            # m/s, first drives (12-26); 0.30 after the stop tests. autonav_mode/config/map_nav.yaml has the same
     max_mission_s: float = 600.0       # whole job
     max_wait_s: float = 600.0          # per step
     keepalive_s: float = 5.0           # no nav-status poll for this long => link_lost

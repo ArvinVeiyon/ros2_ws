@@ -218,14 +218,20 @@ def test_gps_comes_up_before_the_bridge_begins():
     assert s.run(5)[0] == 'in_use'
 
 
-def test_start_needs_the_word_when_the_wheels_feed_px4():
+def test_start_needs_the_word_and_a_speed_px4_uses():
     s = ready()
     s.armed = True
     s.run()
-    assert s.b.start_problem(s.br) is None
+    start = lambda br=s.br, age=0.1, gps=False, fused=True, vel=True: s.b.start_problem(br, age, gps, fused, vel)       # noqa: E731
+    assert start() is None
+    assert start(None) == start(age=3.1) == start(age=float('nan')) == 'bridge_not_running'
+    assert start(fused=False) == start(vel=False) == 'wheel_speed_not_used'
+    assert start(gps=None) == 'gps_unknown'
+    assert start({**s.br, 'reason': 'wheels_swing'}) == 'wheels_swing'
+    assert start({'id': '', 'sending': False}) == 'floor_not_confirmed'
+    assert start(None, gps=True) is None and start({'id': '', 'sending': False}, gps=True) is None      # outdoors
     s.b.end(None)
-    assert s.b.start_problem(s.br) == 'floor_not_confirmed'
-    assert s.b.start_problem({'id': '', 'sending': False}) is None and s.b.start_problem(None) is None     # outdoors, old bridge
+    assert start() == start(gps=True) == start(age=99.0) == 'floor_not_confirmed'
 
 
 def test_gps_ends_a_new_word_while_the_bridge_is_still_on_the_old_one():
@@ -236,3 +242,39 @@ def test_gps_ends_a_new_word_while_the_bridge_is_still_on_the_old_one():
     assert s.confirm('p2') is None
     s.gps = True
     assert s.run()[1] != 'ready_to_arm' and s.req.startswith('off:') and s.b.id is None
+
+
+def test_a_safety_stop_uses_the_word_up_and_stays_visible():
+    s = ready()
+    s.armed = True
+    s.run()
+    stop = {'id': '7', 'reason': 'overspeed', 'speed': 0.31}
+    s.b.stopped(stop)
+    assert s.b.start_problem(s.br, 0.1, False, True, True) == 'floor_not_confirmed'      # still armed, the bridge still sends
+    s.armed = False
+    s.run(3)
+    f = s.b.last_fault
+    assert s.req.startswith('off:') and s.line['needs_floor'] and (f['reason'], f['speed']) == ('overspeed', 0.31) and f['stamp_utc'] > 1e9
+    s.run(100)
+    s.current = 'p2'
+    s.run()
+    assert s.b.last_fault == f                            # another goal does not hide it
+    assert s.confirm('p2') is None and s.b.last_fault is None
+    s.b.stopped(stop)                                     # a late repeat of the old one does not end the new word
+    assert s.b.id and s.b.last_fault is None
+    for bad in (None, 'x', {}, {'id': '8', 'reason': 3}):
+        s.b.stopped(bad)
+    assert s.b.id
+    s.b.stopped({'id': '9', 'reason': 'not_stopping', 'speed': float('nan')})
+    assert s.b.id is None and s.b.last_fault['speed'] is None
+
+
+def test_faults_of_the_bridge_are_kept_too():
+    s = ready()
+    s.armed = True
+    s.run()
+    s.slipping = True
+    s.run()
+    assert s.b.last_fault['reason'] == 'wheels_slip' and s.b.last_fault['speed'] is None
+    s.b.stopped({'id': '1', 'reason': 'wheels_slip', 'speed': 0.2})                     # the same one, now with its speed
+    assert s.b.last_fault['speed'] == 0.2

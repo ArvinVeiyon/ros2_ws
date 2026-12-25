@@ -142,11 +142,13 @@ class NavManager(Node):
 
         self.vs, self.vs_t, self.exit_latched = None, -math.inf, False
         self.eph, self.eph_t = None, -math.inf
+        self.fused = False                          # PX4 uses the wheel speed of rover_ekf_bridge
         self.vel_ok = False                         # PX4 has a position and speed AutoNav can be armed with
         self.bridge, self.slip, self.slip_t = BridgeControl(self.core.limits.eph_max), Slip(), -math.inf
         self.bridge_state, self.bridge_t, self.bridge_told = None, -math.inf, (None, -math.inf)
         self.bridge_line = None
         self.gps, self.gps_t = None, -math.inf      # does EKF2 use GPS now?
+        self.create_subscription(String, '/autonav_mode/safety_stop', self.on_stop, 10)
         self.create_subscription(EstimatorStatusFlags, '/fmu/out/estimator_status_flags', self.on_flags, qos_profile_sensor_data)
         self.bridge_pub = self.create_publisher(Header, '/nav_manager/bridge_request', 1)
         self.create_subscription(String, '/rover_ekf_bridge/state', self.on_bridge, 1)
@@ -251,19 +253,30 @@ class NavManager(Node):
         if isinstance(s, dict):
             self.bridge_state, self.bridge_t = s, self.mono()
 
+    def on_stop(self, m):
+        try:
+            self.bridge.stopped(json.loads(m.data))
+        except ValueError:
+            pass
+
     def on_flags(self, m):
         self.gps, self.gps_t = bool(m.cs_gnss_pos or m.cs_gnss_vel), self.mono()
+        self.fused = bool(m.cs_ev_vel)
 
     def maybe_armed(self):
         """What PX4 says, NOT inputs().px4_armed: that one is False after every mode change (Codex 12-25)."""
         return self.vs is None or self.vs.arming_state != VehicleStatus.ARMING_STATE_DISARMED
+
+    def wheels_used(self, now):
+        """PX4 says that it uses the wheel speed (it sends its flags at 1 Hz)."""
+        return self.fused and now - self.gps_t < 3.0
 
     def ask_bridge(self, inp):
         """Every tick; sent at 2 Hz and at once when it changes."""
         now = self.mono()
         req, self.bridge_line = self.bridge.update(
             now, None if self.display_only else self.core.current_id(), self.maybe_armed(), inp.px4_age_s, self.core.localised(inp),
-            now - self.slip_t < 1.0, self.bridge_state, now - self.bridge_t, self.vel_ok and inp.eph is not None, inp.eph,
+            now - self.slip_t < 1.0, self.bridge_state, now - self.bridge_t, self.wheels_used(now) and self.vel_ok and inp.eph is not None, inp.eph,
             None if self.display_only else self.core.confirmable_id(), self.gps if now - self.gps_t < 5.0 else None)
         if req != self.bridge_told[0] or now - self.bridge_told[1] >= 0.5:
             if req.split(':')[0] != str(self.bridge_told[0]).split(':')[0]:
@@ -704,12 +717,15 @@ class NavManager(Node):
             self.check_image()
             inp = replace(inp, setup_problem=self.setup_problem() or self.nogo_problem(inp.pose) or self.revision_problem(),
                           rev=revision.ident(self.accepted))
-            why = self.bridge.start_problem(self.bridge_state)
+            why = self.bridge.start_problem(self.bridge_state, now - self.bridge_t, self.gps if now - self.gps_t < 5.0 else None, self.wheels_used(now),
+                                            self.vel_ok and inp.eph is not None)
             if why:
                 self.reply(rid, {'ok': False, 'error': 'refused', 'reason': why, 'status': self.core.status(now)})
                 self.write_status()
                 return
             r, actions = self.core.start(now, inp, plan_id=pid, stop_seq=seq)
+            if r.get('ok') and self.gps:                  # outdoors nobody confirms the floor
+                self.bridge.last_fault = None
             self.run(actions)
             self.reply(rid, {**r, 'status': self.core.status(now)})
         elif cmd == 'stop':                         # end the leg now, keep the job (G-Control Stop)
@@ -740,6 +756,7 @@ class NavManager(Node):
     def write_status(self):
         write_atomic(self.spool / 'status.json', {**self.core.status(self.mono()), 'stamp_utc': time.time(),
                                                   'position': self.position_line, 'bridge': self.bridge_line,
+                                                  'last_fault': self.bridge.last_fault,
                                                   'px4_disarmed': not self.maybe_armed() and self.mono() - self.vs_t < 1.0,
                                                   'outstanding_goals': len(self.live_goals)})
 

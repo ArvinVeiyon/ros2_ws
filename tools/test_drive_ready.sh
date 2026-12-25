@@ -57,8 +57,8 @@ ok '^running' 'running' st
 python3 - $T/cmd.csv <<'P' || F=1
 import sys
 v = [tuple(map(float, l.split(','))) for l in open(sys.argv[1]) if l.count(',') == 5]; f = [x[0] for x in v]
-good = f and 0.05 < max(f) <= 0.301 and min(f) >= 0
-print('ok  ' if good else 'FAIL', f'Nav2 drives: {len(v)} commands, {min(f, default=0):.2f} to {max(f, default=0):.2f} m/s, never backwards, at most 0.30'); sys.exit(not good)
+good = f and 0.05 < max(f) <= 0.151 and min(f) >= 0
+print('ok  ' if good else 'FAIL', f'Nav2 drives: {len(v)} commands, {min(f, default=0):.2f} to {max(f, default=0):.2f} m/s, never backwards, at most 0.15'); sys.exit(not good)
 P
 ok '"ok":true' 'Stop' $C cmd '{"cmd":"stop"}'; sleep 1; ok 'waiting_start operator_stop' 'stands, plan kept' st
 echo "--- a Nav2 server dies"

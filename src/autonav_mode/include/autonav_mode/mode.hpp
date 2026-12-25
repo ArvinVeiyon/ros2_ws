@@ -7,6 +7,7 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <px4_msgs/msg/estimator_status_flags.hpp>
 #include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -22,6 +24,7 @@
 #include "autonav_mode/motion_permit.hpp"
 #include "autonav_mode/disarm_guard.hpp"
 #include "autonav_mode/position_wait.hpp"
+#include "autonav_mode/speed_guard.hpp"
 
 static const std::string kModeName = "AutoNav";
 
@@ -386,7 +389,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
     // the mode is active, so backing off under RC in Manual counts too.
     _odom_sub = node.create_subscription<nav_msgs::msg::Odometry>(
         "/odom", rclcpp::QoS(10),
-        [this](nav_msgs::msg::Odometry::UniquePtr msg) { onOdom(*msg); });
+        [this](nav_msgs::msg::Odometry::UniquePtr msg) { onOdom(*msg); watchSpeed(msg->twist.twist.linear.x); });
 
     // Sensor data QoS (best-effort) matches typical LaserScan publishers.
     _scan_sub = node.create_subscription<sensor_msgs::msg::LaserScan>(
@@ -434,6 +437,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
     // never reuse a stale command from a previous activation
     _speed = 0.f;
     _yaw_rate = 0.f;
+    _out_speed = 0.f;
     _last_cmd_time = rclcpp::Time(0, 0, RCL_STEADY_TIME);
     // _blocked_cam is deliberately NOT cleared: it may be the only record of an obstacle
     // now inside the camera's depth minimum. See kCamRetreatRelease.
@@ -466,8 +470,17 @@ class AutoNavMode : public px4_ros2::ModeBase {
         speed = 0.f;
         yaw_rate = 0.f;
       }
-      speed = std::clamp(speed, -static_cast<float>(_permit_max_speed),
-                         static_cast<float>(_permit_max_speed));
+      // Never backwards on a saved map: nothing looks there and the collision stop is for the front only (Codex 12-26).
+      if (speed < 0.f) {
+        RCLCPP_WARN_THROTTLE(_node.get_logger(), *_node.get_clock(), 1000, "backwards command %.2f m/s zeroed", speed);
+        speed = 0.f;
+        yaw_rate = 0.f;
+      }
+      const float cap = static_cast<float>(_permit_max_speed);
+      if (speed > cap) {       // the same curve, only slower
+        yaw_rate *= cap / speed;
+        speed = cap;
+      }
     }
 
     // Position wait (see position_wait.hpp): evaluated every tick, so it tracks eph while idle too.
@@ -491,7 +504,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
         const bool tripped = _guard->tripped();
         _guard->onPosition(_steady.now().seconds(), _pos_wait->bad());
         if (!tripped && _guard->tripped()) {
-          RCLCPP_ERROR(_node.get_logger(), "disarm guard: position lost too long (eph %.2f m) -- heartbeat stopped", _eph);
+          tell("position_lost");
         }
       }
     }
@@ -537,6 +550,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
     }
 
     _rover_setpoint->update(speed, yaw_rate);
+    _out_speed = speed;
 
     // LAST, after the setpoint: the sign of life stands for a finished control cycle.
     if (_guard && _guard->heartbeatFromLoop(_steady.now().seconds())) {
@@ -584,8 +598,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
               m->nav_state_user_intention == id() || m->nav_state_user_intention == VS::NAVIGATION_STATE_OFFBOARD,
               m->nav_state == id());
           if (!was && _guard->tripped()) {
-            RCLCPP_ERROR(_node.get_logger(), "disarm guard: PX4 left AutoNav (nav_state %d) -- heartbeat stopped",
-                m->nav_state);
+            RCLCPP_ERROR(_node.get_logger(), "PX4 left AutoNav (nav_state %d)", m->nav_state);
+            tell("px4_left_autonav");
           }
         });
     _fault_sub = _node.create_subscription<std_msgs::msg::Header>(
@@ -593,7 +607,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
           const bool was = _guard->tripped();
           _guard->onWheelFault();
           if (!was && _guard->tripped()) {
-            RCLCPP_ERROR(_node.get_logger(), "disarm guard: %s -- heartbeat stopped", m->frame_id.c_str());
+            tell(m->frame_id);
           }
         });
     _bridge_sub = _node.create_subscription<std_msgs::msg::String>(
@@ -602,7 +616,16 @@ class AutoNavMode : public px4_ros2::ModeBase {
               _guard->onBridge(_steady.now().seconds(), m->data.find("\"sending\":true") != std::string::npos);
             });
         });
+    _flags_sub = _node.create_subscription<px4_msgs::msg::EstimatorStatusFlags>(
+        "/fmu/out/estimator_status_flags", rclcpp::SensorDataQoS(), [this](px4_msgs::msg::EstimatorStatusFlags::UniquePtr m) {
+          _guard->onSpeedSource(m->cs_ev_vel || m->cs_gnss_vel);
+        });
+    _stop_pub = _node.create_publisher<std_msgs::msg::String>("/autonav_mode/safety_stop", 10);
     _guard_timer = _node.create_wall_timer(std::chrono::milliseconds(100), [this]() {
+        if (_stop_repeat > 0) {
+          --_stop_repeat;
+          _stop_pub->publish(_stop_msg);
+        }
         watchBridge([&]() {_guard->checkBridge(_steady.now().seconds());});
         if (_guard->heartbeatFromTimer(_steady.now().seconds())) {
           publishHeartbeat();
@@ -612,12 +635,39 @@ class AutoNavMode : public px4_ros2::ModeBase {
         "disarms ONLY if COM_OBL_RC_ACT = 7", c.position_lost_s);
   }
 
+  // The one place where a safety stop is made known: log, and for rover_nav_manager (it ends the floor confirmation and shows the reason).
+  // Zero speed goes out from the next control cycle on (updateSetpoint), the disarm follows about 1 s later.
+  void tell(const std::string & reason)
+  {
+    RCLCPP_ERROR(_node.get_logger(), "disarm guard: %s (wheels %.2f m/s, sent %.2f m/s) -- zero speed, heartbeat stopped", reason.c_str(), _wheel_speed, _out_speed);
+    char speed[24] = "null";
+    if (std::isfinite(_wheel_speed)) {
+      std::snprintf(speed, sizeof(speed), "%.2f", _wheel_speed);
+    }
+    _stop_msg.data = "{\"id\":\"" + std::to_string(_steady.now().nanoseconds()) + "\",\"reason\":\"" + reason + "\",\"speed\":" + speed + "}";
+    _stop_repeat = 50;                   // 5 s: one lost message must not hide it
+    _stop_pub->publish(_stop_msg);
+  }
+
+  void watchSpeed(double v)
+  {
+    _wheel_speed = v;
+    if (!_guard) {
+      return;
+    }
+    const char * wrong = _speed_guard.update(_steady.now().seconds(), _guard->driving(), v, _permit_required ? _permit_max_speed : kMaxSpeed, _out_speed);
+    if (wrong && !_guard->tripped()) {
+      _guard->onWheelFault();
+      tell(wrong);
+    }
+  }
+
   template<typename F> void watchBridge(F && step)
   {
     const bool was = _guard->tripped();
     step();
     if (!was && _guard->tripped()) {
-      RCLCPP_ERROR(_node.get_logger(), "disarm guard: the wheel speed for PX4 has ended -- heartbeat stopped");
+      tell(_guard->reason() == autonav_mode::DisarmGuard::Reason::WheelsNotUsed ? "wheel_speed_not_used" : "wheel_speed_ended");
     }
   }
 
@@ -994,6 +1044,13 @@ class AutoNavMode : public px4_ros2::ModeBase {
   rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr _heartbeat_pub;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr _status_sub;
   rclcpp::TimerBase::SharedPtr _guard_timer;
+  rclcpp::Subscription<px4_msgs::msg::EstimatorStatusFlags>::SharedPtr _flags_sub;
+  autonav_mode::SpeedGuard _speed_guard{{}};
+  float _out_speed{0.f};      // what the last control cycle sent
+  double _wheel_speed{0.0};
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr _stop_pub;
+  std_msgs::msg::String _stop_msg;
+  int _stop_repeat{0};
   rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr _fault_sub;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr _bridge_sub;
   double _eph{std::numeric_limits<double>::quiet_NaN()};
