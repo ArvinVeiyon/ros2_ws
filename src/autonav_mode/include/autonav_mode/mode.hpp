@@ -328,6 +328,10 @@ class AutoNavMode : public px4_ros2::ModeBase {
       _lpos_sub = node.create_subscription<px4_msgs::msg::VehicleLocalPosition>(
           "/fmu/out/vehicle_local_position_v1", rclcpp::SensorDataQoS(),
           [this](px4_msgs::msg::VehicleLocalPosition::UniquePtr m) {
+            if (m->timestamp == _lpos_stamp) {
+              return;   // the same sample again proves nothing
+            }
+            _lpos_stamp = m->timestamp;
             _eph = m->eph;
             _xy_valid = m->xy_valid;
             _last_lpos_time = _steady.now();
@@ -570,6 +574,10 @@ class AutoNavMode : public px4_ros2::ModeBase {
         "/fmu/out/vehicle_status_v1", rclcpp::SensorDataQoS(),
         [this](px4_msgs::msg::VehicleStatus::UniquePtr m) {
           using VS = px4_msgs::msg::VehicleStatus;
+          if (m->timestamp == _status_stamp) {
+            return;   // the same sample again proves nothing
+          }
+          _status_stamp = m->timestamp;
           const bool was = _guard->tripped();
           _guard->onStatus(_steady.now().seconds(), m->arming_state == VS::ARMING_STATE_ARMED,
               m->nav_state_user_intention == id() || m->nav_state_user_intention == VS::NAVIGATION_STATE_OFFBOARD,
@@ -962,6 +970,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr _status_sub;
   rclcpp::TimerBase::SharedPtr _guard_timer;
   double _eph{std::numeric_limits<double>::quiet_NaN()};
+  uint64_t _lpos_stamp{0};
+  uint64_t _status_stamp{0};
   bool _xy_valid{false};
   rclcpp::Time _last_lpos_time{0, 0, RCL_STEADY_TIME};
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr _scan_sub;

@@ -651,6 +651,9 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
     killed, link dead, link away 3 s, mode dropped by PX4, transmitter lost, GPS or odometry lost: 1.0-1.1 s (today's version 3.3-3.4 s; position
     lost: zero at once, disarm 1.1 s instead of 2.0 s later). 0.5 s pause: drives on. Manual before or after a freeze: stays armed. Restart of the program: stays disarmed.
     ⬜ Not shown: real serial link, wheels, stopping distance → stand test.
+    Run at most 2-3 cases at once: short of CPU the simulated sensors stop (`No valid data from Baro`), the position is really lost and the guard rightly disarms.
+  - **Codex 2nd look 12-25 (`codex/20261225_151217.md`): GO for wheels off the ground, NO-GO for driving.** ⚠️ AutoNav needs `rover-ekf-bridge`, which is for the FLOOR only
+    ⇒ first real test = on the floor, STANDING STILL: armed in AutoNav, no goal, no `/cmd_vel` (speed zero), then freeze the program → PX4 must disarm in ~1.1 s.
 - 🔴 **Manual, transmitter signal lost (simulator 12-25, today's settings, no position):** `NAV_RCL_ACT` = 1 → Hold refused → Land: the last throttle stays on, motors
   off after ~2.3 s (`COM_DISARM_LAND`). The kill ch12 cannot reach the FC then. On the real rover it also depends on what the receiver sends on signal loss, ⬜ not tested.
 - **Both default OFF.** The map-frame stack must run with them ON: `autonav_mode/config/map_nav.yaml`, not loaded

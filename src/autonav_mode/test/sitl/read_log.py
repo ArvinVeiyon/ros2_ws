@@ -20,8 +20,11 @@ nz = S[(S > t0) & (np.abs(cmd) > 0.01)]; ref = nz[-1] if len(nz) else t0
 hb = H[H <= (td or 1e18)]; hb = hb[-1] if len(hb) else None
 span = lambda a, b: float(np.sum(v[(G >= a) & (G <= b)][:-1] * np.diff(G[(G >= a) & (G <= b)])))
 stop = G[(G > ref) & (v < 0.03)]
+# PX4 writes the zero once at the disarm and then stops sending: the LAST sample must be that zero, not merely 'no sample'.
+motor0 = None
+if td is not None and M[-1] >= td - 0.05: motor0 = round(float(max(abs(thr[-1]), abs(np.nan_to_num(m['control[1]'])[-1]))), 3)
 print(json.dumps(dict(
     modes=modes, last_drive_cmd=rel(ref), last_beat=rel(hb), disarm=rel(td), beat_to_disarm=None if td is None or hb is None else round(float(td - hb), 2),
     arms=int(np.sum(np.diff(arm.astype(int)) == 1) + arm[0]), speed_before=round(float(v[(G > ref - 1.5) & (G <= ref)].max()), 2),
     speed_max_after=round(float(v[G >= ref].max()), 2), way_after_cmd=round(span(ref, G[-1]), 2), stood_still=rel(stop[0]) if len(stop) else None,
-    speed_end=round(float(v[-1]), 2), motor_end=round(float(thr[-1]), 3), motor_after=None if td is None else round(float(np.abs(thr[M > td + 0.1]).max(initial=0)), 3), log_end=rel(G[-1]))))
+    speed_end=round(float(v[-1]), 2), motor_end=round(float(thr[-1]), 3), motor_at_disarm=motor0, log_end=rel(G[-1]))))

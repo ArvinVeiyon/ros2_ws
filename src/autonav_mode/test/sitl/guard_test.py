@@ -113,7 +113,7 @@ def run(name, inst):
             chk(not res['end']['armed'] and L['disarm'] is not None, 'NOT DISARMED')
             chk('Disarmed by failsafe' in text, 'not disarmed by the failsafe')
             chk(L['beat_to_disarm'] is not None and L['beat_to_disarm'] < 1.4, 'late')
-            chk(L['motor_after'] == 0, 'motor output after the disarm')
+            chk(L['motor_at_disarm'] == 0, 'no zero motor output seen at the disarm')
             chk(L['arms'] == 1, 'armed again')
         if expect == 'drives': chk(res['end'] | {'global_invalid': 0} == dict(armed=True, nav=23, global_invalid=0), 'stopped without a reason'); chk(L['speed_end'] > 0.1, 'stands')
         if expect == 'manual': chk(res['end']['armed'] and res['end']['nav'] == 0, 'Manual was taken away')
