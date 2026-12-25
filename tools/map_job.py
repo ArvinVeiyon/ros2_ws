@@ -2,6 +2,7 @@
 """rover-map map-create, the ROZ-NAV2 half: recording -> map -> cleaned image, by itself (Vinoth 2026-12-25).
 
     map_job.py start <bag> <map> | stop | status [<map>] | stages      ONE JSON line on stdout
+    map_job.py accept <map> < {"sha256"}      the operator's yes: only for a map that is `ready`
     map_job.py resume       at boot (user service rover-map-job): continue a job that a power cut interrupted
     map_job.py run <map>    the worker itself, detached; not for hand use
 
@@ -94,6 +95,15 @@ def zones_ok(name, sha):
     return J.read(f'{EXPORT}/{name}/nogo.json').get('map_sha256') == sha
 
 
+def zones_id(name):
+    """Identity of the zone file: the operator's yes is for these zones, an edit asks again (stage `ready`). The yes itself
+    stays: loc_auto.py finds the position on accepted maps only, and zones do not change how a place is recognised."""
+    try:
+        return hashlib.sha256(open(f'{EXPORT}/{name}/nogo.json', 'rb').read()).hexdigest()
+    except OSError:
+        return None
+
+
 def tests(name, j):
     r = J.read(f'{MAPS}/{name}.reloc.json')
     out = []
@@ -104,7 +114,7 @@ def tests(name, j):
         out.append({'bag': x.get('test_bag'), 'accepted': ok, 'total': n, 'start_dist_m': x.get('start_dist_m'),
                     'passed': n >= MIN_FRAMES and ok / n >= MIN_RATIO, 'reason': x.get('reason'),
                     'start_yaw_diff_deg': x.get('start_yaw_diff_deg')})
-    return out, r.get('operator_accepted_utc')
+    return out, r.get('operator_accepted_utc') if r.get('accepted_zones', zones_id(name)) == zones_id(name) else None
 
 
 def stage(name, j):
@@ -351,7 +361,29 @@ def stop():
     J.say(0, was_running=True, **status(name))
 
 
+def accept(name):
+    j = J.read(jf(name)) if NAME.match(name) else {}
+    if not j:
+        refuse('unknown_map')
+    try:
+        sha = json.loads(sys.stdin.read(4096)).get('sha256')
+    except (ValueError, AttributeError):
+        J.say(2, ok=False, error='map-accept needs {"sha256"} on stdin')
+    st = stage(name, j)[0]
+    if st == 'accepted' and sha == j['sha256']:
+        J.say(0, **status(name))
+    if st != 'ready':
+        refuse('not_ready', stage=st)
+    if sha != j['sha256']:
+        refuse('sha_mismatch', sha256=j['sha256'])
+    f = f'{MAPS}/{name}.reloc.json'
+    J.write(f, {**J.read(f), 'operator_accepted_utc': utc(), 'accepted_zones': zones_id(name)})
+    J.say(0, **status(name))
+
+
 def main(cmd, *a):
+    if cmd == 'accept':
+        accept(*a)
     if cmd == 'status':
         J.say(0, **status(*a))
     if cmd == 'stages':                          # for `rover-map list`
