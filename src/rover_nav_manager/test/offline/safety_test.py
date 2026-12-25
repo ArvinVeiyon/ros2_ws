@@ -36,7 +36,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup                        
 from rclpy.executors import MultiThreadedExecutor                               # noqa: E402
 from rclpy.parameter import Parameter                                           # noqa: E402
 from rclpy.qos import DurabilityPolicy, QoSProfile                              # noqa: E402
-from std_msgs.msg import Header                                                 # noqa: E402
+from std_msgs.msg import Header, String                                                 # noqa: E402
 
 W = tempfile.mkdtemp(prefix='nav_safety_')
 SPOOL = W + '/spool'
@@ -630,6 +630,54 @@ def main():
             a = cmd(cmd='start')
             check('position lost and back during the wait, Start: waits again, no new goal, no permit',
                   a['ok'] and status()['state'] == 'waiting' and driving() == 0 and nav.goals == g, str(a)[:200])
+        if PART != '1':
+            print('F. position bridge: only after "on the floor", for this goal')
+            req, br = [], {'id': '', 'sending': False, 'reason': 'not_asked'}
+            r.n.create_subscription(Header, '/nav_manager/bridge_request', lambda m: req.append(m.frame_id), 10)
+            bp = r.n.create_publisher(String, '/rover_ekf_bridge/state', 1)
+
+            def bridge():                                # what gate.hpp does
+                what, i = req[-1].split(':') if req else ('off', '')
+                i = br['id'] if r.arm == 2 and br['sending'] else i
+                on = br['sending'] if r.arm == 2 and what != 'fault' else what == 'on' and r.arm == 1
+                br.update(id=i if on else '', sending=on, reason='' if on else 'not_asked')
+                bp.publish(String(data=json.dumps(br)))
+            r.n.create_timer(0.2, bridge)
+            line = lambda st, t=4: wait(lambda s: (s['bridge'] or {}).get('state') == st, t)          # noqa: E731
+            cmd(cmd='cancel')
+            r.arm = 1
+            ready()
+            a = cmd(cmd='load', kind='goto', goal={'x': 0.7, 'y': 1.3})
+            pid = a['plan_id']
+            check('a loaded goal alone asks for nothing', wait(lambda s: s['bridge']['needs_floor'] and req, 5) and req[-1].startswith('off:'), str(status()['bridge']))
+            check('floor without the yes is refused', cmd(cmd='floor', plan_id=pid).get('reason') == 'on_floor_missing')
+            check('floor for another goal is refused', cmd(cmd='floor', plan_id='x', on_floor=True).get('reason') == 'plan_changed')
+            r.arm = 2
+            time.sleep(0.5)
+            check('floor while armed is refused', cmd(cmd='floor', plan_id=pid, on_floor=True).get('reason') == 'disarm_first')
+            r.nav = 0
+            time.sleep(0.5)
+            check('  also armed in Manual', cmd(cmd='floor', plan_id=pid, on_floor=True).get('reason') == 'disarm_first')
+            r.arm, r.nav, r.gps = 1, 23, True
+            time.sleep(0.5)
+            check('floor with GPS in use is refused', cmd(cmd='floor', plan_id=pid, on_floor=True).get('reason') == 'gps_active')
+            r.gps = False
+            time.sleep(0.5)
+            check('floor for this goal: ready to arm', cmd(cmd='floor', plan_id=pid, on_floor=True)['ok'] and line('ready_to_arm'), str(status()['bridge']))
+            r.arm = 2
+            check('armed: in use', line('in_use'), str(status()['bridge']))
+            check('Start drives', wait(lambda s: s['state'] == 'waiting_start', 3) and cmd(cmd='start')['ok'] and wait(lambda s: s['state'] == 'running', 3))
+            # Wheels in the air: they turn, the map says it stands.
+            for _ in range(60):
+                r.odom[0] += 0.03
+                r.corr[0] -= 0.03
+                time.sleep(0.1)
+                if req[-1].startswith('fault:'):
+                    break
+            check('wheels turn, the map stands still: fault', any(q.startswith('fault:') for q in req), str(req[-3:]))
+            r.arm = 1
+            check('  then off, and it asks again', wait(lambda s: s['bridge']['reason'] == 'wheels_slip' and s['bridge']['needs_floor'], 8), str(status()['bridge']))
+            cmd(cmd='cancel')
         check('manager log has no errors', 'manager error' not in open(W + '/mgr.log').read())
     except SystemExit as e:
         print(e)

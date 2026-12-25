@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""The position bridge with its gate, autonav_mode and its disarm guard, in PX4's simulator (SITL, unchanged flight code a52c38b07d).
+Usage: bridge_test.py CASE [CASE ...] | all      Own ROS domain, own port, no MAVLink: it cannot reach Terra or G-Control.
+On the floor /odom = the simulated rover's true speed. In the air: the body weighs 20 t so it stays, /odom = wheels that follow the throttle."""
+import glob, json, os, shutil, signal, subprocess, sys, threading, time
+SIM = os.path.expanduser('~/sim'); B = SIM + '/px4/build/px4_sitl_default'; INST = SIM + '/ros/install'
+sys.path.insert(0, os.path.realpath(__file__).split('/autonav_mode/')[0] + '/rover_nav_manager')
+from rover_nav_manager.bridge import Slip  # noqa: E402
+CASES = ['dies_before_autonav', 'silent', 'drive_manager_dies', 'slip', 'swing', 'air', 'bridge_dies', 'bridge_restarts', 'px4_restarts', 'fresh_start', 'wheels_silent']
+
+
+class World:
+    """In THIS process (one per case): the rover's wheels, Nav2's command, the manager's request."""
+    def __init__(self, inst, sh):
+        import rclpy
+        from geometry_msgs.msg import Twist
+        from nav_msgs.msg import Odometry
+        from px4_msgs.msg import RoverThrottleSetpoint, VehicleStatus
+        from rclpy.qos import qos_profile_sensor_data
+        from std_msgs.msg import Header, String
+        rclpy.init(); self.r = rclpy; n = self.n = rclpy.create_node('sim_world'); self.sh = sh
+        self.v, self.cmd, self.req, self.mode, self.thr, self.state, self.states, self.sw = 0.0, 0.0, None, 'floor', 0.0, {}, [], 0; self.quiet = False; self.arm, self.ended = 0, []
+        self.od, self.tw, self.rq = n.create_publisher(Odometry, '/odom', 10), n.create_publisher(Twist, '/cmd_vel', 1), n.create_publisher(Header, '/nav_manager/bridge_request', 1)
+        n.create_subscription(RoverThrottleSetpoint, '/fmu/out/rover_throttle_setpoint', lambda m: setattr(self, 'thr', m.throttle_body_x), qos_profile_sensor_data)
+        n.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v1', lambda m: setattr(self, 'arm', m.arming_state), qos_profile_sensor_data)
+        def st(m):
+            s = json.loads(m.data)
+            if self.state.get('sending') and not s['sending']: self.ended.append(self.arm)      # what PX4 was at that moment
+            if s != self.state: self.states.append((round(time.monotonic(), 2), s))
+            self.state = s; self.state_t = time.monotonic()
+        n.create_subscription(String, '/rover_ekf_bridge/state', st, 1)
+        def odom():
+            if self.mode == 'air': self.v += (max(-0.7, min(0.7, 1.5 * self.thr)) - self.v) * 0.02 / 0.15
+            if self.mode == 'swing': self.sw += 1; self.v = 0.25 if self.sw // 30 % 2 else -0.25
+            if self.quiet: return
+            m = Odometry(); m.header.stamp = n.get_clock().now().to_msg(); m.twist.twist.linear.x = float(self.v); self.od.publish(m)
+        def cmd(): t = Twist(); t.linear.x = self.cmd; self.tw.publish(t)
+        def req():
+            if self.req: self.rq.publish(Header(frame_id=self.req))
+        n.create_timer(0.02, odom); n.create_timer(0.05, cmd); n.create_timer(0.5, req)
+        threading.Thread(target=rclpy.spin, args=(n,), daemon=True).start()
+        threading.Thread(target=self.truth, daemon=True).start()
+
+    def truth(self):
+        while True:
+            if self.mode == 'floor':
+                s = self.sh('listener', 'vehicle_local_position_groundtruth', '-n', '1')
+                try:
+                    f = lambda k: float(next(l for l in s.splitlines() if l.strip().startswith(k + ':')).split(':')[1])
+                    import math
+                    v = f('vx') * math.cos(f('heading')) + f('vy') * math.sin(f('heading')); self.v = 0.0 if abs(v) < 0.02 else v      # wheels do not report a creep
+                except (StopIteration, ValueError): pass
+            time.sleep(0.03)
+
+
+def case(name, inst):
+    dom, port = 80 + inst, 8880 + inst
+    d = f'{SIM}/runs/bridge_{name}'; shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/root')
+    env = dict(os.environ, ROS_DOMAIN_ID=str(dom), ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST', PX4_UXRCE_DDS_PORT=str(port), PX4_UXRCE_DDS_NS='',
+               PX4_SYS_AUTOSTART='10099', PX4_SIMULATOR='sihsim', PX4_SIM_MODEL='rover_terra', HEADLESS='1',
+               PX4_PARAM_EKF2_GPS_CTRL='0', PX4_PARAM_EKF2_EV_CTRL='4', PX4_PARAM_COM_ARM_WO_GPS='1', PX4_PARAM_COM_RC_IN_MODE='4', PX4_PARAM_COM_OBL_RC_ACT='7')
+    if name == 'air': env['PX4_PARAM_SIH_MASS'] = '20000'
+    os.environ.update({k: env[k] for k in ('ROS_DOMAIN_ID', 'ROS_AUTOMATIC_DISCOVERY_RANGE')})
+    procs, why, out = {}, [], {}
+    def start(n, cmd, **k):
+        procs[n] = subprocess.Popen(cmd, env=env, stdout=open(f'{d}/{n}.log', 'a'), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, **k)
+    def sh(*a):
+        try: return subprocess.run([f'{B}/bin/px4-{a[0]}', '--instance', str(inst + 20), *a[1:]], env=env, capture_output=True, text=True, timeout=5, cwd=d + '/root').stdout
+        except subprocess.TimeoutExpired: return ''
+    def val(topic, k): return next((l.split(':')[1].split()[0] for l in sh('listener', topic, '-n', '1').splitlines() if l.strip().startswith(k + ':')), '')
+    def wait(what, f, t):
+        end = time.monotonic() + t
+        while time.monotonic() < end:
+            if f(): return True
+            time.sleep(0.2)
+        raise RuntimeError(f'timeout: {what}')
+    chk = lambda ok, w: ok or why.append(w)
+    lpos = lambda: (val('vehicle_local_position', 'v_xy_valid') == 'True', float(val('vehicle_local_position', 'eph') or 'nan'))
+    def armed():                                             # no answer is no proof of anything
+        for _ in range(5):
+            v = val('vehicle_status', 'arming_state')
+            if v in ('1', '2'): return v == '2'
+        raise RuntimeError('PX4 does not say whether it is armed')
+    px4 = lambda: start('px4', [f'{B}/bin/px4', '-i', str(inst + 20), '-d', f'{B}/etc'], cwd=d + '/root')
+    def arm():
+        sh('commander', 'mode', 'ext1'); time.sleep(.3); sh('commander', 'arm'); time.sleep(.4)
+        return armed() and val('vehicle_status', 'nav_state') == '23'
+    def ask(i, t=25): w.req = f'on:{i}'; wait('bridge sends', lambda: w.state.get('sending'), 12); wait('PX4 has a speed', lambda: lpos()[0], t)
+    try:
+        start('agent', ['MicroXRCEAgent', 'udp4', '-p', str(port)]); px4()
+        wait('px4 up', lambda: val('vehicle_status', 'nav_state') != '', 25)
+        w = World(inst, sh)
+        start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge'])
+        mode = lambda: start('mode', [f'{INST}/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', p] for p in ('position_wait.enabled:=true', 'collision.enabled:=false', 'disarm_guard.enabled:=true')), []))
+        mode()
+        wait('AutoNav registered', lambda: 'AutoNav' in sh('commander', 'status'), 25)
+        wait('bridge says something', lambda: w.state, 10)
+        time.sleep(4)
+        chk(not w.state['sending'] and not lpos()[0], 'NOT SILENT after start')
+        if name == 'silent':
+            arm(); time.sleep(1); chk(not armed() or val('vehicle_status', 'nav_state') != '23', 'AutoNav armed without the bridge')
+            return why, out
+        if name == 'air': w.mode = 'air'
+        if name == 'dies_before_autonav':
+            ask('a'); os.killpg(procs['bridge'].pid, signal.SIGKILL); time.sleep(1.2); t0 = time.monotonic(); on = 0.0
+            while time.monotonic() - t0 < 12:
+                if arm(): on = on or time.monotonic()
+                elif on: break
+            out['in_autonav_s'] = round(time.monotonic() - on, 1) if on else 0; chk(not on or out['in_autonav_s'] < 2.5, 'AutoNav on a guessed speed'); chk(abs(w.v) < .05, 'moved')
+            return why, out
+        ask('a'); wait('armed in AutoNav', arm, 25)
+        if name in ('swing', 'air'):
+            if name == 'air':
+                time.sleep(4); w.cmd = 0.3; w.slip = Slip(); w.way = 0.0; tick = 0.0
+            else: w.mode = 'swing'
+            t0 = time.monotonic(); lo = hi = 0.0
+            while time.monotonic() - t0 < 25 and armed():
+                lo, hi = min(lo, w.v), max(hi, w.v); time.sleep(.05); now = time.monotonic() - t0
+                if name == 'air':
+                    w.way += w.v * (now - tick - 0) if tick else 0.0; tick = now
+                    if now - getattr(w, 'match', 0) > 0.5:
+                        w.match = now
+                        if w.slip.add(now, (0.0, 0.0, 0.0), (w.way, 0.0, 0.0)) and not w.req.startswith('fault'): w.req = 'fault:a'; out['slip_seen'] = round(now, 1)
+            out.update(disarmed_after=round(time.monotonic() - t0, 1), wheels=(round(lo, 2), round(hi, 2)))
+            chk(not armed(), 'NOT DISARMED'); time.sleep(1); out['state'] = w.state
+            chk(w.state.get('reason') == ('wheels_swing' if name == 'swing' else 'wheels_slip') and not w.state['sending'], 'bridge still on')
+            return why, out
+        time.sleep(4); w.cmd = 0.3; wait('drives', lambda: w.v > 0.15, 12); time.sleep(4); out['v'] = v0 = round(w.v, 2); chk(armed() and v0 > 0.15, 'not driving before the fault')
+        if name == 'drive_manager_dies':
+            w.req = None; time.sleep(8); chk(armed() and w.v > 0.15 and w.state['sending'], 'a dead manager took the speed away')
+            w.cmd = 0.0; time.sleep(4); chk(abs(w.v) < 0.05, 'does not stop'); sh('commander', 'disarm'); time.sleep(1); chk(not w.state['sending'], 'still sends after the disarm')
+        elif name == 'slip':
+            t0 = time.monotonic(); w.req = 'fault:a'; wait('disarm', lambda: not armed(), 10); out['disarmed_after'] = round(time.monotonic() - t0, 2)
+            chk(out['disarmed_after'] < 2.5, 'late'); time.sleep(.6); chk(not w.state['sending'], 'still sends')
+            w.cmd = 0.0; w.req = 'on:a'; time.sleep(6); chk(not w.state['sending'], 'same confirmation used again')
+        elif name in ('bridge_dies', 'bridge_restarts', 'wheels_silent'):
+            if name == 'wheels_silent': w.quiet = True
+            else: os.killpg(procs['bridge'].pid, signal.SIGKILL)
+            t0 = time.monotonic(); vm = 0.0
+            if name == 'bridge_restarts': time.sleep(1); start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge'])
+            while armed() and time.monotonic() - t0 < 25: vm = max(vm, abs(w.v)); time.sleep(.1)
+            out.update(disarmed_after=round(time.monotonic() - t0, 1), v_max=round(vm, 2)); chk(not armed(), 'NOT DISARMED'); chk(vm < v0 + 0.08, 'ran away'); chk(out['disarmed_after'] < 4, 'late')
+        elif name == 'px4_restarts':
+            os.killpg(procs['px4'].pid, signal.SIGKILL); procs['px4'].wait(); w.req = None; time.sleep(7); chk(w.state.get('reason') == 'px4_silent', 'no fault on a silent PX4')
+            px4(); wait('px4 up', lambda: val('vehicle_status', 'nav_state') != '', 25); w.cmd = 0.0; wait('the bridge ends', lambda: not w.state['sending'], 25); time.sleep(3); chk(not armed(), 'armed by itself'); chk(not w.state['sending'], 'sends by itself')
+            if procs['mode'].poll() is not None: mode()                 # systemd does this on Terra
+            ask('b'); wait('AutoNav again', lambda: 'AutoNav' in sh('commander', 'status'), 25)
+        elif name == 'fresh_start':
+            time.sleep(10); w.cmd = 0.0; time.sleep(3); out['eph_used'] = lpos()[1]; sh('commander', 'disarm'); w.req = 'off:'; time.sleep(8); out['eph_off'], out['valid_off'] = lpos()[1], lpos()[0]
+            ask('b'); time.sleep(3); out['eph_fresh'] = lpos()[1]
+        return why, out
+    except Exception as e:
+        return why + [repr(e)], {**out, 'state': getattr(locals().get('w'), 'state', None)}
+    finally:
+        if name not in ('bridge_restarts',) and 'w' in locals() and 2 in w.ended: why.append('the speed ended while armed')
+        for p in procs.values():
+            for s in (signal.SIGCONT, signal.SIGKILL):
+                try: os.killpg(p.pid, s)
+                except ProcessLookupError: pass
+            p.wait()
+
+
+if __name__ == '__main__':
+    names = sys.argv[1:]
+    if len(names) == 2 and names[0] == '_one':
+        why, out = case(names[1], CASES.index(names[1])); print('FAIL' if why else 'PASS', names[1], why or '', out, flush=True); os._exit(bool(why))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(int(os.environ.get('JOBS', 2))) as ex:           # Terra's programs keep their share
+        rs = list(ex.map(lambda c: subprocess.run([sys.executable, __file__, '_one', c]).returncode, CASES if names == ['all'] else names))
+    sys.exit(sum(map(bool, rs)))

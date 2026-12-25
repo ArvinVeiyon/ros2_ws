@@ -13,7 +13,7 @@ import sys
 
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
-from px4_msgs.msg import VehicleLocalPosition, VehicleStatus
+from px4_msgs.msg import EstimatorStatusFlags, VehicleLocalPosition, VehicleStatus
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 from rtabmap_msgs.msg import Info
@@ -25,7 +25,7 @@ assert os.environ.get('ROS_DOMAIN_ID') in ('42', '43') and os.environ.get('ROS_A
 
 class FakeRover:
     def __init__(self, map_name='house_map_v4', start=(-0.34, -0.56)):
-        self.nav, self.arm, self.eph = 4, 1, 0.8
+        self.nav, self.arm, self.eph, self.vel = 4, 1, 0.8, True
         self.px4_on = self.info_on = self.pose_on = self.match = True
         self.odom = [start[0], start[1], 0.0]       # odom->base_link
         self.corr = [0.0, 0.0]                      # map->odom as TF publishes it
@@ -38,6 +38,7 @@ class FakeRover:
         self.vs = self.n.create_publisher(VehicleStatus, '/fmu/out/vehicle_status_v1', qos_profile_sensor_data)
         self.lp = self.n.create_publisher(VehicleLocalPosition, '/fmu/out/vehicle_local_position_v1',
                                           qos_profile_sensor_data)
+        self.ef, self.gps = self.n.create_publisher(EstimatorStatusFlags, '/fmu/out/estimator_status_flags', qos_profile_sensor_data), False
         self.tf = TransformBroadcaster(self.n)
         self.n.create_timer(0.1, self.px4)
         self.n.create_timer(0.05, self.frames)
@@ -65,7 +66,8 @@ class FakeRover:
     def px4(self):
         if self.px4_on:
             self.vs.publish(VehicleStatus(nav_state=self.nav, arming_state=self.arm))
-            self.lp.publish(VehicleLocalPosition(eph=float(self.eph)))
+            self.lp.publish(VehicleLocalPosition(eph=float(self.eph), xy_valid=self.vel, v_xy_valid=self.vel))
+            self.ef.publish(EstimatorStatusFlags(cs_gnss_pos=self.gps, cs_gnss_vel=self.gps))
 
     def frames(self):
         now, out = self.n.get_clock().now().to_msg(), []

@@ -8,18 +8,16 @@
 #   rover-odometry.service    VESC ERPM -> /odom + odom->base_link TF    [enabled]
 #   rover-scan-3d.service     depth cloud -> /scan_3d (height-aware)      [enabled]
 #   rover-autonav-mode.service  px4_ros2 custom mode "AutoNav"           [enabled]
-#   rover-ekf-bridge.service  /odom -> EKF2 external vision velocity     [NOT enabled]
+#   rover-ekf-bridge.service  /odom -> EKF2 external vision velocity     [enabled, silent until asked]
 #   rover-nav2.service        Nav2 forward-only stack (6 servers)        [NOT enabled]
 #
 # rover-nav2 is deliberately NOT enabled at boot either: it is the thing that
 # publishes /cmd_vel, so it is the thing that moves the rover. Start it for a
 # run and stop it after:  sudo systemctl start rover-nav2
 #
-# rover-ekf-bridge is deliberately NOT enabled at boot. With the wheels off the
-# ground it feeds EKF2 velocity the vehicle is not actually achieving, which drives
-# a self-sustaining front/back limit cycle in any closed-loop mode (see
-# project_rover_autonav memory). Start it by hand once the rover is on the floor:
-#     sudo systemctl start rover-ekf-bridge
+# rover-ekf-bridge starts at boot since 2026-12-25 but sends NOTHING until the operator has confirmed in G-Control that
+# the rover stands on the floor (rover_ekf_bridge/gate.hpp). With the wheels off the ground its velocity drives a self-sustaining
+# front/back limit cycle in any closed-loop mode. A build WITHOUT that gate does not start: ExecCondition in the unit.
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then echo "run me with sudo"; exit 1; fi
@@ -85,11 +83,6 @@ mkunit rover-autonav-mode.service \
   "microxrce-agent.service" \
   "ros2 run autonav_mode autonav_mode"
 
-mkunit rover-ekf-bridge.service \
-  "Wheel odom -> EKF2 external vision velocity (MANUAL START ONLY)" \
-  "microxrce-agent.service rover-odometry.service" \
-  "ros2 run rover_ekf_bridge rover_ekf_bridge"
-
 # Units too specific for mkunit() are kept as whole files next to this script and
 # copied verbatim. Added 2026-09-20: rover-scan-3d (custom Requires=) and
 # rover-nav2 (Environment= params override, Restart=on-failure). Neither is
@@ -103,13 +96,12 @@ done
 
 systemctl daemon-reload
 
-echo "enabling boot-start units (ekf-bridge and nav2 intentionally excluded)..."
+echo "enabling boot-start units (nav2 intentionally excluded)..."
 systemctl enable rover-camera.service rover-scan.service rover-scan-3d.service \
                  rover-odometry.service rover-autonav-mode.service
-systemctl disable rover-ekf-bridge.service 2>/dev/null || true
+systemctl enable rover-ekf-bridge.service
 systemctl disable rover-nav2.service 2>/dev/null || true
 
 echo
 echo "done. units installed but NOT started -- stop your manual setsid nodes first,"
-echo "then:  sudo systemctl start rover-camera rover-scan rover-odometry rover-autonav-mode"
-echo "and on the floor only:  sudo systemctl start rover-ekf-bridge"
+echo "then:  sudo systemctl start rover-camera rover-scan rover-odometry rover-autonav-mode rover-ekf-bridge"

@@ -17,6 +17,10 @@ ok '"running":true' 'auto-start' L auto-start $(args A) None
 ok '"running":true,"map":null.*"phase":"searching".*"trying":"A"' 'status searching' L status
 ok '"already":true' 'operator starts the same map' L start $(args A)
 ok 'intent_changed' 'late auto-stop is refused' L auto-stop None
+st() { python3 -c "import json,time;json.dump({'stamp_utc':time.time(),'state':'$1','px4':{'armed':$2,'autonav':$2},'px4_disarmed':not $2},open('$T/spool/status.json','w'))"; }
+st idle True; ok 'disarm_first' 'no other map while armed in AutoNav' L start $(args B)
+st running True; ok 'disarm_first' '  or while a goal is driven' L start $(args B)
+st idle False
 ok '"map":"B"' 'another map replaces it' L start $(args B)
 echo $$ > $T/rover_data/field/.recorder.pid
 ok 'recording_running' 'refused while recording' L start $(args A)

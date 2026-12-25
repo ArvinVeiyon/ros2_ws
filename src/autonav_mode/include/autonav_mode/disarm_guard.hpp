@@ -12,19 +12,23 @@
 // No disarm COMMAND is sent (Codex 12-25): one still on its way could hit a pilot who has just taken Manual. The signal
 // check applies to Offboard only, so it can never disarm a rover that is driven by hand.
 
+#include <algorithm>
+
 namespace autonav_mode
 {
 
 struct DisarmGuardConfig
 {
   double position_lost_s{3.0};   // [s] position bad this long (output already zero) => no heartbeat
+  double bridge_timeout{0.8};    // [s] the position bridge silent this long
+  double guess_s{8.0};           // [s] after its end EKF2 still calls a guessed speed valid for 5 s: AutoNav may not begin
   double status_timeout{2.0};    // [s] vehicle_status older than this proves nothing (PX4 sends it at >= 2 Hz)
 };
 
 class DisarmGuard
 {
 public:
-  enum class Reason {None, PositionLost, LeftMode};
+  enum class Reason {None, PositionLost, LeftMode, WheelFault};
 
   explicit DisarmGuard(const DisarmGuardConfig & c) : _c(c) {}
 
@@ -58,14 +62,43 @@ public:
     }
   }
 
+  // rover_ekf_bridge: the wheels swing or slip, so the speed it reports is not the rover's. The loop runs on that speed: end it.
+  void onWheelFault()
+  {
+    if (_session && _reason == Reason::None) {_reason = Reason::WheelFault;}
+  }
+
+  // rover_ekf_bridge says at 5 Hz whether it feeds the speed. When that ends in a drive that began with it, EKF2 guesses the
+  // speed for 5 s and the rover ran at twice its command (SITL 12-25). Outdoors (GPS) it never sends, so nothing is watched.
+  void onBridge(double now_s, bool sending)
+  {
+    if (_bridge && !sending) {bridgeEnded(now_s);}
+    if (sending) {_guess_until = -1.0;}
+    _bridge = sending;
+    _bridge_silent = 0.0;
+    _checked_at = now_s;
+  }
+  void checkBridge(double now_s)
+  {
+    // Counted in steps: when this program (or the whole Pi) stood still for a second, its messages are still in the queue.
+    _bridge_silent += std::min(now_s - _checked_at, 0.15);
+    _checked_at = now_s;
+    if (_bridge && _bridge_silent > _c.bridge_timeout) {
+      _bridge = false;
+      bridgeEnded(now_s);
+    }
+    // Entered (or came back from Manual) on a guessed speed.
+    if (now_s < _guess_until) {onWheelFault();}
+  }
+
   // Latched until disarmed or another mode is chosen.
   bool tripped() const {return _reason != Reason::None;}
   Reason reason() const {return _reason;}
 
   // Outside a session the heartbeat comes from a timer: PX4 refuses to enter AutoNav without it.
   // In a session ONLY the control loop may send it: a timer would keep a dead loop alive.
-  bool heartbeatFromTimer(double now_s) const {return fresh(now_s) && !_session;}
-  bool heartbeatFromLoop(double now_s) const {return fresh(now_s) && _active && _reason == Reason::None;}
+  bool heartbeatFromTimer(double now_s) const {return fresh(now_s) && !_session && now_s >= _guess_until;}
+  bool heartbeatFromLoop(double now_s) const {return fresh(now_s) && _active && _reason == Reason::None && now_s >= _guess_until;}
 
 private:
   bool fresh(double now_s) const {return _status_at >= 0.0 && now_s - _status_at < _c.status_timeout;}
@@ -76,6 +109,15 @@ private:
   bool _active{false};
   double _bad_since{-1.0};
   Reason _reason{Reason::None};
+  void bridgeEnded(double now_s)
+  {
+    _guess_until = now_s + _c.guess_s;
+    onWheelFault();
+  }
+
+  bool _bridge{false};
+  double _guess_until{-1.0};
+  double _bridge_silent{0.0}, _checked_at{0.0};
 };
 
 }  // namespace autonav_mode

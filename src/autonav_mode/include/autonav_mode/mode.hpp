@@ -6,6 +6,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
@@ -587,13 +588,37 @@ class AutoNavMode : public px4_ros2::ModeBase {
                 m->nav_state);
           }
         });
+    _fault_sub = _node.create_subscription<std_msgs::msg::Header>(
+        "/rover_ekf_bridge/fault", 1, [this](std_msgs::msg::Header::UniquePtr m) {
+          const bool was = _guard->tripped();
+          _guard->onWheelFault();
+          if (!was && _guard->tripped()) {
+            RCLCPP_ERROR(_node.get_logger(), "disarm guard: %s -- heartbeat stopped", m->frame_id.c_str());
+          }
+        });
+    _bridge_sub = _node.create_subscription<std_msgs::msg::String>(
+        "/rover_ekf_bridge/state", 1, [this](std_msgs::msg::String::UniquePtr m) {
+          watchBridge([&]() {
+              _guard->onBridge(_steady.now().seconds(), m->data.find("\"sending\":true") != std::string::npos);
+            });
+        });
     _guard_timer = _node.create_wall_timer(std::chrono::milliseconds(100), [this]() {
+        watchBridge([&]() {_guard->checkBridge(_steady.now().seconds());});
         if (_guard->heartbeatFromTimer(_steady.now().seconds())) {
           publishHeartbeat();
         }
       });
     RCLCPP_INFO(_node.get_logger(), "disarm guard ON: position lost %.1f s => disarm; silent companion => PX4 "
         "disarms ONLY if COM_OBL_RC_ACT = 7", c.position_lost_s);
+  }
+
+  template<typename F> void watchBridge(F && step)
+  {
+    const bool was = _guard->tripped();
+    step();
+    if (!was && _guard->tripped()) {
+      RCLCPP_ERROR(_node.get_logger(), "disarm guard: the wheel speed for PX4 has ended -- heartbeat stopped");
+    }
   }
 
   void publishHeartbeat()
@@ -969,6 +994,8 @@ class AutoNavMode : public px4_ros2::ModeBase {
   rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr _heartbeat_pub;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr _status_sub;
   rclcpp::TimerBase::SharedPtr _guard_timer;
+  rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr _fault_sub;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr _bridge_sub;
   double _eph{std::numeric_limits<double>::quiet_NaN()};
   uint64_t _lpos_stamp{0};
   uint64_t _status_stamp{0};

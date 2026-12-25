@@ -15,11 +15,20 @@ find_package(rclcpp REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(px4_ros2_cpp REQUIRED)
+find_package(px4_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+
+include_directories(include)
 
 add_executable(rover_ekf_bridge src/main.cpp)
-ament_target_dependencies(rover_ekf_bridge rclcpp nav_msgs)
+ament_target_dependencies(rover_ekf_bridge rclcpp nav_msgs std_msgs px4_msgs)
 target_link_libraries(rover_ekf_bridge px4_ros2_cpp::px4_ros2_cpp Eigen3::Eigen)
 
 install(TARGETS rover_ekf_bridge DESTINATION lib/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_gate test/test_gate.cpp)
+endif()
 
 ament_package()

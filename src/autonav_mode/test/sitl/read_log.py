@@ -16,7 +16,7 @@ g = D['vehicle_local_position_groundtruth']; G = t('vehicle_local_position_groun
 m = D['actuator_motors']; M = t('actuator_motors'); thr = np.nan_to_num(m['control[0]'])
 S = t('rover_speed_setpoint'); cmd = D['rover_speed_setpoint']['speed_body_x'] if len(S) else np.array([])
 H = t('offboard_control_mode')
-nz = S[(S > t0) & (np.abs(cmd) > 0.01)]; ref = nz[-1] if len(nz) else t0
+nz = S[(S > t0) & (S < (td or 1e18)) & (np.abs(cmd) > 0.01)]; ref = nz[-1] if len(nz) else t0
 hb = H[H <= (td or 1e18)]; hb = hb[-1] if len(hb) else None
 span = lambda a, b: float(np.sum(v[(G >= a) & (G <= b)][:-1] * np.diff(G[(G >= a) & (G <= b)])))
 stop = G[(G > ref) & (v < 0.03)]

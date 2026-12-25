@@ -3,7 +3,7 @@
 
 Interface = a file spool in ~/.nav_manager (rover-map on the companion reaches it over SSH; no rclpy
 start-up per poll):
-  cmd/<ns>_<id>.json  {"cmd": "load"|"start"|"stop"|"cancel"|"plan", ...}  written atomically by nav_spool.py;
+  cmd/<ns>_<id>.json  {"cmd": "load"|"floor"|"start"|"stop"|"cancel"|"plan", ...}  written atomically by nav_spool.py;
                       names start with time.time_ns() so sorting = arrival order (a cancel is never
                       overtaken by an older goto); older than CMD_MAX_AGE_S => dropped, not executed
   reply/<id>.json     the answer, written atomically; abandoned replies are deleted after REPLY_MAX_AGE_S
@@ -30,6 +30,9 @@ must name the same map, and autonav_mode must enforce the motion permit at <= ou
 position wait (autonav_mode/config/map_nav.yaml). The no-go zones (nogo.py) must belong to the loaded map
 image and be visible in the planner's costmap; the body touching one stops the drive. Unverified or
 wrong => no Start; found wrong while driving => stop. A slow answer keeps the last verdict.
+Position bridge (bridge.py): `floor` {plan_id, on_floor: true} = the operator's word that Terra stands on the floor. Then
+/nav_manager/bridge_request asks rover_ekf_bridge for the wheel speed PX4 needs before it can be armed in AutoNav.
+
 ⛔ Never arms, never changes a parameter.
 """
 
@@ -49,7 +52,7 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from nav2_msgs.msg import SpeedLimit
 from nav_msgs.msg import OccupancyGrid
-from px4_msgs.msg import VehicleLocalPosition, VehicleStatus
+from px4_msgs.msg import EstimatorStatusFlags, VehicleLocalPosition, VehicleStatus
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -57,7 +60,7 @@ from rclpy.time import Time
 from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
 from rtabmap_msgs.msg import Info
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 from tf2_ros import Buffer, TransformListener
 
 from . import revision
@@ -66,6 +69,7 @@ from .localisation import LocLimits, LocMonitor
 from .position import PositionArbiter, PositionLimits, map_report, start_refusal
 from .nogo import Zones
 from .unknown import Unknown
+from .bridge import BridgeControl, Slip
 
 PLAN_MAX_POINTS = 200
 CMD_MAX_AGE_S = 5.0
@@ -138,6 +142,14 @@ class NavManager(Node):
 
         self.vs, self.vs_t, self.exit_latched = None, -math.inf, False
         self.eph, self.eph_t = None, -math.inf
+        self.vel_ok = False                         # PX4 has a position and speed AutoNav can be armed with
+        self.bridge, self.slip, self.slip_t = BridgeControl(self.core.limits.eph_max), Slip(), -math.inf
+        self.bridge_state, self.bridge_t, self.bridge_told = None, -math.inf, (None, -math.inf)
+        self.bridge_line = None
+        self.gps, self.gps_t = None, -math.inf      # does EKF2 use GPS now?
+        self.create_subscription(EstimatorStatusFlags, '/fmu/out/estimator_status_flags', self.on_flags, qos_profile_sensor_data)
+        self.bridge_pub = self.create_publisher(Header, '/nav_manager/bridge_request', 1)
+        self.create_subscription(String, '/rover_ekf_bridge/state', self.on_bridge, 1)
         self.loc_t = -math.inf
         ll = LocLimits()
         ll.match_max_s = self.core.limits.fix_max_age_s
@@ -231,7 +243,36 @@ class NavManager(Node):
         if m.nav_state != self.autonav_state or m.arming_state != VehicleStatus.ARMING_STATE_ARMED:
             self.exit_latched = True
 
+    def on_bridge(self, m):
+        try:
+            s = json.loads(m.data)
+        except ValueError:
+            return
+        if isinstance(s, dict):
+            self.bridge_state, self.bridge_t = s, self.mono()
+
+    def on_flags(self, m):
+        self.gps, self.gps_t = bool(m.cs_gnss_pos or m.cs_gnss_vel), self.mono()
+
+    def maybe_armed(self):
+        """What PX4 says, NOT inputs().px4_armed: that one is False after every mode change (Codex 12-25)."""
+        return self.vs is None or self.vs.arming_state != VehicleStatus.ARMING_STATE_DISARMED
+
+    def ask_bridge(self, inp):
+        """Every tick; sent at 2 Hz and at once when it changes."""
+        now = self.mono()
+        req, self.bridge_line = self.bridge.update(
+            now, None if self.display_only else self.core.current_id(), self.maybe_armed(), inp.px4_age_s, self.core.localised(inp),
+            now - self.slip_t < 1.0, self.bridge_state, now - self.bridge_t, self.vel_ok and inp.eph is not None, inp.eph,
+            None if self.display_only else self.core.confirmable_id(), self.gps if now - self.gps_t < 5.0 else None)
+        if req != self.bridge_told[0] or now - self.bridge_told[1] >= 0.5:
+            if req.split(':')[0] != str(self.bridge_told[0]).split(':')[0]:
+                self.get_logger().info(f'position bridge: {req} {self.bridge_line}')
+            self.bridge_told = (req, now)
+            self.bridge_pub.publish(Header(stamp=self.get_clock().now().to_msg(), frame_id=req))
+
     def on_lpos(self, m):
+        self.vel_ok = bool(m.xy_valid and m.v_xy_valid)
         if math.isfinite(m.eph):
             self.eph, self.eph_t = float(m.eph), self.mono()
 
@@ -290,7 +331,10 @@ class NavManager(Node):
         if st in self.matches and st in self.poses:
             odom = self.odom_at(Time(nanoseconds=st, clock_type=self.get_clock().clock_type))
             if odom is not None:                     # its TF may still be on the way: tick() tries again
-                self.loc.on_match(self.matches.pop(st), st * 1e-9, self.poses.pop(st), odom)
+                pose = self.poses.pop(st)
+                if self.slip.add(st * 1e-9, pose, odom):       # before the monitor judges it: a slip looks like a jump there
+                    self.slip_t = self.mono()
+                self.loc.on_match(self.matches.pop(st), st * 1e-9, pose, odom)
         for d in (self.matches, self.poses):
             while len(d) > PAIR_KEEP:
                 d.popitem(last=False)
@@ -605,6 +649,7 @@ class NavManager(Node):
                 self.reply(rid, {'ok': False, 'error': f'command expired ({age:.0f} s old), not executed'})
             else:
                 self.handle_cmd(rid, req, inp)
+        self.ask_bridge(inp)
         # Last: a Stop in this very tick must win.
         self.watch_goals()
         if self.settled() and not self.display_only:
@@ -659,6 +704,11 @@ class NavManager(Node):
             self.check_image()
             inp = replace(inp, setup_problem=self.setup_problem() or self.nogo_problem(inp.pose) or self.revision_problem(),
                           rev=revision.ident(self.accepted))
+            why = self.bridge.start_problem(self.bridge_state)
+            if why:
+                self.reply(rid, {'ok': False, 'error': 'refused', 'reason': why, 'status': self.core.status(now)})
+                self.write_status()
+                return
             r, actions = self.core.start(now, inp, plan_id=pid, stop_seq=seq)
             self.run(actions)
             self.reply(rid, {**r, 'status': self.core.status(now)})
@@ -668,8 +718,16 @@ class NavManager(Node):
             self.reply(rid, {**r, 'status': self.core.status(now)})
         elif cmd == 'cancel':
             r, actions = self.core.cancel(req.get('reason', 'cancelled'))
+            self.bridge.cancelled = True
             self.run(actions)
             self.reply(rid, {**r, 'status': self.core.status(now)})
+        elif cmd == 'floor':                        # the operator: Terra stands on the floor with this goal. Moves nothing.
+            why = 'on_floor_missing' if req.get('on_floor') is not True else 'display_only' if self.display_only else \
+                self.bridge.confirm(now, req.get('plan_id'), self.core.confirmable_id(), self.maybe_armed(), now - self.vs_t, self.core.localised(inp),
+                                    self.gps if now - self.gps_t < 5.0 else None)
+            self.ask_bridge(inp)
+            self.reply(rid, {**({'ok': False, 'error': 'refused', 'reason': why} if why else {'ok': True}), 'status': self.core.status(now),
+                             'bridge': self.bridge_line})
         elif cmd == 'plan':
             self.plan(rid, req, inp)
         else:
@@ -681,7 +739,8 @@ class NavManager(Node):
 
     def write_status(self):
         write_atomic(self.spool / 'status.json', {**self.core.status(self.mono()), 'stamp_utc': time.time(),
-                                                  'position': self.position_line,
+                                                  'position': self.position_line, 'bridge': self.bridge_line,
+                                                  'px4_disarmed': not self.maybe_armed() and self.mono() - self.vs_t < 1.0,
                                                   'outstanding_goals': len(self.live_goals)})
 
     def refresh_speed_limit(self):

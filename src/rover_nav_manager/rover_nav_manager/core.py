@@ -186,6 +186,16 @@ class NavCore:
     def _active(self):
         return self.state in ('running', 'waiting', 'waiting_position')
 
+    def confirmable_id(self):
+        """A goal a Start would drive: loaded, or a stopped job. Not a finished one."""
+        return self.plan.plan_id if self.plan is not None else self.job.plan_id if self.resumable() else None
+
+    def current_id(self):
+        """The goal this is about: loaded, driving, stopped or just reached. None = cancelled or nothing."""
+        if self.plan is not None:
+            return self.plan.plan_id
+        return self.job.plan_id if self.job is not None and self.state != 'aborted' else None
+
     def resumable(self):
         """A stopped job is kept and the next Start continues it (unless a newer plan is loaded)."""
         return self.state in KEPT and self.job is not None and self.plan is None

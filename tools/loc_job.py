@@ -90,6 +90,27 @@ def may_drive(name, db_sha):
     return True, None
 
 
+def accept_outdated(j):
+    """The running job was started before the Accept (or the switch) that is there now: only a restart brings it in.
+    Never while the rover is armed or driving, and not when we cannot tell."""
+    drive, _ = may_drive(j['map'], j.get('db_sha256'))
+    if not drive:                                      # nothing to gain from a restart; the manager refuses by itself
+        return False
+    if j.get('drive') and j.get('rev') == read(f'{MAPS}/{j["map"]}.reloc.json').get('accepted_revision'):
+        return False
+    s = read(SPOOL + '/status.json')
+    fresh = -0.5 <= time.time() - s.get('stamp_utc', 0) < 2 and s.get('stamp_utc', 0) >= j.get('started_t', 0)
+    return fresh and s.get('px4_disarmed') is True and s.get('state') not in ('running', 'waiting', 'waiting_position')
+
+
+def driving():
+    """Armed in AutoNav, or a goal on its way, as the manager said within the last 2 s."""
+    s = read(SPOOL + '/status.json')
+    p = s.get('px4') or {}
+    return -0.5 <= time.time() - s.get('stamp_utc', 0) < 2 and bool(
+        p.get('armed') and p.get('autonav') or s.get('state') in ('running', 'waiting', 'waiting_position'))
+
+
 def make_mask(name):
     """The blocked areas as Nav2 loads them, freshly from the accepted nogo.json."""
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -220,8 +241,11 @@ def start(name, sha, db_size, db_mtime, seed=None):
     if why:
         say(1, ok=False, error='refused', reason={'recording': 'recording_running', 'building': 'build_running'}[why])
     j = job()
-    if j and all(j['alive'].values()) and j['map'] == name and j['sha256'] == sha and j.get('db') == [int(db_size), int(db_mtime)]:
+    if j and all(j['alive'].values()) and j['map'] == name and j['sha256'] == sha and j.get('db') == [int(db_size), int(db_mtime)] \
+            and not accept_outdated(j):
         say(0, **{**report(j), 'already': True})
+    if j and driving():                                # any restart below would end the drive
+        say(1, ok=False, error='refused', reason='disarm_first')
     if j and stop(j):                                  # another map, or half dead: clear it first
         say(1, ok=False, error='refused', reason='old_job_does_not_stop')
     if subprocess.run(['pgrep', '-x', 'rtabmap'], capture_output=True).returncode == 0:
@@ -280,7 +304,7 @@ def start(name, sha, db_size, db_mtime, seed=None):
     if drive:
         cmds['nav2'] = ['/usr/bin/python3', os.path.dirname(os.path.realpath(__file__)) + '/nav2_when_placed.py', name, sha,
                         f'{EXPORT}/{name}/{name}.yaml', SPOOL + '/status.json']
-    j = {'drive': drive, 'display_why': why, 'map': name, 'sha256': sha, 'db': [int(db_size), int(db_mtime)], 'boot': boot(), 'started_t': time.time(), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'procs': {}}
+    j = {'drive': drive, 'display_why': why, 'db_sha256': h.hexdigest(), 'rev': yes.get('accepted_revision'), 'map': name, 'sha256': sha, 'db': [int(db_size), int(db_mtime)], 'boot': boot(), 'started_t': time.time(), 'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'procs': {}}
     for n, c in cmds.items():
         # The position first: at low priority anything else on this Pi starved RTAB-Map for up to 7 s and the position was lost (12-25).
         p = subprocess.Popen(['nice', '-n', '10' if n == 'nav2' else '0', *c], stdin=subprocess.DEVNULL, stdout=open(f'{DIR}/{n}.log', 'w'),

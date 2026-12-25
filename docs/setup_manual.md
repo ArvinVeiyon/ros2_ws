@@ -820,6 +820,13 @@ ros2 topic echo /fmu/out/failsafe_flags --once | grep -E "local_velocity_invalid
 Bridge started → `false` within seconds → AutoNav engaged, held, drove, and S1 passed. The 2026-07-22
 floor test recorded the same thing: *"rover-ekf-bridge started → v_xy_valid true → AutoNav arms."*
 
+> 🆕 **2026-12-25 (branch `map-create`; in force once installed on the companion):** the bridge starts at boot but sends **nothing** until
+> the operator confirms in G-Control that Terra stands on the floor (`rover-map nav-floor`), per loaded goal, disarmed, with a
+> valid map position. `nav-status` → `bridge` = `off` / `getting_ready` / `ready_to_arm` / `in_use` + reason. It ends 60 s after a disarm,
+> on a cancel while disarmed, or unused for 10 min. Wheels that swing, slip against the map or stop reporting, or a dead bridge
+> program, disarm the rover (~2 s in the simulator). Look: `ros2 topic echo /rover_ekf_bridge/state`. Rules: `rover_ekf_bridge/gate.hpp`,
+> `rover_nav_manager/bridge.py`; tests: `autonav_mode/test/sitl/bridge_test.py`. Until then the text below holds: start by hand.
+
 ⛔ **Start the bridge on the FLOOR only.** Wheels-up + bridge + closed loop is a self-sustaining
 limit cycle that only a disarm stops. **Stop it again afterwards.**
 
