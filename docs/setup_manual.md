@@ -520,7 +520,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   `test_loc_service.sh`.
   First real power-on (12-25): started by itself, but `valid` only after 633 s, for two reasons. (1) ROZ-NAV2 has no
   battery clock and ran 24 min slow for 252 s, so RTAB-Map refused every wheel pose and the search ended in a false
-  `no_map_match`. ⬜ Fix built, NOT installed: `waiting_for: ["clock"]` until both Pis agree within 1 s, and
+  `no_map_match`. ✅ Fix installed 12-25 10:30 (⬜ prove it with a second power-on): `waiting_for: ["clock"]` until both Pis agree within 1 s, and
   `systemd/roz-nav2-timesyncd.conf` (replaces `/etc/systemd/timesyncd.conf.d/10-companion.conf` there) retries every
   ≤ 32 s. (2) After that the camera, parked 0.46 m from furniture, found no match until the rover was turned ~31°.
 - **Wheel odometry restart (12-25):** a step the rover cannot make, or a gap > 1 s, voids the matches at once
