@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live position that starts by itself (Vinoth 2026-12-25). Runs on ROZ-NAV2 as the user service rover-loc-auto.
 
-Waits for camera + lidar + wheels, finds which ACCEPTED map this place is, keeps the display running and says
+Waits for camera + lidar + wheels and for both Pis to agree on the time, finds which ACCEPTED map this place is, keeps the display running and says
 in one word (`phase`) what is going on. Display only: loc_job.py starts the manager with display_only, which
 can never drive. Contract: ~/pxlabs_docs/codex/outbox/2026-12-25_reply_autostart_contract_and_review.md
 
@@ -26,6 +26,7 @@ REST_S = 120.0           # after a complete search without a match, before the n
 LOST_S = 300.0           # lost this long: maybe carried to another place, search again
 CRASHES, CRASH_WINDOW_S = 3, 600.0
 SENSORS = ('camera', 'lidar', 'wheels')
+CLOCK_S = 1.0            # wheel data is stamped by the companion: further apart than this, nothing can be matched
 WAIT = {'recording_running': 'recording', 'build_running': 'building', 'rtabmap_running': 'map_tool_running',
         'nav_manager_running': 'navigation_running', 'busy': 'busy'}      # refusals that pass by themselves
 MIN_RATIO, MIN_FRAMES = 0.95, 100        # the operator's pass rule, as in rover_map.py reloc_report()
@@ -59,6 +60,13 @@ def candidates(maps=None, export=None):
         except (OSError, KeyError, TypeError):
             continue
     return found
+
+
+def missing_of(seen, off, now):
+    """What the search still waits for. 12-25: ROZ-NAV2 (no battery clock) ran 24 min slow for 252 s after power-on; every
+    wheel pose was refused by RTAB-Map and the search ended in a false 'no map matches'."""
+    m = [k for k in SENSORS if now - seen.get(k, -1e9) > 2.0]
+    return m + ['clock'] if 'wheels' not in m and abs(off) > CLOCK_S else m
 
 
 class Auto:
@@ -232,15 +240,20 @@ def main():
     os.makedirs(J.DIR, exist_ok=True)
     rclpy.init()
     node = rclpy.create_node('rover_loc_auto')
-    seen, subs = {}, []
+    seen, subs, off = {}, [], [0.0]
     topics = (('camera', CameraInfo, '/camera/color/camera_info'), ('lidar', LaserScan, '/scan_lidar'),
               ('wheels', Odometry, '/odom'))
+
+    def heard(k, msg):
+        seen[k] = time.monotonic()
+        if k == 'wheels':
+            off[0] = time.time() - msg.header.stamp.sec - msg.header.stamp.nanosec * 1e-9
 
     def listen(on):                      # not while the position is fine: 140 messages/s in Python for nothing
         if on and not subs:
             seen.clear()
             for k, typ, topic in topics:
-                subs.append(node.create_subscription(typ, topic, lambda _, k=k: seen.__setitem__(k, time.monotonic()),
+                subs.append(node.create_subscription(typ, topic, lambda msg, k=k: heard(k, msg),
                                                      qos_profile_sensor_data))
         elif not on and subs:
             while subs:
@@ -254,7 +267,7 @@ def main():
         if now < nxt:
             continue
         nxt = now + 1.0
-        missing = [k for k in SENSORS if now - seen.get(k, -1e9) > 2.0] if subs and now - since > 3.0 else []
+        missing = missing_of(seen, off[0], now) if subs and now - since > 3.0 else []
         if subs and now - since <= 3.0 and not auto.line:
             continue                                                   # first look: give discovery a moment
         line = auto.tick(now, missing)

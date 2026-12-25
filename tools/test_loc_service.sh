@@ -27,7 +27,9 @@ rclpy.init(); n=rclpy.create_node('fake_sensors')
 p=[n.create_publisher(CameraInfo,'/camera/color/camera_info',q),n.create_publisher(LaserScan,'/scan_lidar',q),n.create_publisher(Odometry,'/odom',10)]
 def go():
     p[0].publish(CameraInfo()); p[1].publish(LaserScan())
-    if os.path.exists(sys.argv[1]+'/wheels'): p[2].publish(Odometry())
+    o=Odometry(); o.header.stamp=n.get_clock().now().to_msg()
+    if os.path.exists(sys.argv[1]+'/clock_apart'): o.header.stamp.sec+=1440
+    if os.path.exists(sys.argv[1]+'/wheels'): p[2].publish(o)
 n.create_timer(0.1,go); rclpy.spin(n)
 P
 python3 $T/sensors.py $T 2>/dev/null & P1=$!; python3 $H/loc_auto.py >$T/auto.log 2>&1 & P2=$!
@@ -35,7 +37,8 @@ trap 'kill $P1 $P2; wait 2>/dev/null; python3 $H/loc_job.py stop >/dev/null; rm 
 F=0
 want() { local o; for i in $(seq $1); do o=$(python3 $H/loc_job.py status); grep -qE "$2" <<<"$o" && { echo "ok   $3 (${i} s)"; return; }; sleep 1; done; echo "FAIL $3: $o"; tail -5 $T/auto.log; F=1; }
 want 12 '"phase":"waiting_sensors","waiting_for":\["wheels"\]' 'names the missing wheels'
-touch $T/wheels;           want 15 '"running":true.*"phase":"searching".*"trying":"A"' 'starts by itself when they come'
+touch $T/clock_apart $T/wheels; want 12 '"phase":"waiting_sensors","waiting_for":\["clock"\]' 'clocks apart: waits, no search'
+rm $T/clock_apart;         want 15 '"running":true.*"phase":"searching".*"trying":"A"' 'starts by itself when they come'
 echo valid > $T/state;     want 6 '"state":"valid".*"phase":"valid".*"auto":true' 'valid'
 echo invalid > $T/state;   want 6 '"phase":"lost"' 'lost'
 echo valid > $T/state;     want 6 '"phase":"valid"' 'valid again'

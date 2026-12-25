@@ -513,11 +513,16 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   map + the manager with `display_only`: no goal, no permit, every Start refused). About one core on ROZ-NAV2; starts by
   itself (next point). Logs and job file: ROZ-NAV2 `~/.cache/rover_loc`. `loc-stop` before AutoNav on a map.
 - **Position that starts by itself (12-25, `tools/loc_auto.py`, user service `rover-loc-auto` on ROZ-NAV2; ✅ installed 12-25 09:35;
-  log: `journalctl --user -u rover-loc-auto`; ⬜ real power-on + power-cut test):** waits for camera + lidar + wheels, tries the operator-accepted
+  log: `journalctl --user -u rover-loc-auto`; ✅ real power-on 12-25 10:07, see below; ⬜ power-cut test):** waits for camera + lidar + wheels, tries the operator-accepted
   maps (last used first, all compared; two fit = asks), restarts after a crash (3 in 10 min = gives up with the reason).
   `loc-stop` = off until the next boot; `loc-start <map>` = only that map. A recording or a build pauses it. `phase` in
   `loc-status` and in `live` → `loc` says which of these it is. Tests: `tools/test_loc_auto.py`, `test_loc_job.sh`,
   `test_loc_service.sh`.
+  First real power-on (12-25): started by itself, but `valid` only after 633 s, for two reasons. (1) ROZ-NAV2 has no
+  battery clock and ran 24 min slow for 252 s, so RTAB-Map refused every wheel pose and the search ended in a false
+  `no_map_match`. ⬜ Fix built, NOT installed: `waiting_for: ["clock"]` until both Pis agree within 1 s, and
+  `systemd/roz-nav2-timesyncd.conf` (replaces `/etc/systemd/timesyncd.conf.d/10-companion.conf` there) retries every
+  ≤ 32 s. (2) After that the camera, parked 0.46 m from furniture, found no match until the rover was turned ~31°.
 - **Wheel odometry restart (12-25):** a step the rover cannot make, or a gap > 1 s, voids the matches at once
   (`odometry_reset`). Before, the pose moved by metres and stayed `valid` until the next match.
 - **No-go zones (12-25, `nogo.py`; the balcony door is GLASS, the lidar can't see it):** `nogo.json` beside the map

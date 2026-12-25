@@ -95,6 +95,15 @@ def test_lost_sensor_during_the_search_is_no_verdict():
     assert w.starts == ['A']
 
 
+def test_clocks_apart_is_waited_for_and_named():
+    ok = {k: 100.0 for k in A.SENSORS}
+    assert A.missing_of(ok, 0.02, 101.0) == [] and A.missing_of(ok, -1440.0, 101.0) == ['clock'] == A.missing_of(ok, 1440.0, 101.0)
+    assert A.missing_of({**ok, 'wheels': 90.0}, 1440.0, 101.0) == ['wheels']      # an old offset proves nothing
+    w = W(); a = A.Auto(w)
+    go(a, w, 200, ['clock']); assert a.line['waiting_for'] == ['clock'] and not w.starts
+    assert go(a, w, 40)[-1] == ('valid', 'A')
+
+
 def test_lost_and_back():
     w = W(); a = A.Auto(w); go(a, w, 40)
     w.state = 'estimated'; assert go(a, w, 2) == [('estimated', 'A')]
