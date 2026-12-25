@@ -77,7 +77,7 @@ Both are FPV-capable and both are proven on port **6-2**. Swap from QGC only.
 ```
 USB camera (MJPEG) → ffmpeg: decode → yuv420p → libx264 → -f rtp → 127.0.0.1:5602
                        │
-                       └─ -progress → stall + throughput watchdog
+                       └─ -progress → stall + throughput + late-video watchdog
 ```
 
 > ⛔ **The ffmpeg command line (`vision_streaming_node.py` ~176–207) is VETOED for changes by the
@@ -106,6 +106,18 @@ frame rate. The check compares ffmpeg's `out_time_us` with the clock; a restart 
 picture). ⛔ A smaller `-thread_queue_size` is NOT the fix: stand-in camera, encoder held to half its CPU for 10 s: 6.6 s late
 with 4096, 5.0 s with 8, because ffmpeg fills every dropped picture with a copy. ⇒ heavy tests on the companion only with
 `nice -n 19`, one at a time.
+
+- **How lateness is computed (`LateGuard`):** time since ffmpeg started minus its encoded video time; the smallest value
+  since the start (camera opening) counts as zero. Checked every 2 s.
+- **Log line:** `Video is X.Xs behind the camera after Ns (encoder short of CPU); restarting to drop the old pictures.`
+  Find it with `journalctl -u vision_streaming | grep behind`.
+- **Backoff:** always the short 2 s retry; `LATE_GRACE_S` limits it to about one restart per 40 s.
+- **Tests:** `src/vision_streaming/test/test_late_guard.py` (3). Stand-in camera through the real node code: healthy = no
+  restart; half the CPU = restarted at 5.4 s late. Not yet seen firing on the real camera.
+- **Measured on the ground (WSL, 11:39):** delay 0-1.3 s, 29.4 pictures/s, 0 of 8736 packets lost; before up to ~18 s.
+  ⬜ Open: a ~1.3 s jump about every 30 s. No encoder dip in 80 s on Terra, so it points to after the encoder; not proven.
+- **Limits:** it repairs, it does not prevent: if the CPU stays short, the video falls behind again (§3.1). It does not see
+  delay in the radio, the relay or G-Control.
 
 The throughput floor exists because the stall check only tested *liveness*: any frame-counter
 increment reset the timer, so a **30× throughput collapse was invisible by construction**.
@@ -138,7 +150,8 @@ service only *after* the work that can `sys.exit(1)`, and are wrapped so `System
 
 ## 3. Faults — two classes that look identical
 
-Both present as "no picture in QGC". Distinguish them before acting.
+Both present as "no picture in QGC". Distinguish them before acting. (A picture that is there but **late** is a third case:
+CPU shortage with a healthy frame rate, handled by the late-video check since 12-25, §2.2.)
 
 ### 3.1 🔴 CPU-starvation latch — CHECK THIS FIRST, needs no hardware work
 
@@ -280,6 +293,7 @@ appends the line as resolution/fps/format already do. **Do not hand-edit the con
 | 07-30 | LG proven unrecoverable in software (§3.2); See3CAM swapped onto the same port and worked immediately. |
 | 07-31 | Soak: **41.8 min clean**, 99.99% delivered at the relay. |
 | 08-01 | **Throughput-floor watchdog** added and verified live — `a5fb348`. |
+| 12-25 | **Late-video watchdog** (`LateGuard`, §2.2) — `ad7585e`, installed 11:34, rebuilt and restarted 11:40. ffmpeg command line unchanged. |
 
 ---
 

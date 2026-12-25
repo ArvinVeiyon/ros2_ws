@@ -132,6 +132,10 @@ class VisionStreamingNode(Node):
         (incident 2026-07-26: GS video cut off, service still "active", zero
         RTP for ~5 min until a manual restart). Frozen counter -> SIGTERM,
         SIGKILL if it is wedged in a v4l2 ioctl, then the normal restart path.
+      - late-video watchdog (LateGuard): ffmpeg's encoded video time is compared
+        with the clock. More than LATE_LIMIT_S behind for LATE_FOR_S -> restart,
+        which drops the queued old pictures (incident 2026-12-25: ~18 s late at
+        a healthy frame rate). Details: docs/vision_streaming.md 2.2.
       - ffmpeg stderr goes to the journal (-loglevel error -nostats keeps it
         quiet in normal operation).
     """
