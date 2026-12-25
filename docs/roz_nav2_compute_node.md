@@ -16,7 +16,7 @@ Conventions as in [`README.md`](README.md): ✅ verified on this vehicle · ⚠�
 ## 1. Purpose
 
 The companion (`Vind-Roz`, `10.10.10.10`) was carrying flight-controller links, radio, odometry,
-the depth camera, both scan converters and Nav2 on one Pi 5. The camera pipeline and Nav2 are the
+the Gemini depth camera, both scan converters and Nav2 on one Pi 5. The Gemini pipeline and Nav2 are the
 two heaviest loads on it (`autonav_reference.md` §6). ROZ-NAV2 takes those two off the companion.
 
 **Where the code lives (2026-12-26):** no separate Nav2 repository. Nav2 itself is the Ubuntu/ROS package (`ros-jazzy-nav2-*`); our settings and launch files
@@ -24,6 +24,9 @@ two heaviest loads on it (`autonav_reference.md` §6). ROZ-NAV2 takes those two 
 G-Control calls (`rover-map`) are in **`codex-work`** (`scripts/rover_map`). ROZ-NAV2 has no internet: push to it from the companion
 (`git push ssh://roz@10.10.10.11/home/roz/ros2_ws map-create:refs/remotes/origin/map-create`), there `git merge --ff-only origin/map-create`.
 ⚠️ `rover_nav_manager` is copied at install, not linked: afterwards `colcon build --packages-select rover_nav_manager`, then restart the position.
+
+> **Two cameras, two names (2026-12-26).** **Gemini** = Orbbec Gemini 336L depth camera, on **ROZ-NAV2**, service `rover-camera`, topics `/camera/...`: obstacles,
+> collision stop, mapping, position on the map. **FPV camera** = the video camera (now the LG Smart Cam; the See3CAM_CU135 also fits), on the companion **Vind-Roz**, service `vision_streaming`: only the live video in G-Control.
 
 **Split of responsibilities:**
 
@@ -40,7 +43,7 @@ G-Control calls (`rover-map`) are in **`codex-work`** (`scripts/rover_map`). ROZ
 | Nav2 `rover-nav2` | ⛔ stopped | ✅ runs, **manual start per run** |
 
 The rule behind the split: **anything that talks to the flight controller stays on the
-companion; anything that consumes the camera moves with the camera.** Only ROS 2 topics cross the
+companion; anything that consumes the Gemini moves with the Gemini.** Only ROS 2 topics cross the
 link, never a serial port.
 
 ```
@@ -120,7 +123,7 @@ whether someone is logged in, which makes it hard to see. ⚠️ The companion s
 start (40 resets observed). The PSU reports `max_current 3000` because it has no USB-PD
 negotiation, so the limit has to be lifted explicitly.
 
-### 5.3 Camera profile
+### 5.3 Gemini profile
 
 The `rover-camera` drop-in `10-point-cloud-decimation.conf` is at the **driving profile**:
 color 640×360 @ 30, `depth_fps:=30`, point-cloud decimation 3, depth registration on. It was held
@@ -143,7 +146,7 @@ state: `~/10-point-cloud-decimation.conf.bak.20261128`.
 
 | ROZ-NAV2 condition | Old PSU (2026-11-28 a.m.) | New PSU | Verdict |
 |---|---|---|---|
-| Camera off | 5.16 V flat | 5.20–5.23 V flat | ✅ |
+| Gemini off | 5.16 V flat | 5.20–5.23 V flat | ✅ |
 | Streaming, depth 15 fps | mean 5.07 · min **4.67** · 38/235 < 4.9 V | mean 5.148 · min 5.054 · **0/347** < 4.9 V | ✅ |
 | Streaming, depth 30 fps | mean 5.03 · min **4.62** · `0x50000` from first stream | mean 5.147 · min 5.037 · **0/346** < 4.9 V | ✅ |
 | `get_throttled` at end | `0x50000` | `0x0` | ✅ |
@@ -164,7 +167,7 @@ start was a stop + cold start and came up clean.
 
 ## 7. Bring-up procedure
 
-Order matters. Stopped or crashed camera ⇒ restart the camera **then** the scan converters,
+Order matters. Stopped or crashed Gemini ⇒ restart it (`rover-camera`) **then** the scan converters,
 or they sit at 0 Hz indefinitely.
 
 1. **Companion first.** Confirm the FC link is live: `/fmu/out/vehicle_status_v1` and
@@ -192,9 +195,9 @@ Stopping a run: stop `rover-nav2` on ROZ-NAV2. Restarting it also clears the cos
 | Hostname / IP survive a reboot | `ROZ-NAV2`, `10.10.10.11` | ✅ |
 | Time synced to companion | timesyncd synchronised to 10.10.10.10 | ✅ |
 | Linger | `Linger=yes` | ✅ |
-| 5 V rail, camera at 30 fps | 0 samples < 4.9 V, `0x0` | ✅ |
-| Camera + scans at rate | depth/points/scan ≈ 30 Hz | ✅ |
-| Cross-host DDS | companion receives ROZ-NAV2 topics | ✅ (camera gyro) |
+| 5 V rail, Gemini at 30 fps | 0 samples < 4.9 V, `0x0` | ✅ |
+| Gemini + scans at rate | depth/points/scan ≈ 30 Hz | ✅ |
+| Cross-host DDS | companion receives ROZ-NAV2 topics | ✅ (Gemini gyro) |
 | Companion `/odom` + `/tf` at ROZ-NAV2 | non-zero rate, no extrapolation errors | ✅ 11-29: `/odom` + `/tf` 100 Hz, 1 publisher |
 | TF latency across the link | `/odom` header age at ROZ-NAV2 | ✅ 11-29: median 1.2 ms, p95 2.1, max 4.3 (clock offset 35 µs, ping 0.24 ms) |
 | Nav2 active, TF available | no `Timed out waiting for transform` | ✅ 11-29 |
@@ -232,6 +235,6 @@ TF/`/odom` latency measurement (§8) · the companion 5 V hold (lifted by the op
 
 | Date | Change |
 |---|---|
-| 2026-11-28 | Node commissioned: clone de-duplicated, network/time, linger, USB current, workspace synced. Camera stack moved from the companion. |
+| 2026-11-28 | Node commissioned: clone de-duplicated, network/time, linger, USB current, workspace synced. Gemini stack moved from the companion. |
 | 2026-11-28 | PSUs swapped on both Pis. ROZ-NAV2 rail verified at 15 and 30 fps (§6). Camera restored to `depth_fps:=30`. `rover-camera`, `rover-scan`, `rover-scan-3d` enabled at boot. `rover-nav2` started (flat config). FC DDS fault and the `Wants=` coupling found (§9). |
 | 2026-11-29 | 14 companion units masked on ROZ-NAV2; `rover-nav2` enabled there. Link latency measured (1.2 ms median). uXRCE agent stays on the companion (FC TELEM3 is wired there). Peer-shutdown unit installed on the companion (§9 item 1). |

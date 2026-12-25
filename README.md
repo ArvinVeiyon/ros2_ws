@@ -58,32 +58,35 @@ ROS 2 workspace for PX4 rover/drone integration, RC control, sensing, and collis
 ## Services (read from both Pis, 2026-12-26)
 Look: `systemctl status <name>`; log: `journalctl -u <name>`. Details per service: [`docs/setup_manual.md`](docs/setup_manual.md) Part C.
 
+> **Two cameras, two names (2026-12-26).** **Gemini** = Orbbec Gemini 336L depth camera, on **ROZ-NAV2**, service `rover-camera`, topics `/camera/...`: obstacles,
+> collision stop, mapping, position on the map. **FPV camera** = the video camera (now the LG Smart Cam; the See3CAM_CU135 also fits), on the companion **Vind-Roz**, service `vision_streaming`: only the live video in G-Control.
+
 **Companion `Vind-Roz` (over the radio from the PC: 10.5.5.87; on the cable to ROZ-NAV2: 10.10.10.10)**
 
 | Service | At boot | What it does |
 |---|---|---|
 | `mavlink.router` | on | MAVLink between the flight controller and G-Control |
 | `microxrce-agent` | on | flight controller topics in ROS 2 (`/fmu/...`) |
-| `rc_control_node` | on | functions on the RC channels |
+| `rc_control_node` | on | functions on the RC channels (e.g. FPV camera switch) |
 | `rover-odometry` | on | wheel speed → `/odom` |
 | `rover-autonav-mode` | on | the AutoNav mode, collision stop, disarm guard |
 | `rover-ekf-bridge` | on, silent | wheel speed → flight controller, only after "Terra is on the floor" in G-Control |
-| `vision_streaming` | on | video to G-Control |
+| `vision_streaming` | on | live video of the FPV camera (LG Smart Cam) to G-Control |
 | `wifibroadcast` / `wifibroadcast@drone` | on | WFB radio link |
 | `pxlabs-wfb-wifi-guard` | on | sets the radio cards' roles at boot, WFB first |
 | `nav2-peer-power` | on | switches ROZ-NAV2 off when the companion is switched off (not on a reboot) |
 | `ext5v-logger` | on | logs the 5 V supply |
 | `system_files_sync.timer` | on | daily backup of the system files |
-| `rover-autonav-watchdog`, `rover-camera`, `rover-scan`, `rover-scan-3d`, `rover-nav2`, `tfmini` | off | not used here (camera and scans run on ROZ-NAV2; `tfmini` is for the drone) |
+| `rover-autonav-watchdog`, `rover-camera`, `rover-scan`, `rover-scan-3d`, `rover-nav2`, `tfmini` | off | not used here (Gemini and scans run on ROZ-NAV2; `tfmini` is for the drone) |
 
 **`ROZ-NAV2` (10.10.10.11, only on the cable: first log in to the companion, then `ssh roz@10.10.10.11`)**
 
 | Service | At boot | What it does |
 |---|---|---|
-| `rover-camera` | on | Gemini 336L camera |
+| `rover-camera` | on | Gemini 336L depth camera (obstacles, collision stop, mapping, position); not the video |
 | `rover-lidar` | on | D500 lidar → `/scan_lidar` |
-| `rover-scan` | on | depth image → `/scan`, used by the collision stop |
-| `rover-scan-3d` | on | height-aware `/scan_3d` |
+| `rover-scan` | on | Gemini depth image → `/scan`, used by the collision stop |
+| `rover-scan-3d` | on | height-aware `/scan_3d` from the Gemini |
 | `rover-loc-auto` (user service) | on | finds the position on the saved map by itself; starts RTAB-Map, the manager and Nav2 |
 | `rover-map-job` (user service) | on, ends by itself | continues making a map after a power cut |
 | `ext5v-logger` | on | logs the 5 V supply of this Pi |
@@ -94,7 +97,7 @@ User services: `systemctl --user status rover-loc-auto`, `journalctl --user -u r
 
 ## Important Config Files
 - RC mapping: `src/rc_control/config/rc_mapping.yaml`
-- Camera switch params: `src/rc_control/camera_sw_params.yaml`
+- FPV camera switch params (video, not the Gemini): `src/rc_control/camera_sw_params.yaml`
 - Collision tuning: `src/rov_collision_stop/config/tune-20250910-104016.yaml`
 - Indoor collision reference: `src/rov_collision_stop/config/indoor_ref.yaml`
 

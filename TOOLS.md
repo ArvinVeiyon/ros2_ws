@@ -18,7 +18,7 @@ there, never in a copy.
 | 🔴 **MOTION** | Publishes `/cmd_vel` into AutoNav — **the rover drives** once armed | Clear floor/corridor, operator present, **hand on the kill switch (RC ch12, not ch8)**, `rover-ekf-bridge` running, `nav2` not commanding at the same time. The operator arms by RC; the scripts never arm unless stated |
 
 Host column: **VR** = Vind-Roz companion (FC links, odometry, AutoNav mode) · **NAV2** = ROZ-NAV2
-(camera, scans, Nav2) · **any** = any machine on the DDS domain.
+(Gemini, scans, Nav2) · **any** = any machine on the DDS domain.
 
 ## 1. Pre-run checks and system health
 
@@ -49,7 +49,7 @@ criteria: `docs/autonav_reference.md` §12, `docs/autonomy_plan.md`.
 |---|---|
 | `l2_test.py` | L2: AutoNav mode I/O, forward/turn/stop sequence. `--live` for tuning sessions |
 | `s1_kill_test.py` | S1: kill switch (ch12) while armed in AutoNav. 0.15 m/s, 12 s bound. ⚠️ PX4 kill ≠ disarm |
-| `s2_sensor_loss_test.py` | S2: kills `/scan` while driving — forward blocked within 0.5 s? Stops the scan service (on the scan host), so restart camera → scan after |
+| `s2_sensor_loss_test.py` | S2: kills `/scan` while driving — forward blocked within 0.5 s? Stops the scan service (on the scan host), so restart the Gemini (`rover-camera`) → scan after |
 | `s2_stands_test.py` | S2 stands phase: does the reflex *act* on a real setpoint (wheels up) |
 | `collision_standoff_test.py` | Drives at a wall until the reflex fires: stops ≥ 300 mm short? 0.08 m/s |
 | `speed_command_test.py` | Commanded vs achieved speed. 0.05 m/s, 20 s |
@@ -70,7 +70,7 @@ criteria: `docs/autonav_reference.md` §12, `docs/autonomy_plan.md`.
 | Tool | Host | What it does |
 |---|---|---|
 | `wall_probe.py` | any | RANSAC line fit of `/scan` to a flat wall — absolute geometric reference. 40 scans, ±20° |
-| `cam_mount_probe.py` | any | Camera pitch/roll from gravity (`/camera/accel/sample`), 60 s. ⛔ the mount is closed (G0, 09-11) |
+| `cam_mount_probe.py` | any | Gemini pitch/roll from gravity (`/camera/accel/sample`), 60 s. ⛔ the mount is closed (G0, 09-11) |
 | `depth_align_watch.py` | **NAV2** | Catches unaligned depth frames (`align_mode:=SW`) that break RTAB-Map localization. `--minutes 30` |
 
 ## 6. Maps (🟢 READ, offline)
