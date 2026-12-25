@@ -639,6 +639,13 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   companion code can help here. G-Control Stop goes through the companion too: only RC → Manual (sticks in the middle) or kill ch12 stop it.
   ⛔ **A firmware fix was declined by the operator 12-25 (FC firmware stays as it is), so this risk stays open:** AutoNav only with a person holding the
   transmitter, kill ch12 ready. ROZ-NAV2 hanging is covered: `autonav_mode` goes to zero within 0.3 s.
+- ⬜ **Candidate without a firmware change: PX4 disarms by itself when the companion goes silent** (operator prefers disarm, 12-25; read in
+  `a52c38b07d`, not built, not tried). AutoNav registers with `replaceInternalMode(OFFBOARD)`, so PX4's intended mode is Offboard
+  (`ModeManagement.cpp:462-471`) and its signal check applies (`mode_requirements.cpp:158`, `offboardCheck.cpp`); the companion sends
+  `/fmu/in/offboard_control_mode` as heartbeat. Silent for `COM_OF_LOSS_T` (1 s) with `COM_OBL_RC_ACT` = 7 → forced disarm (`failsafe.cpp:661-670`,
+  `Commander.cpp:2376`) → `stopVehicle()`. The heartbeat must come from the control loop itself, not from a separate timer. `COM_OBL_RC_ACT` was 0
+  in the 09-14 backup; writing it needs the operator's yes. ⚠️ On a drone it would disarm in the air. Position lost: zero at once, disarm command
+  after ~3 s (works in Land too). Not covered: G-Control or RC lost in Manual. After a disarm the rover rolls out, there is no brake.
 - **Both default OFF.** The map-frame stack must run with them ON: `autonav_mode/config/map_nav.yaml`, not loaded
   by the `rover-autonav-mode` service yet. Deploying it is the operator's go.
 - ⛔ Never `colcon build` `autonav_mode` in `~/ros2_ws` to try something: the live service runs that very file.
