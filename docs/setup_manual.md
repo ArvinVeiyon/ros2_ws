@@ -625,6 +625,13 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - **Position wait** (`position_wait.enabled`, `position_wait.hpp`): zero output above `eph` 3.5 m, or
   when the position is stale or invalid. Release only after ≤ 3.0 m for 3 s. PX4 drops to Land at 5 m
   and the rover holds its last throttle (autonav_reference §10), so that throttle must already be zero.
+- 🔴 **PX4 Hold is NOT a stop indoors (12-25, read in `a52c38b07d` + live flags, not tried armed):** for a rover Hold needs a valid local AND global
+  position (`mode_requirements.cpp:119-120`). Live indoors: both invalid. Armed, the switch to Hold is then REFUSED
+  (`UserModeIntention.cpp:64`) and the rover stays in AutoNav. Indoors stop with G-Control Stop, RC → Manual (sticks in the middle) or the kill ch12.
+  So "Hold when the position is lost" (operator's idea, 12-25) has to be our own wait, ⬜ to build: (1) zero speed at once, already live
+  (position wait, 0.55 s disarmed); (2) not back after N seconds (proposal 3), or PX4 fell to Land / Descend by itself: companion switches to Manual
+  while the sticks are in the middle, which needs no position and gives throttle 0; (3) the root fix, firmware, operator's go: rover_differential
+  stops the motors in Land / Descend / Termination instead of keeping the last throttle.
 - **Both default OFF.** The map-frame stack must run with them ON: `autonav_mode/config/map_nav.yaml`, not loaded
   by the `rover-autonav-mode` service yet. Deploying it is the operator's go.
 - ⛔ Never `colcon build` `autonav_mode` in `~/ros2_ws` to try something: the live service runs that very file.
@@ -635,7 +642,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 2. Operator go: the manager, map-frame Nav2 (`nav2_map_nav.launch.py`), and the permit ON.
 3. The **AutoNav stop test** (G-Control manual PXL-GC-UM-001 §2.5; formerly "throttle-drop test"),
    wheels off the ground:
-   - a) RC → Manual · b) RC → Hold · c) manager frozen (`kill -STOP`, needs the permit) · d) disarm ·
+   - a) RC → Manual · b) RC → Hold (outdoors with GPS only, see the Hold line above) · c) manager frozen (`kill -STOP`, needs the permit) · d) disarm ·
      e) `nav-stop` · f) Nav2 frozen (`controller_server`, stop ≤ 0.5 s through the `/cmd_vel` watchdog).
    - Run `python3 tools/autonav_stop_test.py` on the companion throughout. It is read-only and
      timestamps the trigger, PX4 `rover_throttle_setpoint` → 0 and all-wheels-stopped, and flags HELD
