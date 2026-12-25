@@ -142,6 +142,7 @@ def main(folder, zones, *scen):
     d, name = pathlib.Path(folder).expanduser(), pathlib.Path(folder).name
     T = pathlib.Path(tempfile.mkdtemp(prefix='drive_sim_'))
     os.environ['NAV_SPOOL'], os.environ['ROS_LOG_DIR'] = str(T / 'spool'), str(T / 'log')
+    os.environ['ROVER_NAV2_CONFIG'] = str(SRC / 'rover_nav2/config')
     os.environ['PYTHONPATH'] = f'{SRC}/rover_nav_manager:' + os.environ.get('PYTHONPATH', '')
     m = yaml.safe_load(open(d / f'{name}.yaml'))
     for e in ('png', 'yaml'):

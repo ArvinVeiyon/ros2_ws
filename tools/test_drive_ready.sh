@@ -12,6 +12,7 @@ cp $REAL/map_export/$MAP/$MAP.{png,yaml} $T/map_export/$MAP/; ln -s $W/src/rover
 printf '#!/bin/bash\nexec 9>&-; exec python3 -c "from rover_nav_manager.node import main; main()" "$@"\n' > $T/ws/install/rover_nav_manager/lib/rover_nav_manager/nav_manager
 printf '#!/bin/bash\nexec 9>&-; exec python3 %s %s\n' $W/src/rover_nav_manager/test/offline/fake_px4.py $T/px4 > $T/rtab
 chmod +x $T/rtab $T/ws/install/rover_nav_manager/lib/rover_nav_manager/nav_manager
+export ROVER_NAV2_CONFIG=$W/src/rover_nav2/config
 export NAV2_CMD="ros2 launch $W/src/rover_nav2/launch/nav2_map_nav.launch.py"
 export HOME=$T LOC_DIR=$T/loc LOC_WS=$T/ws NAV_SPOOL=$T/spool LOC_RTABMAP=$T/rtab LOC_DRIVE=$T/drive ROS_LOG_DIR=$T/roslog
 echo "4 1" > $T/px4

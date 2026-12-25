@@ -518,7 +518,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   `loc_auto` starts it again) and the manager no longer runs with `display_only`. Not accepted, changed since, or no switch → display as before
   (`display_why` in `job.json`). It never moves by itself: Start in G-Control, armed, in AutoNav. Nav2 log: `~/.cache/rover_loc/nav2.log`.
   Tests: `tools/test_drive_ready.sh` (whole chain) and `src/rover_nav_manager/test/offline/drive_sim.py` (simulated rover drives on the real map, with
-  boxes). Found there: `default_server_timeout` 20 ms aborted drives on a busy Pi → 1000 ms in `nav2_map_overlay.yaml`.
+  boxes). Found there: `default_server_timeout` 20 ms aborted drives on a busy Pi → 1000 ms in `nav2_map_overlay.yaml` (⬜ effect not tested yet). ⬜ Route planner for a vehicle that cannot pivot (Smac Hybrid + pure pursuit): in work, finds no route yet.
 - **Position that starts by itself (12-25, `tools/loc_auto.py`, user service `rover-loc-auto` on ROZ-NAV2; ✅ installed 12-25 09:35;
   log: `journalctl --user -u rover-loc-auto`; ✅ real power-on 12-25 10:07, see below; ⬜ power-cut test):** waits for camera + lidar + wheels, tries the operator-accepted
   maps (last used first, all compared; two fit = asks), restarts after a crash (3 in 10 min = gives up with the reason).

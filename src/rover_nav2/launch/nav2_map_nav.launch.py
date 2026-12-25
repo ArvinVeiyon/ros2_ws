@@ -21,8 +21,9 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     pkg = get_package_share_directory('rover_nav2')
-    flat = os.path.join(pkg, 'config', 'nav2_forward_flat.yaml')
-    overlay = os.path.join(pkg, 'config', 'nav2_map_overlay.yaml')
+    config = os.environ.get('ROVER_NAV2_CONFIG', os.path.join(pkg, 'config'))      # tests: the files beside them, not the installed ones
+    flat = os.path.join(config, 'nav2_forward_flat.yaml')
+    overlay = os.path.join(config, 'nav2_map_overlay.yaml')
 
     use_sim_time = LaunchConfiguration('use_sim_time')
     autostart = LaunchConfiguration('autostart')
