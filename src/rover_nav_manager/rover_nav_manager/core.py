@@ -146,6 +146,7 @@ class NavCore:
         self.plan = None
         self.last = Inputs()
         self.stop_seq = random.randint(1_000_000, 999_999_999)
+        self.ids = set()                            # every plan_id since this start
 
     def _bump(self):
         self.stop_seq += 1
@@ -203,8 +204,11 @@ class NavCore:
             plan_id = f'auto-{uuid.uuid4().hex[:10]}'    # always a string, never repeats across restarts
         elif not (isinstance(plan_id, str) and 1 <= len(plan_id) <= 64 and plan_id.isprintable()):
             return {'ok': False, 'error': 'rejected', 'reason': 'plan_id must be a printable string of 1-64 chars'}
+        if plan_id in self.ids:                     # a Start still on its way would fit the new plan too
+            return {'ok': False, 'error': 'rejected', 'reason': 'plan_id_used'}
         if self._active() and not (kind == 'goto' and self.job.kind == 'goto'):
             return {'ok': False, 'error': 'rejected', 'reason': f'a {self.job.kind} is active -- nav-cancel first'}
+        self.ids.add(plan_id)
         self.plan = Plan(kind=kind, steps=steps, name=name, plan_id=plan_id, loaded=now, rev=rev)
         if not self._active():
             self.state, self.reason, self.job = 'loaded', None, None

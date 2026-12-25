@@ -8,7 +8,7 @@ start-up per poll):
                       overtaken by an older goto); older than CMD_MAX_AGE_S => dropped, not executed
   reply/<id>.json     the answer, written atomically; abandoned replies are deleted after REPLY_MAX_AGE_S
   status.json         core.status() + stamp, rewritten at 2 Hz and after every command
-  keepalive           touched ONLY by nav-watch, for a beat that proves G-Control hears us; a CHANGE of its mtime renews the lease
+  keepalive           written ONLY by nav-watch: CLOCK_MONOTONIC of our newest answer that G-Control has proved to have. The lease counts from THAT
                       (measured on this node's monotonic clock, so a wall-clock step cannot fake it)
 
 Nav2: navigate_to_pose (one goal per step) and compute_path_to_pose (plan-preview), map frame
@@ -40,6 +40,7 @@ import os
 import time
 import traceback
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 
 import rclpy
@@ -130,9 +131,8 @@ class NavManager(Node):
             (self.spool / d).mkdir(parents=True, exist_ok=True)
         for f in (self.spool / 'cmd').iterdir():    # nothing queued before a restart may execute
             f.unlink(missing_ok=True)
-        (self.spool / 'keepalive').touch()
-        self.ka_mtime = (self.spool / 'keepalive').stat().st_mtime
-        self.ka_seen = -math.inf                    # monotonic time of the last poll actually observed
+        (self.spool / 'keepalive').unlink(missing_ok=True)       # a proof from before this start counts for nothing
+        self.ka_seen = -math.inf                    # when G-Control was last proved to hear us
 
         self.vs, self.vs_t, self.exit_latched = None, -math.inf, False
         self.eph, self.eph_t = None, -math.inf
@@ -158,6 +158,7 @@ class NavManager(Node):
         acc = self.declare_parameter('accepted_file', '').value or f'~/rover_data/maps/{self.core.map_name}.reloc.json'
         self.accepted_file, self.accepted, self.accepted_key = Path(os.path.expanduser(acc)), None, None
         # sha256 of the file RTAB-Map was started with, from whoever started it. Unknown = no driving.
+        self.db_owner = None
         self.db_sha = self.declare_parameter('map_db_sha256', '').value or None
         self.nogo_sha, self.yaml_sha = None, (None, None)
         self.map_image, self.image_id = Path(os.path.expanduser(str(f))), (None, None)
@@ -300,6 +301,11 @@ class NavManager(Node):
             self.poses.clear()
             self.forget_setup('rtabmap')             # it may have loaded another map
         self.info_gids = gids
+        # map_db_sha256 was said of ONE RTAB-Map: another one may have been started on another file of the same name.
+        for g in gids:
+            self.db_owner = self.db_owner or g
+            if g != self.db_owner:
+                self.db_sha = None
         # autonav_mode subscribes to the permit only when it enforces it. Another subscription = restarted.
         gids = sorted(bytes(s.endpoint_gid) for s in self.get_subscriptions_info_by_topic(PERMIT_TOPIC)
                       if s.node_name == 'autonav_mode')
@@ -531,10 +537,10 @@ class NavManager(Node):
         except Exception:
             pass
         try:
-            m = (self.spool / 'keepalive').stat().st_mtime
-            if m != self.ka_mtime:
-                self.ka_mtime, self.ka_seen = m, now
-        except OSError:
+            m = float((self.spool / 'keepalive').read_text()[:40])
+            if self.ka_seen < m <= now:              # never from the future (another boot), never backwards
+                self.ka_seen = m
+        except (OSError, ValueError):
             pass
         self.watch_odom()
         vs = self.vs
@@ -625,6 +631,12 @@ class NavManager(Node):
                                  'status': self.core.status(now)})
                 self.write_status()
                 return
+            # The files as they are at this moment, not as of the last look up to 1 s ago (Codex 12-25).
+            self.check_nogo()
+            self.check_accepted()
+            self.check_image()
+            inp = replace(inp, setup_problem=self.setup_problem() or self.nogo_problem(inp.pose) or self.revision_problem(),
+                          rev=revision.ident(self.accepted))
             r, actions = self.core.start(now, inp, plan_id=pid, stop_seq=seq)
             self.run(actions)
             self.reply(rid, {**r, 'status': self.core.status(now)})

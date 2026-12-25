@@ -589,12 +589,14 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
     the current values.
   - 🔄 **BUILT 12-25, ⬜ not installed (Codex F2): all four are REQUIRED**, for a first Start, a continue and a re-target: one missing,
     or stdin empty or late → `guard_missing` with `needs`, nothing moves. A plan belongs to the accepted map version it was loaded on:
-    another version since → `map_changed`, load it again.
+    another version since → `map_changed`, load it again. A `plan_id` is used once (`plan_id_used`).
 - **Only what was accepted is driven on (BUILT 12-25, ⬜ not installed; Codex F3; `rover_nav_manager/revision.py`):** `map-accept` stores ONE record,
   `accepted_revision` in `<map>.reloc.json`: sha256 of the map file, picture, yaml (scale, origin) and zones, taken under the
   same lock as `zones-put`. The nav manager compares it with what is loaded, before Start and every second while driving:
   `map_not_accepted`, `map_changed_since_accept`, `zones_changed_since_accept`, `map_not_verified`. ⚠️ Whoever starts the manager for driving
-  must pass `map_db_sha256` = the sha256 of the file RTAB-Map was given (`loc_job.py` does). Showing the position needs no record: maps accepted
+  must pass `map_db_sha256` = the sha256 of the file RTAB-Map was given (`loc_job.py` does). Start looks at the files again at that
+  moment. Another RTAB-Map than the first one seen → `map_not_verified` until the manager restarts. `map-accept` takes `zones_id` (from `zones-get` /
+  `zones-put`) and refuses zones the operator has not seen (`zones_changed`); ⬜ make it required when G-Control sends it. Showing the position needs no record: maps accepted
   before this keep their live position, but need a new Accept before AutoNav. A map file swapped behind the same size and date is no longer loaded.
   - **`loc` and `position` agree (✅ installed 12-25; Codex review 2):** in `rover-map live` the newer position decides the
     phase on the same map image; without a position, or on another image, `loc` is never `valid`. The first 2-3 s of a stream say `lost`,
@@ -603,9 +605,11 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 - **Keep-alive:** one `nav-watch` session, one line per heartbeat (a `nav-status` poll ≤ 1 s too, until the version below is installed). 5 s
   without one ⇒ `holding link_lost`. Beat `<hb>:<ack>` (✅ 12-25 12:30): renews only if `ack` is an answer of this
   connection that left less than 3 s ago, so a beat held up on the link cannot keep the rover driving. 🔄 **BUILT 12-25, ⬜ not
-  installed (Codex F1; G-Control has changed over):** `nav-status`, beats without a colon and a beat number used twice renew nothing; Start no longer
-  renews it either: without a proven link in the last 5 s it is refused (`no_link`). Worst case, link dead → hold: 3 + 5 = 8 s
-  (2.4 m at 0.30 m/s); the collision reflex and the RC work all that time.
+  installed (Codex F1; G-Control has changed over):** `nav-status`, beats without a colon and beat numbers that do not count up renew nothing; Start no longer
+  renews it either: without a proven link in the last 5 s it is refused (`no_link`). The lease counts from when
+  the proved answer LEFT the rover (`keepalive` holds that CLOCK_MONOTONIC time), so link dead → hold is 5 s at most (1.5 m at
+  0.30 m/s), also after a frozen manager wakes up; the collision reflex and the RC work all that time. ⚠️ Known: two G-Controls at
+  once share one lease, and a client that acknowledges answers it never got would be believed.
 - **Speed cap:** 0.30 m/s, through Nav2's speed limit.
 
 **Guaranteed stops live in `autonav_mode` (C6), downstream of Nav2, not here:**

@@ -24,7 +24,7 @@ setsid python3 $D/fake_px4.py $W/px4 >$W/px4.log 2>&1 & pids+=($!)
 setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$W/map/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
 setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 -p nogo_file:=$W/map/nogo.json -p accepted_file:=$W/map/reloc.json -p map_db_sha256:=$(printf 'd%.0s' $(seq 64)) >$W/mgr.log 2>&1 & pids+=($!)
 for i in $(seq 90); do grep -q "Managed nodes are active" $W/nav2.log && break; sleep 1; done; sleep 4
-setsid bash -c "while sleep 1; do touch $NAV_SPOOL/keepalive; done" & pids+=($!)      # G-Control's proven link
+setsid bash -c "while sleep 1; do cut -d' ' -f1 /proc/uptime > $NAV_SPOOL/keepalive; done" & pids+=($!)      # G-Control's proven link
 # t <what> <regex the output must match> cmd...
 F=0; t() { local w=$2 o; echo "== $1"; shift 2; o=$("$@" 2>&1); echo "   ${o:0:170}"
            grep -qE "$w" <<<"$o" || { echo "   ^^ FAIL: expected $w"; F=$((F + 1)); }; }

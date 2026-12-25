@@ -580,13 +580,14 @@ def accept(name):
     if not j:
         refuse('unknown_map')
     try:
-        sha = json.loads(sys.stdin.read(4096)).get('sha256')
+        q = json.loads(sys.stdin.read(4096))
+        sha, seen = q.get('sha256'), q.get('zones_id')     # zones_id: from zones-get / zones-put (Codex 12-25)
     except (ValueError, AttributeError):
         J.say(2, ok=False, error='map-accept needs {"sha256"} on stdin')
     st = stage(name, j)[0]
-    if st == 'accepted' and sha == j['sha256']:
+    if st == 'accepted' and sha == j['sha256'] and seen is None:
         J.say(0, **status(name))
-    if st != 'ready':
+    if st not in ('ready', 'accepted'):
         refuse('not_ready', stage=st)
     if sha != j['sha256']:
         refuse('sha_mismatch', sha256=j['sha256'])
@@ -602,6 +603,8 @@ def accept(name):
             refuse('map_changed')
         if rev['image_sha256'] != sha:
             refuse('sha_mismatch', sha256=rev['image_sha256'])
+        if seen is not None and seen != rev['zones_sha256']:
+            refuse('zones_changed', zones_id=rev['zones_sha256'])   # not the zones the operator looked at
         if not all(rev.values()) or not zones_ok(name, sha):
             refuse('not_ready', stage=stage(name, j)[0])
         r = J.read(f)

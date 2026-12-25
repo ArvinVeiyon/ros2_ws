@@ -108,9 +108,15 @@ class FakeNav2:
         return NavigateToPose.Result()
 
 
+def beat(spool, ago=0.0):
+    """What nav-watch writes: G-Control has proved to have the answer that left `ago` s ago."""
+    with open(spool + '/ka', 'w') as f:
+        f.write(str(time.monotonic() - ago))
+    os.replace(spool + '/ka', spool + '/keepalive')
+
+
 def status():
-    open(SPOOL + '/keepalive', 'a').close()
-    os.utime(SPOOL + '/keepalive')
+    beat(SPOOL)
     return json.load(open(SPOOL + '/status.json'))
 
 
@@ -331,7 +337,7 @@ def main():
             n = len(permits)
             rep = []
             p = ds['position']
-            os.utime(sp + '/keepalive')
+            beat(sp)
             for i, c in enumerate(({**load, 'plan_id': 'p'}, dict(cmd='start', plan_id='p', stop_seq=ds['stop_seq'], epoch=p['epoch'],
                                                                   sha256=p['reference_id']))):
                 json.dump(c, open(f'{sp}/.c{i}', 'w'))
@@ -455,16 +461,6 @@ def main():
             r.pose_on = False
             stops('/localization_pose silent', 3.2, 'rtabmap_silent')
             check('drives', drive())
-            old = (r.rt, r.pi, r.pp)
-            r.new_rtabmap('house_map_v4')                # a second localiser; ids and stamps carry straight on
-            ex.add_node(r.rt)
-            stops('second RTAB-Map appears (ids continue)', 1.5)
-            check('  two localisers: never localised', not wait(lambda s: s['localised'], 4) and
-                  status()['loc_reason'] == 'two_localisers')
-            old[0].destroy_publisher(old[1])
-            old[0].destroy_publisher(old[2])
-            time.sleep(0.8)
-            check('drives with the new one', drive(), str(status()))
             r.ref = 0
             stops('RTAB-Map restarts (ref_id back), first frame matches', 1.2)
             check('drives', drive())
@@ -481,6 +477,19 @@ def main():
             r.autonav.destroy_node()
             r.new_autonav()
             ex.add_node(r.autonav)
+
+            check('drives', drive())
+            old = (r.rt, r.pi, r.pp)
+            r.new_rtabmap('house_map_v4')                # a second localiser; ids and stamps carry straight on
+            ex.add_node(r.rt)
+            stops('second RTAB-Map appears (ids continue)', 1.5)
+            check('  two localisers: never localised', not wait(lambda s: s['localised'], 4) and
+                  status()['loc_reason'] == 'two_localisers')
+            old[0].destroy_publisher(old[1])
+            old[0].destroy_publisher(old[2])
+            time.sleep(0.8)
+            check('another RTAB-Map than the one verified: refused', wait(lambda s: s['localised'], 12) and
+                  wait(lambda s: s['setup_problem'] == 'map_not_verified', 4) and not drive(), str(status()['setup_problem']))
 
         if PART in ('2', ''):
             print('D. Nav2 goals')
@@ -501,6 +510,11 @@ def main():
             a = cmd(bare=True, cmd='start', plan_id=s['plan']['plan_id'], stop_seq=s['stop_seq'], epoch=p['position']['epoch'],
                     sha256=sha)
             check('Start with all four but no proven link: refused', a.get('reason') == 'no_link', str(a)[:200])
+            beat(SPOOL, ago=6.0)                         # noticed now, but proved long ago: a frozen manager wakes up
+            time.sleep(0.3)
+            check('an old proof, seen only now: refused', cmd(bare=True, cmd='start', plan_id=s['plan']['plan_id'], stop_seq=s['stop_seq'],
+                                                              epoch=p['position']['epoch'], sha256=sha).get('reason') == 'no_link')
+            check('the same plan_id for another goal: refused', cmd(**{**load, 'plan_id': s['plan']['plan_id']}).get('reason') == 'plan_id_used')
             check('  malformed: refused', cmd(cmd='start', epoch='x').get('error') == 'rejected')
             r.pose_corr = [3.0, 0.0]                     # the position jumps after the operator looked
             wait(lambda s: s['position']['epoch'] != e, 6)

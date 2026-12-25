@@ -126,6 +126,17 @@ def test_accept_and_edit_afterwards(h):
     assert h.run('map_job', 'accept', 'zz', stdin='{}')['reason'] == 'unknown_map'
 
 
+def test_accept_only_the_zones_that_were_seen(h):
+    open(h.maps + '/m.db', 'w').write('x')
+    json.dump({'db_size': 1, 'db_mtime': int(os.stat(h.maps + '/m.db').st_mtime)}, open(h.d + '/meta.json', 'w'))
+    acc = lambda z: h.run('map_job', 'accept', 'm', stdin=json.dumps({'sha256': h.sha, 'zones_id': z}))      # noqa: E731
+    seen = h.put(('A', SQ), ('B', [[-1, 1], [0, 1], [0, 1.5]]))['zones_id']
+    assert seen == h.get()['zones_id'] and h.put(('A', SQ), ('B', [[-1, 1], [0, 1], [0, 1.5]]))['zones_id'] == seen
+    now = h.put(('A', SQ))['zones_id']                          # somebody takes zone B away meanwhile
+    r = acc(seen); assert (r['reason'], r['zones_id']) == ('zones_changed', now) and h.stage() == 'ready'
+    assert acc(now)['stage'] == 'accepted' and acc(now)['stage'] == 'accepted' and acc(seen)['reason'] == 'zones_changed'
+
+
 def test_accept_waits_for_a_running_zone_edit(h):
     h.put(('A', SQ))
     open(h.maps + '/m.db', 'w').write('x')

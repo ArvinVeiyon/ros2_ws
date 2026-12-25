@@ -88,6 +88,14 @@ def check(doc):
     return out
 
 
+def file_id(name):
+    """Names exactly this version of the zones: map-accept takes it back, so nobody accepts zones they have not seen."""
+    try:
+        return hashlib.sha256(open(f'{J.EXPORT}/{name}/nogo.json', 'rb').read()).hexdigest()
+    except OSError:
+        return None
+
+
 def get(name):
     sha = image_sha(name)
     if sha is None:
@@ -99,7 +107,7 @@ def get(name):
     # saved = the operator has answered for THIS image; other_image = these zones belong to an older picture
     here = d.get('map_sha256') == sha
     J.say(0, ok=True, map=name, sha256=sha, saved=here, other_image=bool(d) and not here,
-          zones_sha256=d.get('map_sha256'), zones=d.get('zones', []),
+          zones_id=file_id(name), zones_sha256=d.get('map_sha256'), zones=d.get('zones', []),
           no_glass=bool(d.get('no_glass')), updated_utc=d.get('updated_utc'))
 
 
@@ -148,7 +156,8 @@ def put(name):
             new['updated_utc'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             J.write(d + '/nogo.json', new)
             os.sync()
-    J.say(0, ok=True, map=name, sha256=sha, count=len(zones), changed=not same, blocked_cells=mask.histogram()[0],
+        zid = file_id(name)
+    J.say(0, ok=True, map=name, sha256=sha, zones_id=zid, count=len(zones), changed=not same, blocked_cells=mask.histogram()[0],
           updated_utc=(old if same else new).get('updated_utc'))
 
 

@@ -554,3 +554,12 @@ def test_revision():
         assert revision.problem({**a, k: None}, **{**a, k: None}) == 'map_not_accepted' and revision.ident({**a, k: ''}) is None
     assert revision.problem(None, **a) == revision.problem({}, **a) == revision.problem([], **a) == 'map_not_accepted'
     assert revision.problem(a) == 'map_not_verified' and revision.ident(None) is None and revision.sha('/nowhere') is None
+
+
+def test_a_plan_id_is_used_once():
+    c = NavCore()
+    assert c.load('goto', G, 0.0, plan_id='p')['ok']
+    r = c.load('goto', [{'x': 9, 'y': 9}], 1.0, plan_id='p')
+    assert r['reason'] == 'plan_id_used' and c.plan.steps[0]['x'] == 1.0
+    c.cancel()
+    assert c.load('goto', G, 2.0, plan_id='p')['reason'] == 'plan_id_used' and c.load('goto', G, 2.0)['ok']
