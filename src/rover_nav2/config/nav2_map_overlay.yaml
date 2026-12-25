@@ -45,6 +45,9 @@ global_costmap:
       # overwrites them). 2 = maximum without overwriting unknown.
       obstacle_layer:
         combination_method: 2
+      # Must reach past the corners of the padded outline (0.584 m), or the planner cannot check collisions properly (it says so in its log).
+      inflation_layer:
+        inflation_radius: 0.65
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
