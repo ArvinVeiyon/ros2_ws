@@ -529,7 +529,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   retries a failed one without driving again. Continues alone after a power cut (`systemd/rover-map-job.service`).
   Job file `~/rover_data/maps/<map>.job.json`, log `<map>.job.log`. Existing maps are never overwritten.
   On `Indoor_House_nocrop` the cleaning finds 14 cells, 13 of them in the upper doorway.
-- **Last place remembered (12-25, `loc_auto.py`; ⬜ offline tested, NOT installed):** after a pause (map build, recording), a
+- **Last place remembered (12-25, `loc_auto.py`; ✅ installed 11:18, back by itself ~11 s after a build-type pause; ⬜ after a power-off):** after a pause (map build, recording), a
   crash or a restart within the same power-on, RTAB-Map starts at the last confirmed place moved on by the wheels. Reason:
   with a close or blocked camera view it finds no first match, and the lidar only gets its turn after one. Replayed with
   a useless picture (`reloc_Indoor_House_2`): no hint 0/20 frames matched; right hint 25/25 by lidar, ≤ 0.2 m from the
