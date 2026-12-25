@@ -231,6 +231,16 @@ class NavManager(Node):
         except Exception:
             return None
 
+    def watch_odom(self):
+        """Show the monitor the newest wheel pose, also a late one: a gap or a step voids the matches."""
+        try:
+            st = Time.from_msg(self.tf.lookup_transform('odom', 'base_link', Time()).header.stamp)
+        except Exception:
+            return
+        odom = self.odom_at(st)
+        if odom is not None:
+            self.loc.on_odom(st.nanoseconds * 1e-9, odom)
+
     def odom_now(self):
         """Latest odom->base_link, or None when the wheels' TF has stopped (a frozen pose is no estimate)."""
         try:
@@ -489,6 +499,7 @@ class NavManager(Node):
                 self.ka_mtime, self.ka_seen = m, now
         except OSError:
             pass
+        self.watch_odom()
         vs = self.vs
         latched, self.exit_latched = self.exit_latched, False
         problem = 'two_localisers' if len(self.info_gids or ()) > 1 else self.loc.problem(now, pose, odom)

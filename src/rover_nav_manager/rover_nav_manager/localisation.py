@@ -8,6 +8,9 @@ the SAME header stamp. One accepted match proves little: it can be the wrong pla
   keep     every later match is compared with the reference carried by odometry. Off by more than jump_m /
            jump_rad => LOST (latched in `losses`), and acquisition starts again from that match. Also LOST:
            /info silent for info_stale_s, or no match for match_max_s. One frame never brings it back.
+  wheels   everything above is carried by wheel odometry, so odometry that restarts, steps further than the
+           rover can move, or has a gap voids the evidence at once (12-25: a restart moved the shown pose by
+           metres while it stayed valid, until the next match).
   use      the map->base_link TF that Nav2 drives on must equal reference + odometry too, so a TF that is
            older or newer than the matches is never trusted.
 
@@ -28,6 +31,11 @@ class LocLimits:
     jump_rad: float = math.radians(15.0)
     info_stale_s: float = 2.5          # silent this long => not localised (longest gap on replayed drives: 1.9 s)
     match_max_s: float = 5.0           # no accepted match this long => all evidence is void
+    odom_gap_s: float = 1.0            # wheels silent this long => movement in between is unknown
+    odom_max_mps: float = 3.0          # far above what the rover can do: only a restart or a fault is faster
+    odom_max_radps: float = 6.0
+    odom_slack_m: float = 0.15         # half of jump_m: a smaller step cannot move the pose past the jump rule
+    odom_slack_rad: float = math.radians(7.5)
 
 
 def compose(a, b):
@@ -57,6 +65,7 @@ class LocMonitor:
         self.lost_reason = None
         self.info_t = -math.inf            # monotonic receipt of the last /info
         self.ref_id = self.stamp = None
+        self.odom = None                   # (stamp, odom->base_link) last seen
         self._clear()
 
     def _clear(self):
@@ -73,6 +82,18 @@ class LocMonitor:
         self.lost_reason = reason
         self.ref_id = self.stamp = None
         self._clear()
+
+    def on_odom(self, stamp, odom):
+        """Newest odom->base_link, as often as possible and BEFORE problem(). A step no rover can make => LOST."""
+        last, self.odom = self.odom, (stamp, odom)
+        if last is None or stamp == last[0]:
+            return
+        L, dt = self.limits, stamp - last[0]
+        d, a = apart(odom, last[1])
+        # written so that a NaN counts as a bad step
+        if not (0.0 < dt <= L.odom_gap_s and d <= L.odom_max_mps * dt + L.odom_slack_m
+                and a <= L.odom_max_radps * dt + L.odom_slack_rad):
+            self.reset('odometry_reset')
 
     def expire(self, now):
         """Evidence does not survive a silence: whatever comes after it starts from zero."""

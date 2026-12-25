@@ -1,0 +1,18 @@
+[Unit]
+Description=Rover live position on the saved map, by itself (ROZ-NAV2, display only)
+# A USER service of roz on ROZ-NAV2 (linger is on, so it starts at boot; no sudo needed):
+#   mkdir -p ~/.config/systemd/user && cp ~/ros2_ws/systemd/rover-loc-auto.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now rover-loc-auto
+# Undo: systemctl --user disable --now rover-loc-auto; then `rover-map loc-stop`.
+# KillMode=process: a restart of this watcher leaves the running position alone and takes it over again.
+
+[Service]
+Type=simple
+ExecStart=/bin/bash -lc 'source /opt/ros/jazzy/setup.bash && source %h/ros2_ws/install/setup.bash && exec python3 %h/ros2_ws/tools/loc_auto.py'
+Restart=always
+RestartSec=5
+KillMode=process
+Nice=5
+
+[Install]
+WantedBy=default.target

@@ -144,3 +144,43 @@ def test_old_partial_evidence_does_not_count():                       # Codex 12
         if t in (0.0, 1.0, 8.0):
             m.on_match(t, t, O, O)
     assert not m.acquired
+
+
+def wheels(m, poses, t0=2.0, dt=0.1):
+    for i, o in enumerate(poses):
+        m.on_odom(t0 + i * dt, o)
+
+
+def test_wheel_restart_voids_the_evidence_at_once():                  # 12-25: stayed valid until the next match
+    m, o = LocMonitor(), (5.0, 2.0, 1.0)
+    for i in range(4):
+        m.on_info(i * 0.5, i * 0.5, i + 1)
+        m.on_match(i * 0.5, i * 0.5, O, o)
+    wheels(m, [o, o])
+    assert m.problem(2.1, O, o) is None
+    m.on_odom(2.2, O)
+    assert m.problem(2.2, carry(O, o, O), O) == 'odometry_reset' and m.losses == 1
+
+
+def test_wheel_gap_voids_the_evidence_even_without_a_step():
+    m = LocMonitor()
+    feed(m, [O] * 3)
+    m.on_odom(1.0, O)
+    m.on_odom(2.5, O)
+    assert not m.acquired and m.lost_reason == 'odometry_reset'
+
+
+def test_wheel_time_backwards_and_nan_void_the_evidence():
+    for bad in ((0.5, O), (1.1, (float('nan'), 0.0, 0.0))):
+        m = LocMonitor()
+        feed(m, [O] * 3)
+        m.on_odom(1.0, O)
+        m.on_odom(*bad)
+        assert not m.acquired
+
+
+def test_real_driving_and_turning_do_not_trip_the_wheel_check():
+    m = LocMonitor()
+    feed(m, [O] * 3)
+    wheels(m, [(0.1 * i, 0.0, 0.3 * i) for i in range(40)], t0=1.0)   # 1 m/s and 3 rad/s, over +-pi too
+    assert m.acquired and m.losses == 0
