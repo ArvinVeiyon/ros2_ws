@@ -510,10 +510,10 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   `valid` / `estimated` (wheels only, ≤ 20 s and ≤ 3 m, never drivable) / `invalid`. Works without Nav2, PX4 or arming.
   Replayed drive: right map found after 7 s; `house_map_v4` and `Bench_Test1` 0 of 156 frames matched.
 - **Show the position without AutoNav:** `rover-map loc-start <map>` / `loc-status` / `loc-stop` (RTAB-Map on a copy of the
-  map + the manager with `display_only`: no goal, no permit, every Start refused). About one core on ROZ-NAV2, not started
-  at boot, no recording meanwhile. Logs and job file: ROZ-NAV2 `~/.cache/rover_loc`. `loc-stop` before AutoNav on a map.
-- **Position that starts by itself (12-25, `tools/loc_auto.py`, user service `rover-loc-auto` on ROZ-NAV2; 🟡 built and tested
-  offline, install steps in `systemd/rover-loc-auto.service`):** waits for camera + lidar + wheels, tries the operator-accepted
+  map + the manager with `display_only`: no goal, no permit, every Start refused). About one core on ROZ-NAV2; starts by
+  itself (next point). Logs and job file: ROZ-NAV2 `~/.cache/rover_loc`. `loc-stop` before AutoNav on a map.
+- **Position that starts by itself (12-25, `tools/loc_auto.py`, user service `rover-loc-auto` on ROZ-NAV2; ✅ installed 12-25 09:35;
+  log: `journalctl --user -u rover-loc-auto`; ⬜ real power-on + power-cut test):** waits for camera + lidar + wheels, tries the operator-accepted
   maps (last used first, all compared; two fit = asks), restarts after a crash (3 in 10 min = gives up with the reason).
   `loc-stop` = off until the next boot; `loc-start <map>` = only that map. A recording or a build pauses it. `phase` in
   `loc-status` and in `live` → `loc` says which of these it is. Tests: `tools/test_loc_auto.py`, `test_loc_job.sh`,

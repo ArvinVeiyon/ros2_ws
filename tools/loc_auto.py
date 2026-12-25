@@ -247,7 +247,7 @@ def main():
                 node.destroy_subscription(subs.pop())
     auto = Auto(World(), last_map=(load(J.DIR + '/last.json') or {}).get('map'))
     listen(True)
-    since, nxt, saved = time.monotonic(), 0.0, auto.last_map
+    since, nxt, saved, told = time.monotonic(), 0.0, auto.last_map, None
     while rclpy.ok():
         rclpy.spin_once(node, timeout_sec=0.2)
         now = time.monotonic()
@@ -263,6 +263,10 @@ def main():
             since = now
         listen(want)
         J.write(J.DIR + '/auto.json', {**line, 'boot': J.boot(), 't': time.time()})
+        key = [line[k] for k in ('phase', 'reason', 'waiting_for', 'trying', 'map', 'fits')]
+        if key != told:                      # journalctl --user -u rover-loc-auto: what happened with nobody watching
+            told = key
+            print(f'{now:.0f} s after power-on:', *(f'{k}={line[k]}' for k in line if line[k] not in (None, [])), flush=True)
         if auto.last_map != saved:
             saved = auto.last_map
             J.write(J.DIR + '/last.json', {'map': saved})
