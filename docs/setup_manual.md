@@ -537,7 +537,12 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   is corrected (12/13). ⚠️ One recording, one wrong room: a look-alike room could still pass.
   After a power-off or a wheel odometry restart it is only a `guess` in `loc-status`: the rover may have been carried, and a
   whole-map search by lidar alone is NOT proof (parked by the cabinet: 90 % fit there, 84 % in another room). The operator
-  confirms with `rover-map loc-here <map> <x> <y> <yaw>`; the lidar still has to agree.
+  confirms with `rover-map loc-here <map> <x> <y> <yaw>`; the lidar still has to agree. ✅ `loc-here` live since 12-25 12:00.
+  ⚠️ Until the 12-25 afternoon fix is installed (`keep()` in `loc_auto.py`), a `loc-here` given while the position is `valid`
+  can be ignored: the old position was saved once more before its job stopped, and the newer save won.
+- **Live for G-Control since 12-25 12:00:** `loc-here`, `nav-watch` with `hb` (the beat's number comes back, so a late status
+  cannot pass as fresh), `map-create`, `map-create-status`, `map-create-stop`, `record-start --purpose map|test`. ⬜ A real
+  recording with a purpose. ⬜ `rover-map-job.service` (continue after a power cut) not enabled. ⬜ zones, test drive, accept.
 - **Wheel odometry restart (12-25):** a step the rover cannot make, or a gap > 1 s, voids the matches at once
   (`odometry_reset`). Before, the pose moved by metres and stayed `valid` until the next match.
 - **No-go zones (12-25, `nogo.py`; the balcony door is GLASS, the lidar can't see it):** `nogo.json` beside the map
@@ -563,6 +568,12 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   - `nav-start` takes `{plan_id, stop_seq}` on stdin and refuses `stale_start` / `plan_changed`. So a
     Stop that overtakes an older Start always wins.
   - `plan_id` is unique per load.
+  - **12-25, ⬜ offline tested, NOT installed:** `nav-start` also takes `epoch` and `sha256` from the position line the operator
+    saw. Position lost, jumped or restarted since → `position_changed`; another map image → `map_changed`; both answer with
+    the current values. Not sent = not checked.
+  - **`loc` and `position` agree (12-25, ⬜ NOT installed; Codex review 2):** in `rover-map live` the newer position decides the
+    phase on the same map image; without a position, or on another image, `loc` is never `valid`. Words from before a reboot
+    are not used. `loc_job.py` no longer accepts a position without a map identity.
 - **Keep-alive:** a `nav-status` poll ≤ 1 s, or one `nav-watch` session, one line per heartbeat. 5 s
   without one ⇒ `holding link_lost`.
 - **Speed cap:** 0.30 m/s, through Nav2's speed limit.
@@ -595,9 +606,9 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
 4. Outdoor safety tests.
 
 **Tests (offline, domain 42):**
-- `test/test_core.py`, `test/test_localisation.py`, `test/test_nogo.py`, `test/test_position.py`: 116 tests. `autonav_mode`: gtests for the permit and the wait.
+- `test/test_core.py`, `test/test_localisation.py`, `test/test_nogo.py`, `test/test_position.py`: 121 tests. `autonav_mode`: gtests for the permit and the wait.
 - `test/offline/safety_test.py`: the real manager against injected faults (jumps, disagreeing matches, restarts,
-  silence, wrong map, permit off, late, ignored or foreign Nav2 goals, Nav2 gone). Run parts `1` and `2` together, ~1 min.
+  silence, wrong map, permit off, late, ignored or foreign Nav2 goals, Nav2 gone). Run part `1` (~2.5 min) and `2` (~1 min); on the companion one at a time with `nice` (video), and not beside `tools/test_loc_service.sh`. 12-25: part 1 crashed since the `odometry_reset` rule, because it moved the rover in one step; it now moves at 2 m/s.
 - `test/offline/nogo_test.py [map dir]`: the REAL Nav2 on a real map with its zones, and a simulated drive; ~1 min.
 - `test/offline/integ_test.sh`: real Nav2 on house_map_v4 + `fake_px4.py`. All of them exit non-zero on failure.
 - ⚠️ Not covered offline: the wheels themselves. That is the stop test above.

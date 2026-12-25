@@ -136,10 +136,10 @@ Operator:
 | Step | Today | Missing |
 |---|---|---|
 | Record a drive | ✅ G-Control | — |
-| Build the map | ✅ G-Control, a separate press | start by itself after Stop |
+| Build the map | ✅ G-Control, a separate press · **12-25 12:00:** Terra's side builds by itself after Stop (`record-start --purpose map`, `map-create`) is live | WSL's screen; first real recording |
 | See the map | ✅ G-Control | — |
-| See the rover live on it | ✅ display works; `rover-map loc-start` was run by hand | "Show position" button |
-| Remove false obstacles | ❌ by Claude | automatic step (rule tried on one house: body shrunk 8 cm, one pass) |
+| See the rover live on it | ✅ starts by itself at power-on, remembers its last place (12-25) | first use of "Terra is here" (`loc-here`) |
+| Remove false obstacles | ✅ automatic step of `map-create` (12-25, tried on one house: body shrunk 8 cm, one pass) | a second place |
 | Mark glass / no-go zones | ❌ by Claude | drawing in G-Control, `zones-get` / `zones-put` |
 | Prove the map finds its position | ❌ by Claude (`map_eval.sh`) | automatic from a normal drive, pass rule unchanged |
 | Accept the map | ❌ | operator's final yes in G-Control |
@@ -149,3 +149,6 @@ Operator:
 **Order:** (1) the automatic map job and zone drawing → (2) cleaned doorway + zones on the current map → (3) wheels-up stop
 test → (4) stopping distance and a slow AutoNav drive in the large room (closed door, cardboard box) → (5) outdoor:
 trusted heading, boundary, GPS goals, roads.
+
+**Status 12-25 noon:** (1) map job built and live, zone drawing and test-drive judging still to build · AutoNav Start checks
+(`epoch`, `sha256`) built and offline tested, not installed · AutoNav stays NO-GO until (3).
