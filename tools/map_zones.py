@@ -98,7 +98,8 @@ def get(name):
         refuse('zones_unreadable')
     # saved = the operator has answered for THIS image; other_image = these zones belong to an older picture
     here = d.get('map_sha256') == sha
-    J.say(0, ok=True, map=name, sha256=sha, saved=here, other_image=bool(d) and not here, zones=d.get('zones', []),
+    J.say(0, ok=True, map=name, sha256=sha, saved=here, other_image=bool(d) and not here,
+          zones_sha256=d.get('map_sha256'), zones=d.get('zones', []),
           no_glass=bool(d.get('no_glass')), updated_utc=d.get('updated_utc'))
 
 

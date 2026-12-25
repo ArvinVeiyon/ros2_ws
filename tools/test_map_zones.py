@@ -93,7 +93,7 @@ def test_other_refusals_change_nothing(h):
 
 def test_zones_of_an_older_picture(h):
     h.put(('A', SQ)); Image.fromarray(np.full((80, 80), 250, np.uint8)).save(h.d + '/m.png')
-    g = h.get(); assert (g['saved'], g['other_image'], len(g['zones'])) == (False, True, 1)
+    g = h.get(); assert (g['saved'], g['other_image'], len(g['zones'])) == (False, True, 1) and g['zones_sha256'] == h.sha != g['sha256']
 
 
 def test_accept_and_edit_afterwards(h):
