@@ -640,7 +640,7 @@ command contract, written for WSL, is `~/pxlabs_docs/codex/outbox/2026-12-23_rov
   last command to motors off (≈ 1 m at 0.30 m/s, plus rolling out). G-Control Stop goes through the companion too: only RC → Manual (sticks in the middle) or kill ch12 stop it.
   ⛔ **A firmware fix was declined by the operator 12-25 (FC firmware stays as it is), so this risk stays open:** AutoNav only with a person holding the
   transmitter, kill ch12 ready. ROZ-NAV2 hanging is covered: `autonav_mode` goes to zero within 0.3 s.
-- ✅ **Disarm guard (`disarm_guard.hpp`; INSTALLED 12-25 16:38, operator yes; on in `map_nav.yaml`; ⬜ not yet tried armed): PX4 disarms ~1.1 s after the companion goes
+- ✅ **Disarm guard (`disarm_guard.hpp`; INSTALLED 12-25 16:38, operator yes; on in `map_nav.yaml`; ✅ real rover, armed in AutoNav, STANDING STILL on the floor, program frozen: disarmed after 1.11 s, reason failsafe, 0 rpm, stayed disarmed, `tools/autonav_disarm_standing.py`; ⬜ not yet tried while driving): PX4 disarms ~1.1 s after the companion goes
   silent**, no firmware change (operator prefers disarm). AutoNav registers with `replaceInternalMode(OFFBOARD)`, so PX4's offboard signal check applies
   to it; the control loop sends `/fmu/in/offboard_control_mode` after each finished cycle. Silent for `COM_OF_LOSS_T` (1 s) with `COM_OBL_RC_ACT` = 7
   → disarm. The guard withholds the heartbeat when the position is bad for `disarm_guard.position_lost_s` (3 s; output zero from the first
