@@ -10,7 +10,7 @@ rover_nav_manager prove that it does, refuse goals at a zone, and stop if the bo
 import json
 import math
 
-BODY = ((0.345, 0.225), (0.345, -0.225), (-0.385, -0.225), (-0.385, 0.225))    # = the Nav2 footprint
+BODY = ((0.370, 0.225), (0.370, -0.225), (-0.385, -0.225), (-0.385, 0.225))    # = the Nav2 footprint. Front = the nudge bar: 75 cm long (operator's tape 2026-12-26)
 GOAL_CLEAR_M = 0.46                # body corner to centre: a goal this far away is clear at any heading
 LETHAL = 100
 

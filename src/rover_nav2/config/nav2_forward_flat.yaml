@@ -225,7 +225,7 @@ local_costmap:
       # refuse doorways and gaps the rover physically fits. Nav2 handles polygon
       # footprints for rotation correctly; the cost is a little more inflation
       # maths, which is worth it at these clearances.
-      footprint: "[[0.345, 0.225], [0.345, -0.225], [-0.385, -0.225], [-0.385, 0.225]]"
+      footprint: "[[0.370, 0.225], [0.370, -0.225], [-0.385, -0.225], [-0.385, 0.225]]"
       # voxel_layer carries the 3D information; obstacle_layer keeps the flat
       # /scan as an independent second source. Two sources on purpose: if the
       # point-cloud path stalls or the height band is wrong, the flat scan still
@@ -343,7 +343,7 @@ global_costmap:
       # 0.730 x 0.450 m body about base_link. Kept identical to the local
       # footprint on purpose -- a global planner working to a smaller footprint
       # than the controller produces plans the controller then refuses.
-      footprint: "[[0.345, 0.225], [0.345, -0.225], [-0.385, -0.225], [-0.385, 0.225]]"
+      footprint: "[[0.370, 0.225], [0.370, -0.225], [-0.385, -0.225], [-0.385, 0.225]]"
       track_unknown_space: false   # unknown treated as free: with 92 deg FOV
                                    # almost everything is unknown, and treating
                                    # it as lethal would refuse every plan

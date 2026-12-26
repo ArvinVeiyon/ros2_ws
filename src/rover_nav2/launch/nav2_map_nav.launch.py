@@ -36,6 +36,8 @@ def generate_launch_description():
     common = [{'use_sim_time': use_sim_time}, flat, overlay]
     if os.environ.get('ROVER_NAV2_PIVOT') == '1':              # simulator only: turns on the spot
         common.append(os.path.join(config, 'nav2_map_pivot.yaml'))
+    if os.environ.get('ROVER_NAV2_GROUND') == '1':             # simulator only: holes, steps and low obstacles from the Gemini
+        common.append(os.path.join(config, 'nav2_map_ground.yaml'))
 
     # map_server first: the global costmap's static layer waits for /map.
     # The no-go mask comes before the costmaps too. No mask file => bring-up fails: that is wanted.

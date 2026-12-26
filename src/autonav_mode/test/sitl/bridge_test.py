@@ -6,7 +6,7 @@ import glob, json, math, os, shutil, signal, subprocess, sys, threading, time
 SIM = os.path.expanduser('~/sim'); B = SIM + '/px4/build/px4_sitl_default'; INST = SIM + '/ros/install'
 sys.path.insert(0, os.path.realpath(__file__).split('/autonav_mode/')[0] + '/rover_nav_manager')
 from rover_nav_manager.bridge import Slip  # noqa: E402
-CASES = ['dies_before_autonav', 'silent', 'drive_manager_dies', 'slip', 'swing', 'air', 'bridge_dies', 'bridge_restarts', 'px4_restarts', 'fresh_start', 'wheels_silent',
+CASES = ['dies_before_autonav', 'silent', 'drive_manager_dies', 'slip', 'swing', 'air', 'bridge_dies', 'bridge_restarts', 'px4_restarts', 'fresh_start', 'wheels_silent', 'lidar_lost', 'gemini_lost',
          'unused', 'fast_at_start', 'too_fast', 'backwards_cmd', 'rolls_back', 'no_stop', 'stop_button', 'stop_manual', 'stop_kill']      # no curves: this body drives straight only
 MAPPED = CASES[CASES.index('unused'):]          # as on a saved map: motion permit, 0.15 m/s
 
@@ -19,6 +19,7 @@ class World:
         import rclpy
         from geometry_msgs.msg import Twist
         from nav_msgs.msg import Odometry
+        from sensor_msgs.msg import LaserScan
         from px4_msgs.msg import ActionRequest, ManualControlSetpoint, RoverThrottleSetpoint, VehicleLocalPosition, VehicleStatus
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import Header, String
@@ -56,6 +57,16 @@ class World:
         mc = n.create_publisher(ManualControlSetpoint, '/fmu/in/manual_control_input', qos_profile_sensor_data)
         def stick():                                      # a transmitter, sticks centred: without one PX4 refuses Manual
             if self.stick: mc.publish(ManualControlSetpoint(valid=True, data_source=ManualControlSetpoint.SOURCE_MAVLINK_0))
+        # an empty room for the collision stop: the Gemini's slice and the lidar, which also sees Terra's own masts behind it
+        self.scans = {'gemini', 'lidar'}
+        sp, lp = n.create_publisher(LaserScan, '/scan', qos_profile_sensor_data), n.create_publisher(LaserScan, '/scan_lidar_raw', qos_profile_sensor_data)
+        def scans():
+            now = n.get_clock().now().to_msg()
+            if 'gemini' in self.scans: m = LaserScan(angle_min=-0.7, angle_max=0.7, angle_increment=1.4 / 159, range_min=0.1, range_max=6.0, ranges=[3.0] * 160); m.header.stamp = now; sp.publish(m)
+            if 'lidar' in self.scans:
+                m = LaserScan(angle_min=0.0, angle_max=2 * math.pi, angle_increment=2 * math.pi / 455, range_min=0.02, range_max=12.0, ranges=[0.5 if abs(i * 2 * math.pi / 455 - 1.5 * math.pi) < 0.1 else 3.0 for i in range(456)])
+                m.header.stamp = now; lp.publish(m)
+        if name in ('lidar_lost', 'gemini_lost'): n.create_timer(0.1, scans)
         n.create_timer(0.05, stick)
         n.create_timer(0.1, permit)
         n.create_timer(0.02, odom); n.create_timer(0.05, cmd); n.create_timer(0.5, req)
@@ -147,7 +158,7 @@ def case(name, inst):
         wait('px4 up', lambda: val('vehicle_status', 'nav_state') != '', 25)
         w = World(inst, sh, name); w.stick = name == 'stop_manual'
         start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge', *BRIDGE_ARGS])
-        mode = lambda: start('mode', [f'{INST}/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', p] for p in ('position_wait.enabled:=true', 'collision.enabled:=false', 'disarm_guard.enabled:=true') + (('motion_permit.required:=true', 'motion_permit.max_speed:=0.15') if name in MAPPED else ())), []))
+        mode = lambda: start('mode', [f'{INST}/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', p] for p in ('position_wait.enabled:=true', 'collision.enabled:=' + str(name in ('lidar_lost', 'gemini_lost')).lower(), 'disarm_guard.enabled:=true') + (('motion_permit.required:=true', 'motion_permit.max_speed:=0.15') if name in MAPPED else ())), []))
         mode()
         wait('AutoNav registered', lambda: 'AutoNav' in sh('commander', 'status'), 25)
         wait('bridge says something', lambda: w.state, 10)
@@ -200,6 +211,15 @@ def case(name, inst):
             if name == 'bridge_restarts': time.sleep(1); start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge', *BRIDGE_ARGS])
             while armed() and time.monotonic() - t0 < 25: vm = max(vm, abs(w.v)); time.sleep(.1)
             out.update(disarmed_after=round(time.monotonic() - t0, 1), v_max=round(vm, 2)); chk(not armed(), 'NOT DISARMED'); chk(vm < v0 + 0.08, 'ran away'); chk(out['disarmed_after'] < 4, 'late')
+        elif name in ('lidar_lost', 'gemini_lost'):          # Nav2 goes on asking for speed; USB drop on 2026-12-26
+            x0, t0 = w.path[-1][1:3], time.monotonic(); w.scans.discard(name[:-5]); still = None
+            while time.monotonic() - t0 < 6:
+                if abs(w.v) >= 0.02: still = None
+                elif still is None: still = time.monotonic()
+                time.sleep(.02)
+            out.update(stopped_after=round(still - t0, 2) if still else None, way=round(math.dist(x0, w.path[-1][1:3]), 2), armed=armed())
+            chk(still and still - t0 < 1.5 and out['way'] < 0.45, 'DOES NOT STOP')
+            w.scans.add(name[:-5]); time.sleep(5); out['v_when_it_is_back'] = round(w.v, 2)
         elif name == 'px4_restarts':
             os.killpg(procs['px4'].pid, signal.SIGKILL); procs['px4'].wait(); w.req = None; time.sleep(7); chk(w.state.get('reason') == 'px4_silent', 'no fault on a silent PX4')
             px4(); wait('px4 up', lambda: val('vehicle_status', 'nav_state') != '', 25); w.cmd = 0.0; wait('the bridge ends', lambda: not w.state['sending'], 25); time.sleep(3); chk(not armed(), 'armed by itself'); chk(not w.state['sending'], 'sends by itself')

@@ -1,0 +1,19 @@
+# SIMULATOR ONLY for now (2026-12-26): holes, steps, low and hanging obstacles from the Gemini (package ground_hazard) as one more layer of the planner.
+# Loaded after nav2_map_overlay.yaml when ROVER_NAV2_GROUND=1. Same way as the blocked areas: a KeepoutFilter, BEFORE inflation, so the body stays off.
+# Not an obstacle_layer: the lidar looks over a hole or a low box and would clear it again.
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      plugins: ["static_layer", "obstacle_layer", "nogo_layer", "ground_layer", "inflation_layer"]
+      ground_layer:
+        plugin: "nav2_costmap_2d::KeepoutFilter"
+        enabled: true
+        filter_info_topic: /ground_hazard_filter_info
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      plugins: ["obstacle_layer", "nogo_layer", "ground_layer", "inflation_layer"]
+      ground_layer:
+        plugin: "nav2_costmap_2d::KeepoutFilter"
+        enabled: true
+        filter_info_topic: /ground_hazard_filter_info

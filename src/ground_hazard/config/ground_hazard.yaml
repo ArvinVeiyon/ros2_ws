@@ -1,36 +1,14 @@
-# Ground-hazard thresholds. ⚠️ step / hole / slope / rough are PROVISIONAL
-# defaults (2026-12-12) until the operator gives the rover's real limits.
+# What Terra must not drive over. Explanation of each value: ground_hazard/core.py. NOT installed as a service yet, not in the planner on Terra.
 ground_hazard:
   ros__parameters:
-    cloud_topic: /camera/depth/points
-    base_frame: base_link
-    odom_frame: odom
+    cloud_topic: /camera/depth/points     # Gemini, ROZ-NAV2
     rate_hz: 5.0
-    cell: 0.05                  # = the costmap resolution
-    grid_size: 10.0             # remembered window, m (recentres after 2 m)
-    recentre_dist: 2.0
-    # Where the camera can judge the floor (base_link x, camera at x=0, front
-    # edge at 0.345). Floor first returns at ~1.2 m, so cells nearer than that
-    # are simply never observed; past 2.2 m depth noise approaches step_height.
-    x_min: 0.45                 # rover's own front plate ends at ~0.40
-    x_max: 2.2
-    y_max: 1.2
-    floor_fit_x: [0.8, 2.5]
-    floor_fit_band: 0.10
-    floor_fit_tol: 0.015
-    floor_fit_min_pts: 200
-    floor_fit_max_tilt_deg: 15.0
-    # --- the limits (PROVISIONAL) ---
-    step_height: 0.04           # m above the floor
-    hole_depth: 0.04            # m below the floor
-    overhead_height: 0.45       # above this the rover drives underneath
-    slope_deg: 12.0             # relative to the plane the rover stands on
-    slope_patch: 0.20
-    slope_patch_min_pts: 30
-    rough_std: 0.015            # m, height spread inside one 5 cm cell
-    rough_cost: 60              # OccupancyGrid value: a cost, not a block
-    # --- noise handling ---
-    min_pts_cell: 3
-    hits_to_mark: 2             # frames before a cell is marked
-    evidence_cap: 4             # ... and fine frames before it is cleared
-    footprint_x_y: [0.345, -0.385, 0.225]   # front x, rear x, half width
+    # Wheels are 6 inch (operator 2026-12-26), radius 7.6 cm. ⚠️ 3 cm is calculated for slow driving, not tried on Terra.
+    step_height: 0.03
+    hole_depth: 0.03
+    slope_deg: 12.0                       # ⚠️ PROVISIONAL
+    overhead_height: 1.0                  # mast with antenna = 0.95 m (operator's tape 2026-12-26)
+    # Gemini on the front edge since 2026-12-19: lens x 0.331, z 0.332, 1.8 deg down. Its place itself is read from TF.
+    x_min: 0.40
+    x_max: 2.0
+    y_max: 1.4

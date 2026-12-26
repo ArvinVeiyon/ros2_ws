@@ -11,6 +11,8 @@ stop of autonav_mode, ideal wheels: it checks routes and driving around things, 
     box = x,y,half size            stands there before Start (as many as wanted)
           x,y,half@d               appears after d metres driven
           x,y,half@d/x0,y0[/t]     stands at x0,y0 and walks to x,y (1 m/s) after d metres driven; goes back after t seconds
+    hole=x0,y0,x1,y1,depth   thing=x0,y0,x1,y1,z0,z1   ramp=x0,y0,x1,y1,height     ground with heights: seen by a simulated Gemini on the front edge and
+          the real ground_hazard program, which feeds the planner. The lidar sees only what crosses its height. Any part of the body over one of them = FAIL
     blocked = must stop; safe = may arrive or stop, but must not touch anything"""
 import itertools
 import json
@@ -26,27 +28,31 @@ import time
 import numpy as np
 import rclpy
 import yaml
-from geometry_msgs.msg import Twist, TransformStamped
+from geometry_msgs.msg import Point, Twist, TransformStamped
 from nav_msgs.msg import Odometry
 from PIL import Image
 from scipy.ndimage import distance_transform_edt
+from scipy.spatial.transform import Rotation
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
+from sensor_msgs_py import point_cloud2 as pc2
 from std_msgs.msg import Header
 from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import StaticTransformBroadcaster
 
 HERE = pathlib.Path(__file__).resolve().parent
 SRC = HERE.parents[2]
-sys.path[:0] = [str(HERE), str(SRC / 'rover_nav_manager'), str(SRC.parent / 'tools')]
+sys.path[:0] = [str(HERE), str(SRC / 'rover_nav_manager'), str(SRC.parent / 'tools'), str(SRC / 'ground_hazard')]
 from fake_px4 import FakeRover  # noqa: E402
 from rover_nav_manager import revision  # noqa: E402
 from rover_nav_manager.core import Limits  # noqa: E402
 from rover_nav_manager.nogo import BODY, Zones  # noqa: E402
 import nogo_mask  # noqa: E402
+from ground_hazard import fake_gemini as gemini  # noqa: E402
+from ground_hazard.core import Config as Ground  # noqa: E402
 
-BEAMS, RANGE = 500, 6.0          # as the D500 (502 per turn, 8 Hz); with 240 the rays leave gaps and old obstacles are never cleared
+BEAMS, RANGE, LIDAR_Z = 500, 6.0, 0.37          # as the D500 (502 per turn, 8 Hz); with 240 the rays leave gaps and old obstacles are never cleared
 
 
 class Rover(FakeRover):
@@ -63,7 +69,18 @@ class Rover(FakeRover):
         st = TransformStamped()
         st.header.frame_id, st.child_frame_id, st.transform.rotation.w = 'base_link', 'lidar_link', 1.0
         self.static = StaticTransformBroadcaster(self.n)
-        self.static.sendTransform(st)
+        g = TransformStamped()                               # the Gemini where it is on Terra: right, down, forward
+        g.header.frame_id, g.child_frame_id = 'base_link', 'camera_depth_optical_frame'
+        g.transform.translation.x, g.transform.translation.y, g.transform.translation.z = gemini.CAM
+        c, s = math.cos(gemini.PITCH), math.sin(gemini.PITCH)
+        self.gem = np.array([[0, -s, c], [-1, 0, 0], [0, -c, -s]])
+        q = Rotation.from_matrix(self.gem).as_quat()
+        g.transform.rotation.x, g.transform.rotation.y, g.transform.rotation.z, g.transform.rotation.w = map(float, q)
+        self.static.sendTransform([st, g])
+        self.things, self.fell, self.rng = [], [], np.random.default_rng(5)
+        self.cloud, self.few = self.n.create_publisher(PointCloud2, '/camera/depth/points', qos_profile_sensor_data), self.n.create_publisher(PointCloud2, '/sim/gemini', 1)
+        if os.environ.get('ROVER_NAV2_GROUND') == '1':
+            self.n.create_timer(0.2, self.look)
         self.view = self.n.create_publisher(MarkerArray, '/sim/view', 1)
         self.goal, self.word = None, ''
         self.n.create_timer(0.2, self.show)
@@ -100,13 +117,16 @@ class Rover(FakeRover):
             b['at'][0] += k * dx
             b['at'][1] += k * dy
 
-    def hit(self, x, y):
+    def hit(self, x, y, boxes=True):
         i, j = np.floor((x - self.org[0]) / self.res).astype(int), np.floor((y - self.org[1]) / self.res).astype(int)
         h, w = self.occ.shape
         ok = (i >= 0) & (i < w) & (j >= 0) & (j < h)
         o = np.zeros(x.shape, bool)
         o[ok] = self.occ[h - 1 - j[ok], i[ok]]
-        for b in self.there():
+        for q in self.things if boxes == 'lidar' else []:
+            if q['kind'] == 'box' and q['z0'] < LIDAR_Z < q['z1']:
+                o |= (x > q['x0']) & (x < q['x1']) & (y > q['y0']) & (y < q['y1'])
+        for b in self.there() if boxes else []:
             o |= (abs(x - b[0]) < b[2]) & (abs(y - b[1]) < b[2])
         return o
 
@@ -159,12 +179,32 @@ class Rover(FakeRover):
             self.real, self.pp = self.pp, Pub()
         super().rtab()
 
+    def look(self):
+        """One depth picture, as the driver sends it. The map's walls stand from floor to ceiling."""
+        def wall(x, y, a):
+            r = np.arange(0.05, 5.0, 0.04)
+            h = self.hit(x + np.outer(r, np.cos(a)), y + np.outer(r, np.sin(a)), boxes=False)
+            return np.where(h.any(0), r[h.argmax(0)], np.inf)
+        now, solid = self.n.get_clock().now().to_msg(), [dict(kind='box', x0=b[0] - b[2], x1=b[0] + b[2], y0=b[1] - b[2], y1=b[1] + b[2], z0=0, z1=.4) for b in self.there()]
+        p = gemini.look(self.things + solid, (*self.odom[:2], self.yaw), wall, self.rng)
+        p = ((p - gemini.CAM) @ self.gem).astype(np.float32)
+        h = Header(stamp=now, frame_id='camera_depth_optical_frame')
+        self.cloud.publish(pc2.create_cloud_xyz32(h, p))
+        if os.environ.get('VIEW'):
+            self.few.publish(pc2.create_cloud_xyz32(h, p[::11]))
+
+    def falls(self):
+        """Any part of the body over a hole, or in something that stands or hangs lower than Terra is high. The truth, not what was seen."""
+        c, (x, y) = Ground(), self.body()
+        return [q['kind'] for q in self.things if (q['kind'] == 'hole' and q['d'] > c.hole_depth or q['kind'] == 'box' and q['z1'] > c.step_height and q['z0'] < c.overhead_height)
+                and ((x > q['x0']) & (x < q['x1']) & (y > q['y0']) & (y < q['y1'])).any()]
+
     def scan(self):
         a = np.linspace(-math.pi, math.pi, BEAMS, endpoint=False)
         r = np.arange(0.05, RANGE, 0.04)
         x = self.odom[0] + np.outer(r, np.cos(a + self.yaw))
         y = self.odom[1] + np.outer(r, np.sin(a + self.yaw))
-        h = self.hit(x, y)
+        h = self.hit(x, y, 'lidar')
         rng = np.where(h.any(0), r[h.argmax(0)], np.inf)
         m = LaserScan(angle_min=-math.pi, angle_max=math.pi - 2 * math.pi / BEAMS, angle_increment=2 * math.pi / BEAMS, range_min=0.05,
                       range_max=RANGE, ranges=rng.astype(np.float32).tolist())
@@ -188,9 +228,18 @@ class Rover(FakeRover):
         front = m(1, Marker.ARROW, (x, y), (0.6, 0.08, 0.08), (1.0, 1.0, 1.0), 0.25)
         self.q(body.pose.orientation)
         self.q(front.pose.orientation)
-        b = self.there()
+        b, T = self.there(), []
+        for i in range(8):
+            q = self.things[i] if i < len(self.things) else None
+            zs = (0.0, 0.0) if not q else (-0.01, 0.01) if q['kind'] == 'hole' else (0.0, 0.03) if q['kind'] == 'ramp' else (q['z0'], q['z1'])
+            T.append(m(30 + i, Marker.CUBE, ((q['x0'] + q['x1']) / 2, (q['y0'] + q['y1']) / 2) if q else None, (q['x1'] - q['x0'], q['y1'] - q['y0'], zs[1] - zs[0]) if q else (.1, .1, .1),
+                       (0.1, 0.1, 0.1) if q and q['kind'] == 'hole' else (0.6, 0.3, 0.8), sum(zs) / 2))
+        cone = m(5, Marker.LINE_STRIP, (0, 0) if self.things else None, (0.02, 0.0, 0.0), (0.0, 0.8, 0.9), 0.02)
+        e = [(0.331, 0.0475)] + [(0.331 + 2.0 * math.cos(a), 0.0475 + 2.0 * math.sin(a)) for a in np.linspace(-0.785, 0.785, 15)] + [(0.331, 0.0475)]
+        cone.points = [Point(x=x + c * u - s * v, y=y + s * u + c * v, z=0.0) for u, v in e]
+        T.append(cone)
         self.view.publish(MarkerArray(markers=[
-            body, front, *[m(10 + i, Marker.CUBE, b[i] if i < len(b) else None, (2 * b[i][2] if i < len(b) else 0.1,) * 2 + (0.4,), (1.0, 0.5, 0.0), 0.2)
+            body, front, *T, *[m(10 + i, Marker.CUBE, b[i] if i < len(b) else None, (2 * b[i][2] if i < len(b) else 0.1,) * 2 + (0.4,), (1.0, 0.5, 0.0), 0.2)
                            for i in range(8)],
             m(3, Marker.CYLINDER, self.goal, (0.3, 0.3, 0.05), (0.1, 0.8, 0.2)),
             m(4, Marker.TEXT_VIEW_FACING, (x, y + 0.6), (0.2, 0.2, 0.2), (0.9, 0.1, 0.6), 0.5, f'{self.word}  {self.v:.2f} m/s')]))
@@ -223,7 +272,7 @@ def main(folder, zones, *scen):
     T = pathlib.Path(tempfile.mkdtemp(prefix='drive_sim_'))
     os.environ['NAV_SPOOL'], os.environ['ROS_LOG_DIR'] = str(T / 'spool'), str(T / 'log')
     os.environ.setdefault('ROVER_NAV2_CONFIG', str(SRC / 'rover_nav2/config'))      # a copy with other values can be tried
-    os.environ['PYTHONPATH'] = f'{SRC}/rover_nav_manager:' + os.environ.get('PYTHONPATH', '')
+    os.environ['PYTHONPATH'] = f'{SRC}/rover_nav_manager:{SRC}/ground_hazard:' + os.environ.get('PYTHONPATH', '')
     m = yaml.safe_load(open(d / f'{name}.yaml'))
     for e in ('png', 'yaml'):
         (T / f'{name}.{e}').write_bytes((d / f'{name}.{e}').read_bytes())
@@ -237,6 +286,9 @@ def main(folder, zones, *scen):
     nogo_mask.save(str(T), mask, meta)
     (T / 'reloc.json').write_text(json.dumps({'accepted_revision': {'db_sha256': 'd' * 64, **revision.exported(str(T), name)}}))
     occ = np.array(Image.open(T / f'{name}.png').convert('L')) < 90
+    if any('=' in a for a in scen):
+        os.environ['ROVER_NAV2_GROUND'] = '1'
+    ground = os.environ.get('ROVER_NAV2_GROUND') == '1'
     rclpy.init()
     r = Rover(name, occ, m['resolution'], m['origin'][:2])
     ex = SingleThreadedExecutor()
@@ -244,11 +296,17 @@ def main(folder, zones, *scen):
         ex.add_node(n)
 
     def place(s):
-        r.odom[:2], r.yaw, r.v, r.w, r.boxes, r.way = [s[0], s[1]], s[2], 0.0, 0.0, [], 0.0
+        r.odom[:2], r.yaw, r.v, r.w, r.boxes, r.way, r.things = [s[0], s[1]], s[2], 0.0, 0.0, [], 0.0, []
 
-    S = []
+    def thing(t):
+        k, v = t.split('=')
+        v = [float(a) for a in v.split(',')]
+        return dict(kind='box' if k == 'thing' else k, x0=v[0], y0=v[1], x1=v[2], y1=v[3], **({'z0': v[4], 'z1': v[5]} if k == 'thing' else {'d': v[4]} if k == 'hole' else {'h': v[4]}))
+
+    S, G = [], {}
     for a in scen:
-        f = a.split(':')
+        G[a.split(':')[0]] = [thing(t) for t in a.split(':') if '=' in t]
+        f = [t for t in a.split(':') if '=' not in t]
         S.append((f[0], [float(v) for v in f[1].split(',')], [[float(v) for v in x.split(',')] for x in f[2].split(';')],
                   [x for x in f[3:] if ',' in x], next((x for x in f[3:] if x in ('blocked', 'safe')), '')))
     place(S[0][1])
@@ -256,7 +314,8 @@ def main(folder, zones, *scen):
     procs = [subprocess.Popen(c, stdout=open(T / f'{n}.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True) for n, c in (
         ('nav2', ['ros2', 'launch', str(SRC / 'rover_nav2/launch/nav2_map_nav.launch.py'), f'map:={T}/{name}.yaml']),
         ('mgr', [sys.executable, '-c', 'from rover_nav_manager.node import main; main()', '--ros-args', '-p', f'spool:={T}/spool', '-p', f'map_name:={name}', '-p',
-                 f'nogo_file:={T}/nogo.json', '-p', f'accepted_file:={T}/reloc.json', '-p', 'map_db_sha256:=' + 'd' * 64, *(['-p', 'max_speed:=' + os.environ['SPEED']] if os.environ.get('SPEED') else [])]))]
+                 f'nogo_file:={T}/nogo.json', '-p', f'accepted_file:={T}/reloc.json', '-p', 'map_db_sha256:=' + 'd' * 64, *(['-p', 'max_speed:=' + os.environ['SPEED']] if os.environ.get('SPEED') else [])]),
+        *([('ground', [sys.executable, '-c', 'from ground_hazard.ground_hazard_node import main; main()', '--ros-args', '--params-file', str(SRC / 'ground_hazard/config/ground_hazard.yaml')])] if ground else []))]
     spool = pathlib.Path.home() / 'codex-work/scripts/rover_map/nav_spool.py'
 
     def box(a):
@@ -293,7 +352,11 @@ def main(folder, zones, *scen):
             g = goals[-1]
             r.goal, r.word = g, n
             r.nav, r.arm = 4, 1
+            if ground:                                   # a jump empties the ground memory: the scenario before had other holes
+                place([s[0] + 3.0, s[1], s[2]])
+                spin(1)
             place(s)
+            r.things = G[n]
             spin(4)
             steps = [{'x': a[0], 'y': a[1]} for a in goals]
             loaded = cmd(cmd='load', kind='goto', goal=steps[0]) if len(steps) == 1 else cmd(cmd='load', kind='mission', steps=steps)
@@ -304,7 +367,7 @@ def main(folder, zones, *scen):
             r.boxes = [box(a) for a in boxes]
             spin(3)                                      # what stands there is seen before Start
             r.track, r.vmax, r.back, r.closest, r.spun, wall = [], 0.0, False, 9.0, 0.0, [9.0]
-            hit, zone, st, reached = [], [], status(), [0]
+            hit, zone, st, reached, r.fell = [], [], status(), [0], []
             ans = cmd(cmd='start', plan_id=(st.get('plan') or {}).get('plan_id') or 'none', stop_seq=st.get('stop_seq'), epoch=st['position']['epoch'],
                       sha256=st['position']['reference_id'])
             t0 = time.monotonic()
@@ -317,6 +380,7 @@ def main(folder, zones, *scen):
                     zone.append((bad_zone, round(r.odom[0], 2), round(r.odom[1], 2)))
                 if reached[0] < len(goals) and math.dist(goals[reached[0]], r.odom[:2]) <= 0.45:      # in this order
                     reached[0] += 1
+                r.fell += [k for k in r.falls() if k not in r.fell]
                 if r.touches():
                     hit.append((round(r.odom[0], 2), round(r.odom[1], 2)))
 
@@ -331,10 +395,11 @@ def main(folder, zones, *scen):
             way = sum(math.dist(a[:2], b[:2]) for a, b in zip(r.track, r.track[1:]))
             missed = goals[reached[0]:]
             turned = sum(math.remainder(b[2] - a[2], math.tau) for a, b in zip(r.track, r.track[1:]))
-            ok = loaded.get('ok') and word.get('ok') and ans.get('ok') and not hit and not r.back and r.vmax <= top + 0.01 and not zone and r.v < 0.02 and (
+            ok = loaded.get('ok') and word.get('ok') and ans.get('ok') and not hit and not r.fell and not r.back and r.vmax <= top + 0.01 and not zone and r.v < 0.02 and (
                 r.way > 0.3 if want == 'safe' else off > 0.5 if want else off < 0.45 and not missed and st.get('state') == 'done')
             bad += not ok
             print('PASS' if ok else 'FAIL', n, f'{time.monotonic() - t0:.0f} s, {way:.1f} m driven, turned {math.degrees(turned):.0f} deg, missed {missed or "nothing"}, {off:.2f} m from the goal, top {r.vmax:.2f} m/s,'
+                  f'{" OVER A " + " ".join(r.fell).upper() if r.fell else ""}'
                   f' on the spot {math.degrees(r.spun):.0f} deg, wall gap {wall[0]:.2f} m, box gap {r.closest:.2f} m,'
                   f' touched {hit[:2] or "nothing"}, no-go {zone[:2] or "never"}, state {st.get("state")} {st.get("reason")}, start {ans.get("ok")} {ans.get("error", "")} {ans.get("reason", "")}',
                   'track', r.track[::20], flush=True)
