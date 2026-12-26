@@ -26,6 +26,21 @@ Re-measured **2026-07-26**; supersedes the 07-21 figures, several of which were 
 
 Decomposition check: `0.130 + 0.430 + 0.170 = 0.730` ✓
 
+**Operator's tape, 2026-12-26** (added beside the July figures, which stay until re-checked):
+
+| Quantity | Value | Note |
+|---|---|---|
+| Length over all, with nudge bar | **0.75 m** | bar front face at x ≈ 0.369 |
+| Top body width | **0.42 m** | July says 0.450. ⬜ Measure again at the widest place; software keeps **0.450** until then |
+| Tyre to tyre, outside | **0.38 m** | |
+| Gap between the tyres, inside | **0.25 m** | with 0.38 outside this agrees with the 0.310 m track |
+| Wheel | 6 inch | |
+| Ground clearance at the link rod | **0.06 m** | the rod joins the two front and the two rear wheels; anything above 5 cm hits it |
+| Top of the lidar | **0.39 m** | |
+| Top of the mast, with antenna | **0.95 m** | higher than what the lidar sees: table edges |
+
+⚠️ Nav2 on Terra still uses front 0.345 (without the nudge bar). Front 0.370 is on branch `map-create` (`161ac7b`), simulator only, NOT installed.
+
 **Footprint in `base_link`** — the plate is the widest and longest extent, so it is the footprint:
 
 ```

@@ -36,7 +36,7 @@ Which program runs on which computer: see [Services](#services-read-from-both-pi
   - `rover_odometry`, `rover_ekf_bridge`, `autonav_mode`: run on the companion
   - `rover_nav2` (Nav2 settings, launch files), `rover_nav_manager` (goals, Start, safety checks): run on ROZ-NAV2
   - `ldlidar_stl_ros2` (D500 lidar driver), `OrbbecSDK_ROS2` (Gemini driver; not in git, installed separately): run on ROZ-NAV2
-  - `ground_hazard` (steps, holes, slopes from the Gemini), `rover_preview`, `rover_preview_layers`, `rover_preview_msgs` (route preview): not running as a service
+  - `ground_hazard` (steps, holes, small and hanging obstacles from the Gemini; 2026-12-26: feeds the planner in the SIMULATOR only, `ROVER_NAV2_GROUND=1`, not installed), `rover_preview`, `rover_preview_layers`, `rover_preview_msgs` (route preview): not running as a service
 - Python service/control packages:
   - `rc_control`
   - `tfmini_sensor`

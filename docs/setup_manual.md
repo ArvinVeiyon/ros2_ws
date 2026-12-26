@@ -835,10 +835,15 @@ floor test recorded the same thing: *"rover-ekf-bridge started → v_xy_valid tr
 > **Measured on Terra 2026-12-26:** disarmed floor test passed (`ready_to_arm` 1 s after the word; uncertainty 0.71 m after 3 min standing, starts low again at
 > the next word; silent at once after a cancel). Armed 25 s in AutoNav without Start: wheels 0 rpm. ⛔ **Not shown: anything while driving.**
 >
-> ⛔ **NO SELF-DRIVEN GOAL YET (Codex NO GO, `~/pxlabs_docs/codex/20261226_010534.md`), although G-Control may offer Start.** Written, unit-tested, ⬜ simulator runs open,
-> **NOT installed** (branch `map-create`): Start only when PX4 really uses the wheel speed (`wheel_speed_not_used`, `bridge_not_running`); `speed_guard.hpp` (overspeed,
-> rolling back, not stopping → zero speed, then disarm); no backwards command; 0.15 m/s for the first drives; `nav-status` → `last_fault`, and a new floor
-> confirmation after every safety stop. ⬜ Then stop tests of about 0.3 m: kill switch, RC to Manual, Stop in G-Control; then 1 m, then 2 m.
+> ⛔ **NO SELF-DRIVEN GOAL HAS BEEN DRIVEN YET, although G-Control may offer Start.** Codex: install GO, stop drives and 1 m goal NO GO until the checks in section 5 of
+> `~/pxlabs_docs/codex/20261226_123150.md` pass. **INSTALLED on both Pis 2026-12-26 12:45** (`9b3d741`, undo tag `before-speed-guard`), simulator runs passed: Start only when PX4
+> really uses the wheel speed (`wheel_speed_not_used`, `bridge_not_running`); `speed_guard.hpp` (overspeed, rolling back, not stopping → zero speed, then disarm); no backwards
+> command; 0.15 m/s for the first drives; `nav-status` → `last_fault`, and a new floor confirmation after every safety stop.
+> **Next, the operator starts each drive:** armed in AutoNav without Start, then stop drives of about 0.3 m (kill switch, RC to Manual, Stop in G-Control; each ≤ 1.0 s and
+> ≤ 0.30 m), then 1 m, then 2 m. Keep G-Control's Radio page closed: during RC calibration PX4 ignores the sticks and the kill switch.
+> **ESC time-out** (300 ms, 2 A on all four, read 2026-12-26): not proven by a test. The operator decided against a CAN interruption test; the ESCs are watched over
+> CAN (`/fmu/out/esc_status`). ⚠️ None of our programs reports ONE missing ESC while its partner on that side still answers; both of a side silent → disarm within 4 s (simulator).
+> **ESC motor current limit** `l_current_max` 25 → 30 A on all four, 2026-12-26 14:53; not driven yet with it.
 
 ⛔ **Start the bridge on the FLOOR only.** Wheels-up + bridge + closed loop is a self-sustaining
 limit cycle that only a disarm stops. The floor confirmation in G-Control is that rule now: **never confirm it on the stands.**
