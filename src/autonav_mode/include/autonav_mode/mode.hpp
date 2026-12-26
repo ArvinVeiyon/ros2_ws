@@ -618,7 +618,7 @@ class AutoNavMode : public px4_ros2::ModeBase {
         });
     _flags_sub = _node.create_subscription<px4_msgs::msg::EstimatorStatusFlags>(
         "/fmu/out/estimator_status_flags", rclcpp::SensorDataQoS(), [this](px4_msgs::msg::EstimatorStatusFlags::UniquePtr m) {
-          _guard->onSpeedSource(m->cs_ev_vel || m->cs_gnss_vel);
+          _guard->onSpeedSource(m->cs_ev_vel);      // looked at only while the bridge sends: then it must be the wheels, whatever GPS says
         });
     _stop_pub = _node.create_publisher<std_msgs::msg::String>("/autonav_mode/safety_stop", 10);
     _guard_timer = _node.create_wall_timer(std::chrono::milliseconds(100), [this]() {

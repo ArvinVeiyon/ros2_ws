@@ -96,7 +96,7 @@ def alive(m):
             for g in m.status_list if g.status not in TERMINAL}
 
 SETUP_NODES = {'rtabmap': ['database_path'], 'map_server': ['yaml_filename'],
-               'autonav_mode': ['motion_permit.required', 'motion_permit.max_speed', 'position_wait.enabled']}
+               'autonav_mode': ['motion_permit.required', 'motion_permit.max_speed', 'position_wait.enabled', 'disarm_guard.enabled']}
 # From the message itself (Jazzy numbers them 200-208), so a Nav2 update cannot silently shift them.
 NAV2_PLAN_ERRORS = {getattr(ComputePathToPose.Result, n): n for n in dir(ComputePathToPose.Result)
                     if n.isupper() and isinstance(getattr(ComputePathToPose.Result, n), int)}
@@ -130,6 +130,7 @@ class NavManager(Node):
         self.core = NavCore(Limits(**p), map_name=self.declare_parameter('map_name', '').value or None)
         # Position display without AutoNav (rover-map loc-start): judges and shows, can never start a drive.
         self.display_only = self.declare_parameter('display_only', False).value is not False
+        self.indoor = self.declare_parameter('indoor', True).value is not False      # false only for a drive on GPS, chosen by the operator
         self.autonav_state = self.declare_parameter('autonav_nav_state', VehicleStatus.NAVIGATION_STATE_EXTERNAL1).value
         self.spool = Path(os.path.expanduser(self.declare_parameter('spool', '~/.nav_manager').value))
         for d in ('cmd', 'reply'):
@@ -436,10 +437,12 @@ class NavManager(Node):
         got = self.setup_of('autonav_mode')
         if not got:
             return 'autonav_not_verified'
-        if len(got) != 3 or got[0] is not True or not finite(got[1]) or got[1] > self.core.limits.max_speed + 1e-6:
+        if len(got) != 4 or got[0] is not True or not finite(got[1]) or got[1] > self.core.limits.max_speed + 1e-6:
             return 'motion_permit_not_enforced'
         if got[2] is not True:
             return 'position_wait_not_enabled'
+        if got[3] is not True:                       # without it nothing disarms and nothing watches the measured speed (Codex 12-26)
+            return 'disarm_guard_not_enabled'
         return None
 
     def check_accepted(self):
@@ -718,7 +721,7 @@ class NavManager(Node):
             inp = replace(inp, setup_problem=self.setup_problem() or self.nogo_problem(inp.pose) or self.revision_problem(),
                           rev=revision.ident(self.accepted))
             why = self.bridge.start_problem(self.bridge_state, now - self.bridge_t, self.gps if now - self.gps_t < 5.0 else None, self.wheels_used(now),
-                                            self.vel_ok and inp.eph is not None)
+                                            self.vel_ok and inp.eph is not None, self.indoor)
             if why:
                 self.reply(rid, {'ok': False, 'error': 'refused', 'reason': why, 'status': self.core.status(now)})
                 self.write_status()

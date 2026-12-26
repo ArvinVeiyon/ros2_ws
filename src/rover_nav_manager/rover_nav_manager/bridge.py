@@ -85,15 +85,16 @@ class BridgeControl:
         self.last_fault = None
         return None
 
-    def start_problem(self, bridge, bridge_age=0.0, gps=False, fused=False, vel_ok=False):
-        """Start: PX4 must drive on a speed that somebody vouches for. Outdoors that is GPS; else the wheels, on THIS confirmation, and PX4 must
+    def start_problem(self, bridge, bridge_age=0.0, gps=False, fused=False, vel_ok=False, indoor=True):
+        """Start: PX4 must drive on a speed that somebody vouches for. indoor (default, every saved map): ALWAYS the wheels on this
+        confirmation; GPS reception in the house vouches for nothing and is refused (Codex 12-26). indoor=False: outdoors that is GPS; else the wheels, on THIS confirmation, and PX4 must
         say itself that it uses them (Codex 12-26: a missing bridge let Start through). A bridge that sends on nobody's word (re-armed before it had
         ended, or this program restarted) is refused outdoors too; its LAST word counts however old: silence is no sign that it has ended."""
         b = bridge or {}
         if b.get('sending') and (self.id is None or b.get('id') != self.id):
             return 'floor_not_confirmed'
         if gps:
-            return None
+            return 'gps_active' if indoor else None
         if gps is None:
             return 'gps_unknown'
         if not bridge or not bridge_age <= BRIDGE_STALE_S:

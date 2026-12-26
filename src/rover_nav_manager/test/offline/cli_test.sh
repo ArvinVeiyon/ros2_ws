@@ -15,14 +15,15 @@ trap cleanup EXIT
 echo "4 1" > $W/px4
 mapdir() { # a copy of house_map_v4 with an explicit "no zones" file
   mkdir -p $W/map; cp $HOME/map_export/house_map_v4/house_map_v4.{png,yaml} $W/map/
+  sed -i 's/^free_thresh:.*/free_thresh: 0.10/' $W/map/house_map_v4.yaml      # this old export says 0.25: grey = never mapped would be free, and the manager refuses that
   echo "{\"map\":\"house_map_v4\",\"map_sha256\":\"$(sha256sum < $W/map/house_map_v4.png | cut -d' ' -f1)\",\"zones\":[]}" > $W/map/nogo.json
   python3 $HOME/ros2_ws/tools/nogo_mask.py $W/map
   python3 -c "import json,sys; sys.path.insert(0,'$SRC'); from rover_nav_manager import revision as r
 json.dump({'accepted_revision': {'db_sha256': 'd'*64, **r.exported('$W/map','house_map_v4')}}, open('$W/map/reloc.json','w'))"; }
 mapdir
 setsid python3 $D/fake_px4.py $W/px4 >$W/px4.log 2>&1 & pids+=($!)
-setsid ros2 launch rover_nav2 nav2_map_nav.launch.py map:=$W/map/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
-setsid ros2 run rover_nav_manager nav_manager --ros-args -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 -p nogo_file:=$W/map/nogo.json -p accepted_file:=$W/map/reloc.json -p map_db_sha256:=$(printf 'd%.0s' $(seq 64)) >$W/mgr.log 2>&1 & pids+=($!)
+setsid env ROVER_NAV2_CONFIG=$SRC/../rover_nav2/config ros2 launch $SRC/../rover_nav2/launch/nav2_map_nav.launch.py map:=$W/map/house_map_v4.yaml >$W/nav2.log 2>&1 & pids+=($!)
+setsid ros2 run rover_nav_manager nav_manager --ros-args -p indoor:=false -p spool:=$NAV_SPOOL -p map_name:=house_map_v4 -p nogo_file:=$W/map/nogo.json -p accepted_file:=$W/map/reloc.json -p map_db_sha256:=$(printf 'd%.0s' $(seq 64)) >$W/mgr.log 2>&1 & pids+=($!)
 for i in $(seq 90); do grep -q "Managed nodes are active" $W/nav2.log && break; sleep 1; done; sleep 4
 setsid bash -c "while sleep 1; do cut -d' ' -f1 /proc/uptime > $NAV_SPOOL/keepalive; done" & pids+=($!)      # G-Control's proven link
 # t <what> <regex the output must match> cmd...

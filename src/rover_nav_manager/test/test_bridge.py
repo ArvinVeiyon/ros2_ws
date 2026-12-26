@@ -222,14 +222,15 @@ def test_start_needs_the_word_and_a_speed_px4_uses():
     s = ready()
     s.armed = True
     s.run()
-    start = lambda br=s.br, age=0.1, gps=False, fused=True, vel=True: s.b.start_problem(br, age, gps, fused, vel)       # noqa: E731
+    start = lambda br=s.br, age=0.1, gps=False, fused=True, vel=True, indoor=True: s.b.start_problem(br, age, gps, fused, vel, indoor)       # noqa: E731
     assert start() is None
     assert start(None) == start(age=3.1) == start(age=float('nan')) == 'bridge_not_running'
     assert start(fused=False) == start(vel=False) == 'wheel_speed_not_used'
     assert start(gps=None) == 'gps_unknown'
     assert start({**s.br, 'reason': 'wheels_swing'}) == 'wheels_swing'
     assert start({'id': '', 'sending': False}) == 'floor_not_confirmed'
-    assert start(None, gps=True) is None and start({'id': '', 'sending': False}, gps=True) is None      # outdoors
+    assert start(None, gps=True, indoor=False) is None and start({'id': '', 'sending': False}, gps=True, indoor=False) is None      # outdoors
+    assert start(gps=True) == start(None, gps=True) == start({'id': '', 'sending': False}, gps=True) == 'gps_active'      # GPS in the house vouches for nothing
     s.b.end(None)
     assert start() == start(gps=True) == start(age=99.0) == 'floor_not_confirmed'
 

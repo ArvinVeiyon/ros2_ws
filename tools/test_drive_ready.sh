@@ -2,7 +2,7 @@
 # The whole chain OFFLINE (domain 42, localhost, throwaway HOME): loc_job.py -> real Nav2 + real manager + fake rover, on an exported map
 # (needs ~/map_export/$MAP from `rover-map map-get`). Nothing reaches the rover. ~2 min.   tools/test_drive_ready.sh [map] [goal x y] [start x,y]
 exec 9>/tmp/loc_tests.lock; flock 9
-set -u; MAP=${1:-Trial_House}; GX=${2:-1.50}; GY=${3:--2.50}; export FAKE_MAP=$MAP FAKE_START=${4:--0.50,-2.60}   # large room: in the small one Terra has no room to turn
+set -u; MAP=${1:-Trial_House}; GX=${2:-1.50}; GY=${3:--2.50}; export FAKE_INDOOR=1 FAKE_MAP=$MAP FAKE_START=${4:--0.50,-2.60}   # large room: in the small one Terra has no room to turn
 export ROS_DOMAIN_ID=42 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 T=$(mktemp -d); H=$(cd "$(dirname "$0")" && pwd); W=$(cd $H/.. && pwd); REAL=$HOME
 set +u; source /opt/ros/jazzy/setup.bash; source $REAL/ros2_ws/install/setup.bash; set -u
@@ -51,6 +51,9 @@ for i in $(seq 60); do grep -q "Managed nodes are active" $T/loc/nav2.log && bre
 ok '"path":\[' 'route to the goal' $C cmd "{\"cmd\":\"plan\",\"goal\":{\"x\":$GX,\"y\":$GY}}" 20
 ok '"ok":true' 'goal is loaded' $C cmd "{\"cmd\":\"load\",\"kind\":\"goto\",\"goal\":{\"x\":$GX,\"y\":$GY}}"
 ok 'px4_not_in_autonav' 'Start in Manual is refused' start
+echo "23 2" > $T/px4; sleep 1; ok 'floor_not_confirmed' 'Start without "Terra is on the floor" is refused' start; echo "4 1" > $T/px4; sleep 1
+pid() { $C status | python3 -c "import json,sys; print(json.load(sys.stdin)['plan']['plan_id'])"; }
+ok '"ok":true' 'Terra is on the floor' $C cmd "{\"cmd\":\"floor\",\"plan_id\":\"$(pid)\",\"on_floor\":true}"; sleep 3
 echo "23 2" > $T/px4; sleep 1; (timeout 20 ros2 topic echo --csv /cmd_vel geometry_msgs/msg/Twist > $T/cmd.csv 2>/dev/null &)
 sleep 3; ok '"ok":true' 'Start armed in AutoNav' start; for i in 1 2 3 4 5 6; do beat; sleep 0.7; done
 ok '^running' 'running' st

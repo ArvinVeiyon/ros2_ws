@@ -252,6 +252,7 @@ def main(folder, zones, *scen):
         S.append((f[0], [float(v) for v in f[1].split(',')], [[float(v) for v in x.split(',')] for x in f[2].split(';')],
                   [x for x in f[3:] if ',' in x], next((x for x in f[3:] if x in ('blocked', 'safe')), '')))
     place(S[0][1])
+    r.indoors()                                          # as in the house: no GPS, the wheels only after the operator's word
     procs = [subprocess.Popen(c, stdout=open(T / f'{n}.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True) for n, c in (
         ('nav2', ['ros2', 'launch', str(SRC / 'rover_nav2/launch/nav2_map_nav.launch.py'), f'map:={T}/{name}.yaml']),
         ('mgr', [sys.executable, '-c', 'from rover_nav_manager.node import main; main()', '--ros-args', '-p', f'spool:={T}/spool', '-p', f'map_name:={name}', '-p',
@@ -296,35 +297,42 @@ def main(folder, zones, *scen):
             spin(4)
             steps = [{'x': a[0], 'y': a[1]} for a in goals]
             loaded = cmd(cmd='load', kind='goto', goal=steps[0]) if len(steps) == 1 else cmd(cmd='load', kind='mission', steps=steps)
+            word = cmd(cmd='floor', plan_id=loaded.get('plan_id'), on_floor=True)
+            spin(2)
             r.nav, r.arm = 23, 2
             spin(1)
             r.boxes = [box(a) for a in boxes]
             spin(3)                                      # what stands there is seen before Start
             r.track, r.vmax, r.back, r.closest, r.spun, wall = [], 0.0, False, 9.0, 0.0, [9.0]
-            hit, zone, st = [], [], status()
+            hit, zone, st, reached = [], [], status(), [0]
             ans = cmd(cmd='start', plan_id=(st.get('plan') or {}).get('plan_id') or 'none', stop_seq=st.get('stop_seq'), epoch=st['position']['epoch'],
                       sha256=st['position']['reference_id'])
             t0 = time.monotonic()
             over = lambda: status().get('state') not in ('running', 'loaded', 'waiting_start') or status().get('reason') not in (None, '')
 
-            def done():
+            def look():
                 r.closest, wall[0] = min(r.closest, r.gap()), min(wall[0], r.wall_gap())
                 bad_zone = z.body_in((r.odom[0], r.odom[1], r.yaw))
                 if bad_zone:
                     zone.append((bad_zone, round(r.odom[0], 2), round(r.odom[1], 2)))
+                if reached[0] < len(goals) and math.dist(goals[reached[0]], r.odom[:2]) <= 0.45:      # in this order
+                    reached[0] += 1
+
+            def done():
+                look()
                 if r.touches():
                     hit.append((round(r.odom[0], 2), round(r.odom[1], 2)))
                 return time.monotonic() - t0 > 2 and over()
             long = sum(math.dist(a, b) for a, b in zip([s[:2], *goals], goals))
             spin(60 + 3 * long / top, done)
             st = status()
-            spin(1)                                      # let it come to rest
+            spin(1, look)                                # let it come to rest; look() returns None: watched to the end
             off = math.dist(r.odom[:2], g)
             way = sum(math.dist(a[:2], b[:2]) for a, b in zip(r.track, r.track[1:]))
-            missed = [a for a in goals if min((math.dist(a, t[:2]) for t in r.track), default=9) > 0.45]
+            missed = goals[reached[0]:]
             turned = sum(math.remainder(b[2] - a[2], math.tau) for a, b in zip(r.track, r.track[1:]))
-            ok = loaded.get('ok') and ans.get('ok') and not hit and not r.back and r.vmax <= top + 0.01 and not zone and not missed and (
-                r.way > 0.3 and r.v < 0.02 if want == 'safe' else off > 0.5 and r.v < 0.02 if want else off < 0.45)
+            ok = loaded.get('ok') and word.get('ok') and ans.get('ok') and not hit and not r.back and r.vmax <= top + 0.01 and not zone and r.v < 0.02 and (
+                r.way > 0.3 if want == 'safe' else off > 0.5 if want else off < 0.45 and not missed and st.get('state') == 'done')
             bad += not ok
             print('PASS' if ok else 'FAIL', n, f'{time.monotonic() - t0:.0f} s, {way:.1f} m driven, turned {math.degrees(turned):.0f} deg, missed {missed or "nothing"}, {off:.2f} m from the goal, top {r.vmax:.2f} m/s,'
                   f' on the spot {math.degrees(r.spun):.0f} deg, wall gap {wall[0]:.2f} m, box gap {r.closest:.2f} m,'

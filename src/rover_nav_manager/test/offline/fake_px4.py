@@ -7,6 +7,7 @@ State comes from files, read every tick:
   <file>.fix  absent = every frame has an accepted match · 'none' = frames without a match · 'off' = RTAB-Map
               silent · 'restart' = no match and ref_id back to 1
 safety_test.py drives the same FakeRover directly. TF is DYNAMIC (map->odom, odom->base_link), as on the rover."""
+import json
 import math
 import os
 import sys
@@ -17,7 +18,7 @@ from px4_msgs.msg import EstimatorStatusFlags, VehicleLocalPosition, VehicleStat
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 from rtabmap_msgs.msg import Info
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 from tf2_ros import TransformBroadcaster
 
 assert os.environ.get('ROS_DOMAIN_ID') in ('42', '43') and os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') == 'LOCALHOST'
@@ -50,6 +51,7 @@ class FakeRover:
         self.autonav.declare_parameter('motion_permit.required', required)
         self.autonav.declare_parameter('motion_permit.max_speed', 0.15)
         self.autonav.declare_parameter('position_wait.enabled', True)
+        self.autonav.declare_parameter('disarm_guard.enabled', True)
         if required:                                 # like the real one
             self.autonav.create_subscription(Header, '/nav_manager/motion_permit', lambda _: None, 10)
 
@@ -58,6 +60,20 @@ class FakeRover:
         self.rt.declare_parameter('database_path', f'/maps/{map_name}.db')
         self.pi = self.rt.create_publisher(Info, '/info', 10)
         self.pp = self.rt.create_publisher(PoseWithCovarianceStamped, '/localization_pose', 10)
+
+    def indoors(self):
+        """No GPS: rover_ekf_bridge as gate.hpp does it. PX4 uses the wheels only while it sends."""
+        self.gps, self.req, self.word = False, 'off:', ''
+        self.n.create_subscription(Header, '/nav_manager/bridge_request', lambda m: setattr(self, 'req', m.frame_id), 10)
+        bp = self.n.create_publisher(String, '/rover_ekf_bridge/state', 1)
+
+        def step():
+            what, i = self.req.split(':')
+            if self.arm != 2:
+                self.word = i if what == 'on' else ''
+            self.fused = bool(self.word)
+            bp.publish(String(data=json.dumps({'id': self.word, 'sending': self.fused, 'reason': '' if self.fused else 'not_asked'})))
+        self.n.create_timer(0.2, step)
 
     odom_on = True                       # False = the wheels' TF stops
 
@@ -119,6 +135,8 @@ def main():
         if mode == 'restart':
             r.ref = 0
     r.n.create_timer(0.1, read)
+    if os.environ.get('FAKE_INDOOR') == '1':
+        r.indoors()
     ex = SingleThreadedExecutor()
     for n in r.nodes():
         ex.add_node(n)

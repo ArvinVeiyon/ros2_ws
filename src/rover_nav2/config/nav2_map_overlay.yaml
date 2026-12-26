@@ -122,7 +122,7 @@ controller_server:
       regulated_linear_scaling_min_radius: 0.60
       regulated_linear_scaling_min_speed: 0.15
       use_cost_regulated_linear_velocity_scaling: false
-      min_approach_linear_velocity: 0.15 # not lower: 0.10 m/s is about 180 ERPM, where the ESCs turn a command into zero
+      min_approach_linear_velocity: 0.15 # as max_speed; Terra did drive at a 0.10 command (12-20)
       approach_velocity_scaling_dist: 0.50
 
 map_server:

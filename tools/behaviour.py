@@ -1,53 +1,81 @@
 #!/usr/bin/env python3
-"""How the rover behaved in one drive, with the same measures for the simulator and for Terra. Reads files only.
-  behaviour.py FILE ...        *.ulg = PX4's log (simulator: true speed; Terra: wheel speed from the ESCs), *.json = tools/speed_command_test.py
-Per file: start delay (command -> 0.05 m/s), mean / peak / spread while commanded, then after the last command: time to rest and way."""
+"""How the rover behaved in one drive, measured alike for the simulator and for Terra. Reads files only.
+  behaviour.py FILE ...        *.ulg = PX4's log (simulator: true speed; Terra: the four wheels from esc_status), *.json = tools/speed_command_test.py
+Drive: start_s (command -> 0.05 m/s), mean / peak / spread from the first command on.
+Stop:  begins with the FIRST of: zero command, kill, AutoNav left, disarmed (stop_by). rest_s = until every wheel stays below 0.03 m/s for 3 s,
+       way_m = all metres driven after it (backwards counts too), furthest_m = furthest from the stop point.
+verdict: PASS / FAIL against 1.0 s and 0.30 m, or NOT MEASURED with the reason. Missing data is never a good stop (Codex 12-26).
+⚠️ On Terra these are WHEELS: a sliding rover does not show. Hold it against the lidar. Whether the stop began when the operator pressed is not in here either."""
 import json, os, sys
 import numpy as np
 MS_PER_RPM = 0.0028        # wheel rpm as PX4 logs it -> m/s, from Terra's drive of 12-20
+REST, STILL_S, GAP_S, MAX_S, MAX_M = 0.03, 3.0, 0.3, 1.0, 0.30
+
+
+def first(t, flag):
+    i = np.flatnonzero(flag)
+    return float(t[i[0]]) if len(i) else None
 
 
 def ulg(p):
     from pyulog import ULog
     D = {d.name: d.data for d in ULog(p).data_list if d.multi_id == 0}
-    s, st = D['rover_speed_setpoint'], D['vehicle_status']
+    s, st = D['rover_speed_setpoint'], D['vehicle_status']; T = st['timestamp'] / 1e6
     if 'vehicle_local_position_groundtruth' in D:
-        g = D['vehicle_local_position_groundtruth']; t, v, src = g['timestamp'] / 1e6, g['vx'] * np.cos(g['heading']) + g['vy'] * np.sin(g['heading']), 'simulator, true speed'
+        g = D['vehicle_local_position_groundtruth']; t, src = g['timestamp'] / 1e6, 'simulator, true speed'
+        W = (g['vx'] * np.cos(g['heading']) + g['vy'] * np.sin(g['heading']))[:, None]
     else:
-        e = D['esc_status']; t, src = e['timestamp'] / 1e6, 'Terra, wheel speed'
-        v = np.mean([e[f'esc[{i}].esc_rpm'] for i in range(4)], axis=0) * MS_PER_RPM
-    a = st['arming_state'] == 2; nav = st['nav_state'] == 23; T = st['timestamp'] / 1e6
-    i = np.clip(np.searchsorted(T, s['timestamp'] / 1e6) - 1, 0, None)
+        e = D['esc_status']; t, src = e['timestamp'] / 1e6, 'Terra, four wheels'
+        W = np.stack([e[f'esc[{i}].esc_rpm'] * MS_PER_RPM for i in range(4)], 1).astype(float)
+        for i in range(4):                                 # a silent ESC keeps its last value: that is no measurement
+            W[e['timestamp'] - e[f'esc[{i}].timestamp'] > GAP_S * 1e6, i] = np.nan
+    a, nav = st['arming_state'] == 2, st['nav_state'] == 23; ts, i = s['timestamp'] / 1e6, np.clip(np.searchsorted(T, s['timestamp'] / 1e6) - 1, 0, None)
     sp = np.where(a[i] & nav[i], np.nan_to_num(s['speed_body_x']), 0.0)
-    end = T[np.flatnonzero(a)[-1] + 1] if a.any() and np.flatnonzero(a)[-1] + 1 < len(T) else None
-    left = T[np.flatnonzero(a & nav)[-1] + 1] if (a & nav).any() and np.flatnonzero(a & nav)[-1] + 1 < len(T) else None
-    k = D.get('actuator_armed', {}); names = [n for n in ('kill', 'manual_lockdown', 'lockdown') if n in k]      # a kill cuts the motors, PX4 stays in AutoNav
-    for n in names:
-        h = np.flatnonzero(k[n])
-        if len(h) and left is None: left = k['timestamp'][h[0]] / 1e6
-    return src, t, v, s['timestamp'] / 1e6, sp, end, left
+    on = first(ts, np.abs(sp) > 0.01); ev = {}
+    if on is not None:
+        ev = {'disarmed': first(T, (T > on) & ~a), 'autonav_left': first(T, (T > on) & ~nav)}
+        k = D.get('actuator_armed', {})
+        for n in ('kill', 'manual_lockdown', 'lockdown'):
+            if n in k: ev['kill'] = first(k['timestamp'] / 1e6, (k['timestamp'] / 1e6 > on) & (k[n] > 0)); break
+    return src, t, W, ts, sp, ev
 
 
 def js(p):
     S = json.load(open(p))['samples']; t = np.array([x['t'] for x in S])
-    return 'Terra, wheel odometry', t, np.array([x['odom_v'] for x in S]), t, np.nan_to_num(np.array([x['sp'] if x['sp'] is not None else 0 for x in S], float)), None, None
+    return 'Terra, wheel odometry', t, np.array([[x['odom_v']] for x in S], float), t, np.array([x['sp'] or 0.0 for x in S], float), {}
 
 
-def one(p):
-    src, t, v, ts, sp, dis, left = (js if p.endswith('.json') else ulg)(p)
-    on = np.flatnonzero(np.abs(sp) > 0.01); r = dict(file=os.path.basename(p), source=src)
-    if not len(on): return {**r, 'commanded': 0.0, 'peak': round(float(np.abs(v).max()), 3)}
-    t0, t1 = ts[on[0]], ts[on[-1]]
-    if left is not None: t1 = min(t1, left)            # taken away by a mode change, a kill or a disarm
-    go = t[(t >= t0) & (np.abs(v) > 0.05)]; run = v[(t >= t0 + 1) & (t <= t1)]; aft = (t >= t1); ta, va = t[aft], v[aft]
-    r.update(commanded=round(float(np.median(sp[on])), 2), start_s=round(float(go[0] - t0), 2) if len(go) else None, drive_s=round(float(t1 - t0), 1),
-             mean=round(float(run.mean()), 3), peak=round(float(run.max()), 3), spread=round(float(run.std()), 3), standing_pct=round(100 * float((run < 0.02).mean())))
-    mv = np.flatnonzero(np.abs(va) > 0.03)
-    r.update(speed_at_stop=round(float(v[t <= t1][-5:].mean()), 3), rest_s=round(float(ta[mv[-1]] - t1), 2) if len(mv) else 0.0,
-             way_m=round(float(np.sum(va[:-1] * np.diff(ta))), 3), recorded_after_s=round(float(ta[-1] - t1), 1) if len(ta) else 0, disarm_s=None if dis is None else round(float(dis - t1), 2))
-    return r
+def measure(src, t, W, ts, sp, ev):
+    r = dict(source=src); on = np.flatnonzero(np.abs(sp) > 0.01); v = np.nanmean(W, 1) if W.size else np.array([])
+    if not len(on): return {**r, 'commanded': 0.0, 'peak': round(float(np.nanmax(np.abs(W))), 3), 'verdict': 'no drive'}
+    t0 = ts[on[0]]; z = np.flatnonzero((ts > ts[on[-1]]) & (np.abs(sp) <= 0.01)); ev = {**ev, 'zero_command': float(ts[z[0]]) if len(z) else None}
+    ev = {k: x for k, x in ev.items() if x is not None and x > t0}
+    by = min(ev, key=ev.get) if ev else None; t1 = ev[by] if by else float(t[-1])
+    go = first(t, (t >= t0) & (np.abs(v) > 0.05)); run = v[(t >= t0) & (t <= t1)]
+    if not len(run): return {**r, 'verdict': 'NOT MEASURED: no speed during the drive'}
+    r.update(commanded=round(float(np.median(sp[on])), 2), start_s=None if go is None else round(go - t0, 2), drive_s=round(float(t1 - t0), 1), mean=round(float(np.nanmean(run)), 3),
+             peak=round(float(np.nanmax(run)), 3), spread=round(float(np.nanstd(run)), 3), standing_pct=round(100 * float(np.nanmean(run < 0.02))), stop_by=by)
+    if by is None: return {**r, 'verdict': 'NOT MEASURED: no stop in this file'}
+    if 'disarmed' in ev: r['disarm_s'] = round(ev['disarmed'] - t1, 2)
+    m = t >= t1; ta, wa = t[m], W[m]; before = t[t < t1]
+    if len(ta) < 5: return {**r, 'verdict': 'NOT MEASURED: the recording ends with the stop'}
+    if not len(before) or ta[0] - before[-1] > GAP_S: return {**r, 'verdict': 'NOT MEASURED: gap at the stop'}
+    r['speed_at_stop'] = round(float(np.nanmean(v[t < t1][-5:])), 3)
+    if not r['speed_at_stop'] > 0.05: return {**r, 'verdict': 'NOT MEASURED: it was not driving when it was stopped'}
+    fast = ~(np.nanmax(np.abs(np.where(np.isfinite(wa), wa, 9.0)), 1) <= REST); start = ta[0]; rest = None      # a missing wheel counts as turning
+    for i in range(len(ta)):
+        if fast[i] or (i and ta[i] - ta[i - 1] > GAP_S): start = None
+        elif start is None or i == 0: start = ta[i]
+        if start is not None and ta[i] - start >= STILL_S: rest = start; break
+    end = rest if rest is not None else ta[-1]; q = (ta <= end + STILL_S); d = np.diff(ta[q]); x = v[m][q][:-1] * d
+    r.update(way_m=round(float(np.nansum(np.abs(x))), 3), furthest_m=round(float(np.nanmax(np.abs(np.cumsum(x)))), 3) if len(x) else 0.0)
+    if rest is None: return {**r, 'verdict': f'NOT MEASURED: no {STILL_S:.0f} s of complete rest in the {ta[-1] - t1:.1f} s after the stop'}
+    r['rest_s'] = round(float(rest - t1), 2)
+    return {**r, 'verdict': 'PASS' if r['rest_s'] <= MAX_S and r['way_m'] <= MAX_M else 'FAIL'}
 
 
 if __name__ == '__main__':
-    R = [one(p) for p in sys.argv[1:]]; K = list(dict.fromkeys(k for r in R for k in r))
-    for r in R: print('  '.join(f'{k}={r[k]}' for k in K if k in r))
+    for p in sys.argv[1:]:
+        try: r = measure(*(js if p.endswith('.json') else ulg)(p))
+        except (KeyError, ValueError, OSError) as e: r = {'verdict': f'NOT MEASURED: {type(e).__name__} {e}'}
+        print(os.path.basename(p), '  '.join(f'{k}={x}' for k, x in r.items()))

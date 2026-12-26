@@ -13,7 +13,7 @@ index b510229bc0..2cd48cb818 100644
  		}
  	}
 diff --git a/src/modules/simulation/simulator_sih/sih.cpp b/src/modules/simulation/simulator_sih/sih.cpp
-index d6227ed4fa..d17215df28 100644
+index d6227ed4fa..44b3fd1dd2 100644
 --- a/src/modules/simulation/simulator_sih/sih.cpp
 +++ b/src/modules/simulation/simulator_sih/sih.cpp
 @@ -302,10 +302,14 @@ void Sih::init_variables()
@@ -72,6 +72,18 @@ index d6227ed4fa..d17215df28 100644
  		F_y = _MASS * a_y; // Lateral force [N]
  		M_z = _sih_izz.get() * psi_dot_dot; // [Nm] Yaw moment
  	}
+@@ -620,8 +629,9 @@ void Sih::reconstruct_sensors_signals(const hrt_abstime &time_now_us)
+ 	Vector3f gyro_noise;
+ 
+ 	if (_T_B.longerThan(FLT_EPSILON)) {
+-		accel_noise = noiseGauss3f(0.5f, 1.7f, 1.4f);
+-		gyro_noise = noiseGauss3f(0.14f, 0.07f, 0.03f);
++		// Rover on a floor, not a multirotor in flight: set so that EKF minus wheel speed is as on Terra (12-20: std 0.05, max 0.14 m/s)
++		accel_noise = noiseGauss3f(0.5f, 0.5f, 0.5f);
++		gyro_noise = noiseGauss3f(0.03f, 0.03f, 0.03f);
+ 
+ 	} else {
+ 		// Lower noise when not armed
 diff --git a/src/modules/uxrce_dds_client/dds_topics.yaml b/src/modules/uxrce_dds_client/dds_topics.yaml
 index b284acb8e3..4301af0848 100644
 --- a/src/modules/uxrce_dds_client/dds_topics.yaml

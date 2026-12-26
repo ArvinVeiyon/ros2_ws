@@ -7,9 +7,11 @@ SIM = os.path.expanduser('~/sim'); B = SIM + '/px4/build/px4_sitl_default'; INST
 sys.path.insert(0, os.path.realpath(__file__).split('/autonav_mode/')[0] + '/rover_nav_manager')
 from rover_nav_manager.bridge import Slip  # noqa: E402
 CASES = ['dies_before_autonav', 'silent', 'drive_manager_dies', 'slip', 'swing', 'air', 'bridge_dies', 'bridge_restarts', 'px4_restarts', 'fresh_start', 'wheels_silent',
-         'unused', 'too_fast', 'backwards_cmd', 'rolls_back', 'no_stop', 'stop_button', 'stop_manual', 'stop_kill']      # no curves: this body drives straight only
+         'unused', 'fast_at_start', 'too_fast', 'backwards_cmd', 'rolls_back', 'no_stop', 'stop_button', 'stop_manual', 'stop_kill']      # no curves: this body drives straight only
 MAPPED = CASES[CASES.index('unused'):]          # as on a saved map: motion permit, 0.15 m/s
 
+
+BRIDGE_ARGS = ['--ros-args', '-p', 'velocity_variance:=' + os.environ['BRIDGE_VAR']] if os.environ.get('BRIDGE_VAR') else []      # to try another trust in the wheels; Terra: 0.05
 
 class World:
     """In THIS process (one per case): the rover's wheels, Nav2's command, the manager's request."""
@@ -69,6 +71,12 @@ def mapped(name, w, d, armed, sh, val, wait, chk, why, out):
     """Saved-map drives at 0.15 m/s. Distances are the simulated rover's, NOT Terra's."""
     log = lambda: open(d + '/mode.log').read()
     dist = lambda a, b: ((a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** .5
+    if name == 'fast_at_start':                             # before the position wait lets anything drive: the guard must not sleep then (Codex 12-26)
+        t0 = time.monotonic(); w.fake = 0.60; on = next(t for t, n, a in w.nav if a == 2)
+        while not any(t > t0 and a == 1 for t, _, a in w.nav) and time.monotonic() - t0 < 12: time.sleep(.02)
+        off = next((t for t, _, a in w.nav if t > t0 and a == 1), None); out.update(armed_for=round(t0 - on, 2), disarmed_after=off and round(off - t0, 2), seen_after=round(w.stops[0][0] - t0, 2) if w.stops else None)
+        chk(off is not None, 'NOT DISARMED'); chk(w.stops and w.stops[0][1]['reason'] == 'overspeed', f'another reason {w.stops[:1]}'); chk(w.stops and w.stops[0][0] - on < 1.5, 'only seen after the old blind time')
+        return why, out
     time.sleep(4); w.permit = True
     if name == 'backwards_cmd':
         w.cmd = -0.3; w.wz = 0.5; p = w.path[-1]; lo = 0.0; t0 = time.monotonic()
@@ -92,10 +100,10 @@ def mapped(name, w, d, armed, sh, val, wait, chk, why, out):
     else:
         time.sleep(4)
         if name == 'stop_manual': out['manual_after'] = next((round(t - t0, 2) for t, n, _ in w.nav if t > t0 and n == 0), None); chk(w.nav[-1][1:] == (0, 2) and out['manual_after'] is not None, 'Manual was not taken')
-    time.sleep(1); rows = [r for r in w.path if r[0] >= t0]; end = rows[-1]
+    time.sleep(3.5); rows = [r for r in w.path if r[0] >= t0]; end = rows[-1]
     rest = next((b[0] for a, b in zip(rows[-2::-1], rows[:0:-1]) if abs(a[3]) > .03), t0)      # at rest: never above 0.03 m/s again
-    out.update(rest_after=round(rest - t0, 2), way=round(dist(p, end), 2)); chk(out['way'] < .6, 'rolled too far')
-    if not text: chk(out['rest_after'] < 1.5 and out['way'] < .3, 'stop too late')
+    out.update(rest_after=round(rest - t0, 2), way=round(sum(dist(a, b) for a, b in zip(rows, rows[1:])), 2)); chk(out['way'] < .6, 'rolled too far')
+    if not text: chk(out['rest_after'] < 1.0 and out['way'] < .3, 'stop too late')
     return why, out
 
 
@@ -137,7 +145,7 @@ def case(name, inst):
         start('agent', ['MicroXRCEAgent', 'udp4', '-p', str(port)]); px4()
         wait('px4 up', lambda: val('vehicle_status', 'nav_state') != '', 25)
         w = World(inst, sh, name); w.stick = name == 'stop_manual'
-        start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge'])
+        start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge', *BRIDGE_ARGS])
         mode = lambda: start('mode', [f'{INST}/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', p] for p in ('position_wait.enabled:=true', 'collision.enabled:=false', 'disarm_guard.enabled:=true') + (('motion_permit.required:=true', 'motion_permit.max_speed:=0.15') if name in MAPPED else ())), []))
         mode()
         wait('AutoNav registered', lambda: 'AutoNav' in sh('commander', 'status'), 25)
@@ -188,7 +196,7 @@ def case(name, inst):
             if name == 'wheels_silent': w.quiet = True
             else: os.killpg(procs['bridge'].pid, signal.SIGKILL)
             t0 = time.monotonic(); vm = 0.0
-            if name == 'bridge_restarts': time.sleep(1); start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge'])
+            if name == 'bridge_restarts': time.sleep(1); start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge', *BRIDGE_ARGS])
             while armed() and time.monotonic() - t0 < 25: vm = max(vm, abs(w.v)); time.sleep(.1)
             out.update(disarmed_after=round(time.monotonic() - t0, 1), v_max=round(vm, 2)); chk(not armed(), 'NOT DISARMED'); chk(vm < v0 + 0.08, 'ran away'); chk(out['disarmed_after'] < 4, 'late')
         elif name == 'px4_restarts':

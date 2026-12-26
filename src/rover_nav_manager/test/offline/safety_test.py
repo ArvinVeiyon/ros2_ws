@@ -204,7 +204,7 @@ def main():
     mgr = subprocess.Popen(['ros2', 'run', 'rover_nav_manager', 'nav_manager', '--ros-args', '-p', 'spool:=' + SPOOL,
                             '-p', 'map_name:=house_map_v4', '-p', f'nogo_file:={MAPS}/nogo.json',
                             '-p', f'map_image:={MAPS}/m.png', '-p', f'accepted_file:={MAPS}/reloc.json',
-                            '-p', 'map_db_sha256:=' + DB], stdout=log, stderr=log, start_new_session=True)
+                            '-p', 'map_db_sha256:=' + DB, '-p', 'indoor:=false'], stdout=log, stderr=log, start_new_session=True)
 
     def driving(t=1.0):
         a = len(permits)
@@ -337,7 +337,7 @@ def main():
             sp = W + '/spool_display'
             d = subprocess.Popen(['ros2', 'run', 'rover_nav_manager', 'nav_manager', '--ros-args', '-r', '__node:=display',
                                   '-p', 'spool:=' + sp, '-p', 'map_name:=house_map_v4', '-p', f'nogo_file:={MAPS}/nogo.json',
-                                  '-p', f'map_image:={MAPS}/m.png', '-p', 'display_only:=true'], stdout=log, stderr=log,
+                                  '-p', f'map_image:={MAPS}/m.png', '-p', 'display_only:=true', '-p', 'indoor:=false'], stdout=log, stderr=log,
                                  start_new_session=True)
             ready()
             ok = False
@@ -389,7 +389,9 @@ def main():
             r.autonav.set_parameters([Parameter('motion_permit.max_speed', value=0.15),
                                       Parameter('position_wait.enabled', value=False)])
             check('position wait off: refused', wait(lambda s: s['setup_problem'] == 'position_wait_not_enabled', 5))
-            r.autonav.set_parameters([Parameter('position_wait.enabled', value=True)])
+            r.autonav.set_parameters([Parameter('position_wait.enabled', value=True), Parameter('disarm_guard.enabled', value=False)])
+            check('disarm guard off: refused', wait(lambda s: s['setup_problem'] == 'disarm_guard_not_enabled', 5))
+            r.autonav.set_parameters([Parameter('disarm_guard.enabled', value=True)])
 
             print('B2. no-go zones')
             ready()
