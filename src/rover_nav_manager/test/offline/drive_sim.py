@@ -317,11 +317,11 @@ def main(folder, zones, *scen):
                     zone.append((bad_zone, round(r.odom[0], 2), round(r.odom[1], 2)))
                 if reached[0] < len(goals) and math.dist(goals[reached[0]], r.odom[:2]) <= 0.45:      # in this order
                     reached[0] += 1
+                if r.touches():
+                    hit.append((round(r.odom[0], 2), round(r.odom[1], 2)))
 
             def done():
                 look()
-                if r.touches():
-                    hit.append((round(r.odom[0], 2), round(r.odom[1], 2)))
                 return time.monotonic() - t0 > 2 and over()
             long = sum(math.dist(a, b) for a, b in zip([s[:2], *goals], goals))
             spin(60 + 3 * long / top, done)

@@ -9,7 +9,7 @@ verdict: PASS / FAIL against 1.0 s and 0.30 m, or NOT MEASURED with the reason. 
 import json, os, sys
 import numpy as np
 MS_PER_RPM = 0.0028        # wheel rpm as PX4 logs it -> m/s, from Terra's drive of 12-20
-REST, STILL_S, GAP_S, MAX_S, MAX_M = 0.03, 3.0, 0.3, 1.0, 0.30
+REST, STILL_S, GAP_S, MAX_S, MAX_M = 0.03, 3.0, 0.2, 1.0, 0.30
 
 
 def first(t, flag):
@@ -48,7 +48,7 @@ def js(p):
 def measure(src, t, W, ts, sp, ev):
     r = dict(source=src); on = np.flatnonzero(np.abs(sp) > 0.01); v = np.nanmean(W, 1) if W.size else np.array([])
     if not len(on): return {**r, 'commanded': 0.0, 'peak': round(float(np.nanmax(np.abs(W))), 3), 'verdict': 'no drive'}
-    t0 = ts[on[0]]; z = np.flatnonzero((ts > ts[on[-1]]) & (np.abs(sp) <= 0.01)); ev = {**ev, 'zero_command': float(ts[z[0]]) if len(z) else None}
+    t0 = ts[on[0]]; z = np.flatnonzero((ts > t0) & (np.abs(sp) <= 0.01)); ev = {**ev, 'zero_command': float(ts[z[0]]) if len(z) else None}      # the FIRST zero; a command after it is told below
     ev = {k: x for k, x in ev.items() if x is not None and x > t0}
     by = min(ev, key=ev.get) if ev else None; t1 = ev[by] if by else float(t[-1])
     go = first(t, (t >= t0) & (np.abs(v) > 0.05)); run = v[(t >= t0) & (t <= t1)]
@@ -62,16 +62,20 @@ def measure(src, t, W, ts, sp, ev):
     if not len(before) or ta[0] - before[-1] > GAP_S: return {**r, 'verdict': 'NOT MEASURED: gap at the stop'}
     r['speed_at_stop'] = round(float(np.nanmean(v[t < t1][-5:])), 3)
     if not r['speed_at_stop'] > 0.05: return {**r, 'verdict': 'NOT MEASURED: it was not driving when it was stopped'}
+    if np.any(np.abs(sp[ts > t1]) > 0.01) and by == 'zero_command': return {**r, 'verdict': 'NOT MEASURED: the command came back after the stop'}
     fast = ~(np.nanmax(np.abs(np.where(np.isfinite(wa), wa, 9.0)), 1) <= REST); start = ta[0]; rest = None      # a missing wheel counts as turning
     for i in range(len(ta)):
         if fast[i] or (i and ta[i] - ta[i - 1] > GAP_S): start = None
         elif start is None or i == 0: start = ta[i]
         if start is not None and ta[i] - start >= STILL_S: rest = start; break
-    end = rest if rest is not None else ta[-1]; q = (ta <= end + STILL_S); d = np.diff(ta[q]); x = v[m][q][:-1] * d
+    end = rest if rest is not None else ta[-1]; q = (ta <= end + STILL_S); tq = np.r_[t1, ta[q]]; d = np.diff(tq)
+    top = np.nanmax(np.abs(wa[q]), 1) * np.sign(np.nan_to_num(v[m][q])); x = top * d               # the fastest wheel, from the stop itself on
+    hole = bool(np.any(d > GAP_S)) or not np.isfinite(wa[q]).all()                               # every wheel, all the way to the end of the rest
     r.update(way_m=round(float(np.nansum(np.abs(x))), 3), furthest_m=round(float(np.nanmax(np.abs(np.cumsum(x)))), 3) if len(x) else 0.0)
     if rest is None: return {**r, 'verdict': f'NOT MEASURED: no {STILL_S:.0f} s of complete rest in the {ta[-1] - t1:.1f} s after the stop'}
     r['rest_s'] = round(float(rest - t1), 2)
-    return {**r, 'verdict': 'PASS' if r['rest_s'] <= MAX_S and r['way_m'] <= MAX_M else 'FAIL'}
+    if hole: return {**r, 'verdict': 'NOT MEASURED: a gap or a silent wheel between the stop and the end of the rest'}
+    return {**r, 'verdict': 'PASS' if rest - t1 <= MAX_S and float(np.nansum(np.abs(x))) <= MAX_M else 'FAIL'}
 
 
 if __name__ == '__main__':

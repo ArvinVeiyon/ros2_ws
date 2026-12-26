@@ -46,3 +46,16 @@ def test_moves_again_later():
 
 def test_standing_before_the_stop():
     assert 'not driving' in run(v=0.0)['verdict']
+
+
+def test_codex_second_review():                       # each of these was a PASS before
+    def gap(t, W): k = (t < 5.06) | (t > 5.48); return t[k], W[k]
+    def wheel(t, W): W = W.copy(); W[(t >= 5.0) & (t < 5.55), 2] = np.nan; return t, W
+    assert 'NOT MEASURED' in run(edit=gap)['verdict'] and 'NOT MEASURED' in run(edit=wheel)['verdict']
+    t = np.arange(0, 8, .02); ts = np.arange(0, 8, .1); W = np.repeat(np.where(t < 3.2, .15, 0.0)[:, None], 4, 1)
+    r = measure('x', t, W, ts, np.where((ts < 1) | ((ts >= 1.2) & (ts < 3)), .15, 0.0), {})
+    assert 'came back' in r['verdict'] or r['verdict'] == 'FAIL'
+
+
+def test_the_limit_is_not_rounded():
+    r = run(edit=lambda t, W: (t, np.repeat(np.where(t < 6.0035, .15, 0.0)[:, None], 4, 1)), after=6.0); assert r['rest_s'] in (1.0, 1.01, 1.02) and r['verdict'] == 'FAIL'

@@ -101,7 +101,8 @@ def mapped(name, w, d, armed, sh, val, wait, chk, why, out):
         time.sleep(4)
         if name == 'stop_manual': out['manual_after'] = next((round(t - t0, 2) for t, n, _ in w.nav if t > t0 and n == 0), None); chk(w.nav[-1][1:] == (0, 2) and out['manual_after'] is not None, 'Manual was not taken')
     time.sleep(3.5); rows = [r for r in w.path if r[0] >= t0]; end = rows[-1]
-    rest = next((b[0] for a, b in zip(rows[-2::-1], rows[:0:-1]) if abs(a[3]) > .03), t0)      # at rest: never above 0.03 m/s again
+    fast = [i for i, r in enumerate(rows) if abs(r[3]) > .03]; rest = rows[min(fast[-1] + 1, len(rows) - 1)][0] if fast else t0      # at rest: never above 0.03 m/s again
+    chk(end[0] - rest >= 3.0 and max(b[0] - a[0] for a, b in zip(rows, rows[1:])) < .3, 'not 3 s of proven rest')
     out.update(rest_after=round(rest - t0, 2), way=round(sum(dist(a, b) for a, b in zip(rows, rows[1:])), 2)); chk(out['way'] < .6, 'rolled too far')
     if not text: chk(out['rest_after'] < 1.0 and out['way'] < .3, 'stop too late')
     return why, out
