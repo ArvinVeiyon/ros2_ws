@@ -78,7 +78,7 @@ def mapped(name, w, d, armed, sh, val, wait, chk, why, out):
     if name == 'rolls_back': w.fake = -0.15; text = 'rolling_back'
     if name == 'no_stop': w.fake = 0.15; w.cmd = 0.0; text = 'not_stopping'
     if name == 'stop_button': w.permit = False; w.cmd = 0.0
-    if name == 'stop_manual': sh('commander', 'mode', 'manual'); out['manual_after'] = next((round(t - t0, 2) for t, n, _ in w.nav if t > t0 and n == 0), None)
+    if name == 'stop_manual': sh('commander', 'mode', 'manual')
     if name == 'stop_kill': w.kill = True
     if text:
         off = lambda: next((t for t, _, a in w.nav if t > t0 and a == 1), None)
@@ -87,7 +87,7 @@ def mapped(name, w, d, armed, sh, val, wait, chk, why, out):
         out['seen_after'] = round(w.stops[0][0] - t0, 2) if w.stops else None
     else:
         time.sleep(4)
-        if name == 'stop_manual': chk(w.nav[-1][1:] == (0, 2) and out['manual_after'] is not None, 'Manual was not taken')
+        if name == 'stop_manual': out['manual_after'] = next((round(t - t0, 2) for t, n, _ in w.nav if t > t0 and n == 0), None); chk(w.nav[-1][1:] == (0, 2) and out['manual_after'] is not None, 'Manual was not taken')
     time.sleep(1); rows = [r for r in w.path if r[0] >= t0]; end = rows[-1]
     rest = next((b[0] for a, b in zip(rows[-2::-1], rows[:0:-1]) if abs(a[3]) > .03), t0)      # at rest: never above 0.03 m/s again
     out.update(rest_after=round(rest - t0, 2), way=round(dist(p, end), 2)); chk(out['way'] < .6, 'rolled too far')

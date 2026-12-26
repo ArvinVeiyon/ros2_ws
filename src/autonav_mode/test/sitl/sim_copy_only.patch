@@ -1,5 +1,5 @@
 diff --git a/src/modules/simulation/simulator_sih/sih.cpp b/src/modules/simulation/simulator_sih/sih.cpp
-index d6227ed4fa..785b4d3a4d 100644
+index d6227ed4fa..d17215df28 100644
 --- a/src/modules/simulation/simulator_sih/sih.cpp
 +++ b/src/modules/simulation/simulator_sih/sih.cpp
 @@ -302,10 +302,14 @@ void Sih::init_variables()
@@ -29,7 +29,21 @@ index d6227ed4fa..785b4d3a4d 100644
  	static constexpr float MU_R = 0.3f;                     // [-] Rolling Coefficient of friction
  	static constexpr float ROLLING_THRESHOLD = 0.05f;       // [m/s] Threshold for rolling resistance
  	static constexpr float STATIC_THRESHOLD = 0.01f;        // [m/s] Threshold for static resistance
-@@ -453,10 +457,10 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
+@@ -443,7 +447,12 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
+ 
+ 	// --- Compute inputs ---
+ 	const float delta = MAX_STEER_ANGLE * steering_cmd; // [rad] Steering angle
+-	const float F_x = MAX_THROTTLE_FORCE * throttle_cmd;         // [N] Throttle force
++	// ~/sim copy only: like Terra's ESCs, the throttle asks for a wheel SPEED (1.5 m/s at full throttle = RO_MAX_THR_SPEED), it is no fixed force:
++	// that stuck and jerked at 0.15 m/s. Zero throttle = no motor force at all, the rover only rolls out: no brake that Terra may not have.
++	static constexpr float SPEED_AT_FULL = 1.5f;  // [m/s]
++	static constexpr float SPEED_GAIN = 1500.f;   // [N/(m/s)]
++	const float F_x = fabsf(throttle_cmd) < 0.01f ? 0.f :
++			  math::constrain(SPEED_GAIN * (SPEED_AT_FULL * throttle_cmd - v_B(0)), -MAX_THROTTLE_FORCE, MAX_THROTTLE_FORCE); // [N]
+ 
+ 	// --- Compute forces and moments ---
+ 	float F_y = 0.f; // [N] Lateral force
+@@ -453,10 +462,10 @@ void Sih::generate_rover_ackermann_dynamics(const float throttle_cmd, const floa
  		// Equations based on the lateral dynamics of the bicycle model from [1]
  		// [1] Sri Anumakonda, Everything you need to know about Self-Driving Cars in <30 minutes
  		// Link: https://srianumakonda.medium.com/everything-you-need-to-know-about-self-driving-in-30-minutes-b38d68bd3427
