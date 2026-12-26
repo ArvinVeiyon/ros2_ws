@@ -14,6 +14,7 @@ The lidar's mount pose in base_link comes in as parameters from d500_lidar.launc
 as the static TF it publishes), so the filter needs no TF lookup and starts instantly.
 """
 import math
+import time
 
 import numpy as np
 import rclpy
@@ -41,13 +42,24 @@ class ScanSelfFilter(Node):
         self.create_subscription(LaserScan, self.inp, self.cb, qos_profile_sensor_data)
         self.n = self.blanked = 0
         self.create_timer(60.0, self.report)
+        # The driver only prints "time out" for ever when the USB drops (2026-12-26). This program ends instead: the launch
+        # ends with it, systemd starts everything again and the port is opened anew. 0 = never.
+        self.no_scan_s, self.last = p('exit_without_scan_s', 8.0), time.monotonic()
+        self.create_timer(1.0, self.watch)
         self.get_logger().info(
             f'self-filter {self.inp} -> {self.out}: blank points inside footprint '
             f'x[{self.xmin:+.3f},{self.xmax:+.3f}] y[{self.ymin:+.3f},{self.ymax:+.3f}] + {self.margin:.2f} m '
             f'(front edge + {self.margin_front:.2f} m); '
             f'lidar at ({self.lx:.3f}, {self.ly:.4f}) yaw {math.degrees(self.lyaw):+.1f} deg')
 
+    def watch(self):
+        gone = time.monotonic() - self.last
+        if self.no_scan_s > 0 and gone > self.no_scan_s:
+            self.get_logger().error(f'no lidar data for {gone:.0f} s: ending, so that the lidar service starts again')
+            raise SystemExit(1)
+
     def cb(self, m: LaserScan):
+        self.last = time.monotonic()
         r = np.asarray(m.ranges, dtype=np.float32)
         key = (len(r), m.angle_min, m.angle_increment)
         if self.cache is None or self.cache[0] != key:

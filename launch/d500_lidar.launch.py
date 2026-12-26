@@ -35,7 +35,8 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     args = [
-        DeclareLaunchArgument('port', default_value='/dev/ttyUSB0'),
+        # By id: after a USB drop on 2026-12-26 the lidar came back as ttyUSB1 and ttyUSB0 no longer existed.
+        DeclareLaunchArgument('port', default_value='/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0'),
         DeclareLaunchArgument('topic', default_value='scan_lidar_raw'),
         DeclareLaunchArgument('frame_id', default_value='lidar_link'),
         DeclareLaunchArgument('publish_tf', default_value='true'),
