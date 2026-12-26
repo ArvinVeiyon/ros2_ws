@@ -13,7 +13,7 @@ MAPPED = CASES[CASES.index('unused'):]          # as on a saved map: motion perm
 
 class World:
     """In THIS process (one per case): the rover's wheels, Nav2's command, the manager's request."""
-    def __init__(self, inst, sh):
+    def __init__(self, inst, sh, name=''):
         import rclpy
         from geometry_msgs.msg import Twist
         from nav_msgs.msg import Odometry
@@ -33,7 +33,11 @@ class World:
             if s != self.state: self.states.append((round(time.monotonic(), 2), s))
             self.state = s; self.state_t = time.monotonic()
         n.create_subscription(String, '/rover_ekf_bridge/state', st, 1)
-        self.stops = []; n.create_subscription(String, '/autonav_mode/safety_stop', lambda m: self.stops.append((time.monotonic(), json.loads(m.data))), 10)
+        self.stops = []
+        def stopped(m):                                    # as rover_nav_manager: a safety stop uses the operator's word up
+            self.stops.append((time.monotonic(), json.loads(m.data)))
+            if name == 'swing': self.req = 'off:'
+        n.create_subscription(String, '/autonav_mode/safety_stop', stopped, 10)
         def odom():
             if self.mode == 'air': self.v += (max(-0.7, min(0.7, 1.5 * self.thr)) - self.v) * 0.02 / 0.15
             if self.mode == 'swing': self.sw += 1; self.v = 0.25 if self.sw // 30 % 2 else -0.25
@@ -132,7 +136,7 @@ def case(name, inst):
     try:
         start('agent', ['MicroXRCEAgent', 'udp4', '-p', str(port)]); px4()
         wait('px4 up', lambda: val('vehicle_status', 'nav_state') != '', 25)
-        w = World(inst, sh); w.stick = name == 'stop_manual'
+        w = World(inst, sh, name); w.stick = name == 'stop_manual'
         start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge'])
         mode = lambda: start('mode', [f'{INST}/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', p] for p in ('position_wait.enabled:=true', 'collision.enabled:=false', 'disarm_guard.enabled:=true') + (('motion_permit.required:=true', 'motion_permit.max_speed:=0.15') if name in MAPPED else ())), []))
         mode()
@@ -166,7 +170,10 @@ def case(name, inst):
                         if w.slip.add(now, (0.0, 0.0, 0.0), (w.way, 0.0, 0.0)) and not w.req.startswith('fault'): w.req = 'fault:a'; out['slip_seen'] = round(now, 1)
             out.update(disarmed_after=round(time.monotonic() - t0, 1), wheels=(round(lo, 2), round(hi, 2)))
             chk(not armed(), 'NOT DISARMED'); time.sleep(1); out['state'] = w.state
-            chk(w.state.get('reason') == ('wheels_swing' if name == 'swing' else 'wheels_slip') and not w.state['sending'], 'bridge still on')
+            chk(not w.state['sending'], 'bridge still on')
+            if name == 'swing':                            # whichever sees it first: the bridge (4 turns) or, since 12-26, the speed guard
+                out['stopped_by'] = w.stops[0][1]['reason'] if w.stops else None; chk(out['stopped_by'] in ('wheels_swing', 'rolling_back', 'not_stopping'), 'stopped for another reason')
+            else: chk(w.state.get('reason') == 'wheels_slip', 'another reason')
             return why, out
         if name in MAPPED: return mapped(name, w, d, armed, sh, val, wait, chk, why, out)
         time.sleep(4); w.cmd = 0.3; wait('drives', lambda: w.v > 0.15, 12); time.sleep(4); out['v'] = v0 = round(w.v, 2); chk(armed() and v0 > 0.15, 'not driving before the fault')

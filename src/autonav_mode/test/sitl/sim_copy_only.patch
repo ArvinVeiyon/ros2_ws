@@ -1,3 +1,17 @@
+diff --git a/platforms/posix/src/px4/common/drv_hrt.cpp b/platforms/posix/src/px4/common/drv_hrt.cpp
+index b510229bc0..2cd48cb818 100644
+--- a/platforms/posix/src/px4/common/drv_hrt.cpp
++++ b/platforms/posix/src/px4/common/drv_hrt.cpp
+@@ -459,6 +459,9 @@ hrt_call_invoke()
+ 				//PX4_INFO("call deadline set to %lu now=%lu", call->deadline,  now);
+ 			}
+ 
++			// ~/sim copy only: the callout ran UNLOCKED, so another thread may have scheduled this entry meanwhile. Entered twice, the list
++			// breaks and every timer of the simulated PX4 stops (seen at arming, 12-26). On the FC callouts run inside the interrupt.
++			sq_rem(&call->link, &callout_queue);
+ 			hrt_call_enter(call);
+ 		}
+ 	}
 diff --git a/src/modules/simulation/simulator_sih/sih.cpp b/src/modules/simulation/simulator_sih/sih.cpp
 index d6227ed4fa..d17215df28 100644
 --- a/src/modules/simulation/simulator_sih/sih.cpp

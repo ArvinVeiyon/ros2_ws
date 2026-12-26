@@ -4,6 +4,7 @@
 cd ~/.cache/ros2_ws_dev; source /opt/ros/jazzy/setup.bash; source ~/ros2_ws/install/setup.bash; S=$HOME/sim/logs
 echo "== build"; nice colcon --log-base ~/sim/ros/log build --base-paths src/autonav_mode --build-base ~/sim/ros/build --install-base ~/sim/ros/install --cmake-args -DBUILD_TESTING=ON > $S/build.txt 2>&1; grep -E "error|Failed|Summary|warning" $S/build.txt
 for t in disarm_guard speed_guard position_wait motion_permit; do ~/sim/ros/build/autonav_mode/test_$t 2>&1 | grep -E "FAILED|PASSED|Failure"; done
+export PYTHONPATH=$PWD/src/rover_nav_manager:$PYTHONPATH      # the code of this branch, not the installed one
 cp src/autonav_mode/test/sitl/*.py ~/sim/scripts/
 echo "== new cases"; nice python3 src/autonav_mode/test/sitl/bridge_test.py unused too_fast backwards_cmd rolls_back no_stop stop_button stop_manual stop_kill 2>&1 | grep -E "^(PASS|FAIL)|Error"
 echo "== drives"; export ROS_DOMAIN_ID=42 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST

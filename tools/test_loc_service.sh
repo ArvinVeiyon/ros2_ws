@@ -11,11 +11,11 @@ echo png > $T/map_export/A/A.png; S=$(sha256sum < $T/map_export/A/A.png | cut -d
 printf '#!/bin/bash\nwhile :; do echo "{\\"position\\":{\\"state\\":\\"$(cat %s/state)\\",\\"reason\\":null,\\"map\\":\\"A\\",\\"reference_id\\":\\"%s\\",\\"x\\":1.0,\\"y\\":2.0,\\"yaw\\":0.5,\\"odom\\":[0,0,0]}}" > %s/spool/s.tmp; mv %s/spool/s.tmp %s/spool/status.json; sleep 0.5; done\n' $T $S $T $T $T > $B/nav_manager
 chmod +x $T/fake_rtab $B/nav_manager
 python3 - "$T" "$S" <<'P'
-import json,os,sqlite3,sys
+import hashlib,json,os,sqlite3,sys
 t,s=sys.argv[1:]; d=t+'/rover_data/maps/A'
 c=sqlite3.connect(d+'.db'); c.execute('create table Info(parameters)'); c.execute("insert into Info values('Kp/RoiRatios:0 0 0 0;Vis/RoiRatios:0 0 0 0')"); c.commit(); c.close()
 st=os.stat(d+'.db'); open(t+'/rover_data/maps/.gcontrol_maps','w').write('A\n')
-json.dump({'mode':'visicp','db_size':st.st_size,'operator_accepted_utc':'x','runs':[{'test_bag':'t','accepted':100,'total':100}]},open(d+'.reloc.json','w'))
+json.dump({'mode':'visicp','db_size':st.st_size,'operator_accepted_utc':'x','db_sha256':hashlib.sha256(open(d+'.db','rb').read()).hexdigest(),'runs':[{'test_bag':'t','accepted':100,'total':100}]},open(d+'.reloc.json','w'))
 json.dump({'db_size':st.st_size,'db_mtime':int(st.st_mtime),'result':{'sha256':s}},open(t+'/map_export/A/meta.json','w'))
 P
 cat > $T/sensors.py <<'P'
