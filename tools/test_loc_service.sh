@@ -4,7 +4,7 @@ exec 9>/tmp/loc_tests.lock; flock 9      # one of the two at a time: loc_job loo
 set -u; T=$(mktemp -d); H=$(cd "$(dirname "$0")" && pwd); R=$HOME
 export ROS_DOMAIN_ID=43 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_LOG_DIR=$T/log
 set +u; source /opt/ros/jazzy/setup.bash; source $R/ros2_ws/install/setup.bash; set -u
-export HOME=$T LOC_DIR=$T/loc LOC_WS=$T/ws NAV_SPOOL=$T/spool LOC_RTABMAP=$T/fake_rtab
+export HOME=$T LOC_DIR=$T/loc LOC_WS=$T/ws NAV_SPOOL=$T/spool LOC_RTABMAP=$T/fake_rtab LOC_PX4='echo PX4 1 0'      # disarmed: nobody restarts a position while PX4 is silent
 B=$T/ws/install/rover_nav_manager/lib/rover_nav_manager; mkdir -p $T/spool $T/rover_data/{maps,field} $B $T/map_export/A
 printf '#!/bin/bash\nexec 9>&-; echo "$@" > %s/args; exec sleep 300\n' $T > $T/fake_rtab
 echo png > $T/map_export/A/A.png; S=$(sha256sum < $T/map_export/A/A.png | cut -d' ' -f1); echo finding > $T/state
