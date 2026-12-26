@@ -2,7 +2,7 @@
 """The position bridge with its gate, autonav_mode and its disarm guard, in PX4's simulator (SITL, unchanged flight code a52c38b07d).
 Usage: bridge_test.py CASE [CASE ...] | all      Own ROS domain, own port, no MAVLink: it cannot reach Terra or G-Control.
 On the floor /odom = the simulated rover's true speed. In the air: the body weighs 20 t so it stays, /odom = wheels that follow the throttle."""
-import glob, json, os, shutil, signal, subprocess, sys, threading, time
+import glob, json, math, os, shutil, signal, subprocess, sys, threading, time
 SIM = os.path.expanduser('~/sim'); B = SIM + '/px4/build/px4_sitl_default'; INST = SIM + '/ros/install'
 sys.path.insert(0, os.path.realpath(__file__).split('/autonav_mode/')[0] + '/rover_nav_manager')
 from rover_nav_manager.bridge import Slip  # noqa: E402
@@ -17,15 +17,16 @@ class World:
         import rclpy
         from geometry_msgs.msg import Twist
         from nav_msgs.msg import Odometry
-        from px4_msgs.msg import ActionRequest, RoverThrottleSetpoint, VehicleStatus
+        from px4_msgs.msg import ActionRequest, ManualControlSetpoint, RoverThrottleSetpoint, VehicleLocalPosition, VehicleStatus
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import Header, String
         rclpy.init(); self.r = rclpy; n = self.n = rclpy.create_node('sim_world'); self.sh = sh
         self.v, self.cmd, self.req, self.mode, self.thr, self.state, self.states, self.sw = 0.0, 0.0, None, 'floor', 0.0, {}, [], 0; self.quiet = False; self.arm, self.ended = 0, []
-        self.permit, self.wz, self.fake, self.kill, self.path = None, 0.0, None, False, []      # fake: what the wheels report instead of the truth
+        self.permit, self.wz, self.fake, self.kill, self.path, self.stick, self.nav = None, 0.0, None, False, [], False, []      # fake: what the wheels report instead of the truth
         self.od, self.tw, self.rq = n.create_publisher(Odometry, '/odom', 10), n.create_publisher(Twist, '/cmd_vel', 1), n.create_publisher(Header, '/nav_manager/bridge_request', 1)
         n.create_subscription(RoverThrottleSetpoint, '/fmu/out/rover_throttle_setpoint', lambda m: setattr(self, 'thr', m.throttle_body_x), qos_profile_sensor_data)
-        n.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v1', lambda m: setattr(self, 'arm', m.arming_state), qos_profile_sensor_data)
+        n.create_subscription(VehicleStatus, '/fmu/out/vehicle_status_v1', lambda m: (setattr(self, 'arm', m.arming_state), self.nav.append((time.monotonic(), m.nav_state, m.arming_state))), qos_profile_sensor_data)      # (when, mode, armed)
+        n.create_subscription(VehicleLocalPosition, '/fmu/out/vehicle_local_position_groundtruth_v1', self.truth, qos_profile_sensor_data)
         def st(m):
             s = json.loads(m.data)
             if self.state.get('sending') and not s['sending']: self.ended.append(self.arm)      # what PX4 was at that moment
@@ -46,21 +47,18 @@ class World:
         def permit():
             if self.permit is not None: h = Header(frame_id='sim:1' if self.permit else 'revoke'); h.stamp = n.get_clock().now().to_msg(); pm.publish(h)
             if self.kill: k = ActionRequest(action=ActionRequest.ACTION_KILL, source=ActionRequest.SOURCE_RC_SWITCH, timestamp=time.time_ns() // 1000); ka.publish(k)
+        mc = n.create_publisher(ManualControlSetpoint, '/fmu/in/manual_control_input', qos_profile_sensor_data)
+        def stick():                                      # a transmitter, sticks centred: without one PX4 refuses Manual
+            if self.stick: mc.publish(ManualControlSetpoint(valid=True, data_source=ManualControlSetpoint.SOURCE_MAVLINK_0))
+        n.create_timer(0.05, stick)
         n.create_timer(0.1, permit)
         n.create_timer(0.02, odom); n.create_timer(0.05, cmd); n.create_timer(0.5, req)
         threading.Thread(target=rclpy.spin, args=(n,), daemon=True).start()
-        threading.Thread(target=self.truth, daemon=True).start()
 
-    def truth(self):
-        while True:
-            if self.mode == 'floor':
-                s = self.sh('listener', 'vehicle_local_position_groundtruth', '-n', '1')
-                try:
-                    f = lambda k: float(next(l for l in s.splitlines() if l.strip().startswith(k + ':')).split(':')[1])
-                    import math
-                    v = f('vx') * math.cos(f('heading')) + f('vy') * math.sin(f('heading')); self.v = 0.0 if abs(v) < 0.02 else v; self.path.append((time.monotonic(), f('x'), f('y'), v))      # wheels do not report a creep
-                except (StopIteration, ValueError): pass
-            time.sleep(0.03)
+    def truth(self, m):                                   # by message: read through the command line it came late and in steps, and the rover only crept
+        if self.mode != 'floor': return
+        v = m.vx * math.cos(m.heading) + m.vy * math.sin(m.heading); self.v = 0.0 if abs(v) < 0.02 else v      # wheels do not report a creep
+        self.path.append((time.monotonic(), m.x, m.y, v))
 
 
 def mapped(name, w, d, armed, sh, val, wait, chk, why, out):
@@ -80,14 +78,16 @@ def mapped(name, w, d, armed, sh, val, wait, chk, why, out):
     if name == 'rolls_back': w.fake = -0.15; text = 'rolling_back'
     if name == 'no_stop': w.fake = 0.15; w.cmd = 0.0; text = 'not_stopping'
     if name == 'stop_button': w.permit = False; w.cmd = 0.0
-    if name == 'stop_manual': sh('commander', 'mode', 'manual')
+    if name == 'stop_manual': sh('commander', 'mode', 'manual'); out['manual_after'] = next((round(t - t0, 2) for t, n, _ in w.nav if t > t0 and n == 0), None)
     if name == 'stop_kill': w.kill = True
     if text:
-        while armed() and time.monotonic() - t0 < 12: time.sleep(.05)
-        out['disarmed_after'] = round(time.monotonic() - t0, 2); chk(not armed(), 'NOT DISARMED'); chk(out['disarmed_after'] < 4, 'late'); chk(w.stops and w.stops[0][1]['reason'] == text, f'another reason {w.stops[:1]}')
+        off = lambda: next((t for t, _, a in w.nav if t > t0 and a == 1), None)
+        while off() is None and time.monotonic() - t0 < 12: time.sleep(.05)
+        out['disarmed_after'] = round((off() or time.monotonic()) - t0, 2); chk(not armed(), 'NOT DISARMED'); chk(out['disarmed_after'] < 4, 'late'); chk(w.stops and w.stops[0][1]['reason'] == text, f'another reason {w.stops[:1]}')
         out['seen_after'] = round(w.stops[0][0] - t0, 2) if w.stops else None
     else:
         time.sleep(4)
+        if name == 'stop_manual': chk(w.nav[-1][1:] == (0, 2) and out['manual_after'] is not None, 'Manual was not taken')
     time.sleep(1); rows = [r for r in w.path if r[0] >= t0]; end = rows[-1]
     rest = next((b[0] for a, b in zip(rows[-2::-1], rows[:0:-1]) if abs(a[3]) > .03), t0)      # at rest: never above 0.03 m/s again
     out.update(rest_after=round(rest - t0, 2), way=round(dist(p, end), 2)); chk(out['way'] < .6, 'rolled too far')
@@ -103,6 +103,7 @@ def case(name, inst):
                PX4_PARAM_EKF2_GPS_CTRL='0', PX4_PARAM_EKF2_EV_CTRL='4', PX4_PARAM_COM_ARM_WO_GPS='1', PX4_PARAM_COM_RC_IN_MODE='4', PX4_PARAM_COM_OBL_RC_ACT='7')
     if name == 'air': env['PX4_PARAM_SIH_MASS'] = '20000'
     os.environ.update({k: env[k] for k in ('ROS_DOMAIN_ID', 'ROS_AUTOMATIC_DISCOVERY_RANGE')})
+    if name == 'stop_manual': env['PX4_PARAM_COM_RC_IN_MODE'] = '1'
     procs, why, out = {}, [], {}
     def start(n, cmd, **k):
         procs[n] = subprocess.Popen(cmd, env=env, stdout=open(f'{d}/{n}.log', 'a'), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, **k)
@@ -131,7 +132,7 @@ def case(name, inst):
     try:
         start('agent', ['MicroXRCEAgent', 'udp4', '-p', str(port)]); px4()
         wait('px4 up', lambda: val('vehicle_status', 'nav_state') != '', 25)
-        w = World(inst, sh)
+        w = World(inst, sh); w.stick = name == 'stop_manual'
         start('bridge', [f'{INST}/rover_ekf_bridge/lib/rover_ekf_bridge/rover_ekf_bridge'])
         mode = lambda: start('mode', [f'{INST}/autonav_mode/lib/autonav_mode/autonav_mode', '--ros-args'] + sum((['-p', p] for p in ('position_wait.enabled:=true', 'collision.enabled:=false', 'disarm_guard.enabled:=true') + (('motion_permit.required:=true', 'motion_permit.max_speed:=0.15') if name in MAPPED else ())), []))
         mode()

@@ -6,6 +6,7 @@ stop of autonav_mode, ideal wheels: it checks routes and driving around things, 
     VIEW=1: repeats the scenarios until it is stopped (tools/drive_view.sh shows it live in Foxglove).
     drive_sim.py <map export dir> <zones json or -> <scenario ...>     scenario = name:x,y,yaw:gx,gy[;gx,gy ...][:box ...][:blocked|:safe]
     several goals = one mission, all of them must be reached in this order (out and back, loops)
+    ROVER_NAV2_PIVOT=1 = the rover may turn on the spot (Terra's autonav_mode does not allow it yet)
     SPEED=0.30 = another top speed (default: the manager's own)
     box = x,y,half size            stands there before Start (as many as wanted)
           x,y,half@d               appears after d metres driven
@@ -28,6 +29,7 @@ import yaml
 from geometry_msgs.msg import Twist, TransformStamped
 from nav_msgs.msg import Odometry
 from PIL import Image
+from scipy.ndimage import distance_transform_edt
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
@@ -50,6 +52,7 @@ BEAMS, RANGE = 500, 6.0          # as the D500 (502 per turn, 8 Hz); with 240 th
 class Rover(FakeRover):
     def __init__(self, name, occ, res, org):
         super().__init__(name, (0.0, 0.0))
+        self.dist = distance_transform_edt(~occ) * res
         self.occ, self.res, self.org, self.boxes, self.way = occ, res, org, [], 0.0
         self.yaw, self.cmd, self.cmd_t, self.permit_t, self.v, self.w = 0.0, (0.0, 0.0), 0.0, 0.0, 0.0, 0.0
         self.track, self.vmax, self.back, self.closest, self.t = [], 0.0, False, 9.0, time.monotonic()
@@ -70,6 +73,9 @@ class Rover(FakeRover):
         for (ax, ay), (bx, by) in zip(BODY, BODY[1:] + BODY[:1]):
             edge += [(ax + (bx - ax) * k / 12, ay + (by - ay) * k / 12) for k in range(12)]
         self.edge = np.array(edge)
+        xs, ys = [p[0] for p in BODY], [p[1] for p in BODY]                  # the whole area, not only the outline: 2 cm steps, edges included
+        self.area = np.array([(a, b) for a in np.linspace(min(xs), max(xs), 38) for b in np.linspace(min(ys), max(ys), 24)])
+        self.pivot, self.spun = os.environ.get('ROVER_NAV2_PIVOT') == '1', 0.0
 
     def on_cmd(self, m):
         self.cmd, self.cmd_t = (m.linear.x, m.angular.z), time.monotonic()
@@ -110,10 +116,12 @@ class Rover(FakeRover):
         go = t - self.cmd_t < 0.5 and t - self.permit_t < 0.3 and self.nav == 23 and self.arm == 2
         v, w = self.cmd if go else (0.0, 0.0)
         self.back |= v < -1e-3
-        w = max(-abs(v) / 0.30, min(abs(v) / 0.30, w))      # autonav_mode's no-pivot guard
+        if not self.pivot:
+            w = max(-abs(v) / 0.30, min(abs(v) / 0.30, w))      # autonav_mode's no-pivot guard
         self.v += max(-1.0 * dt, min(1.0 * dt, v - self.v))
         self.w += max(-2.0 * dt, min(2.0 * dt, w - self.w))
         self.yaw += self.w * dt
+        self.spun += abs(self.w) * dt if abs(self.v) < 0.02 else 0.0
         self.odom[0] += self.v * math.cos(self.yaw) * dt
         self.odom[1] += self.v * math.sin(self.yaw) * dt
         self.vmax = max(self.vmax, self.v)
@@ -194,9 +202,19 @@ class Rover(FakeRover):
         return min([float(np.hypot(np.maximum(abs(x - b[0]) - b[2], 0), np.maximum(abs(y - b[1]) - b[2], 0)).min()) for b in self.there()], default=9.0)
 
     def touches(self):
-        """The body's outline on a wall or the box?"""
+        """Any part of the body on a wall or the box?"""
+        return bool(self.hit(*self.body()).any())
+
+    def body(self):
         c, s = math.cos(self.yaw), math.sin(self.yaw)
-        return bool(self.hit(self.odom[0] + c * self.edge[:, 0] - s * self.edge[:, 1], self.odom[1] + s * self.edge[:, 0] + c * self.edge[:, 1]).any())
+        return self.odom[0] + c * self.area[:, 0] - s * self.area[:, 1], self.odom[1] + s * self.area[:, 0] + c * self.area[:, 1]
+
+    def wall_gap(self):
+        """Distance from the body to the nearest wall cell of the map (cell centres: +- half a cell)."""
+        x, y = self.body()
+        i, j = np.floor((x - self.org[0]) / self.res).astype(int), np.floor((y - self.org[1]) / self.res).astype(int)
+        h, w = self.occ.shape
+        return float(self.dist[np.clip(h - 1 - j, 0, h - 1), np.clip(i, 0, w - 1)].min())
 
 
 def main(folder, zones, *scen):
@@ -282,15 +300,18 @@ def main(folder, zones, *scen):
             spin(1)
             r.boxes = [box(a) for a in boxes]
             spin(3)                                      # what stands there is seen before Start
-            r.track, r.vmax, r.back, r.closest = [], 0.0, False, 9.0
-            hit, st = [], status()
+            r.track, r.vmax, r.back, r.closest, r.spun, wall = [], 0.0, False, 9.0, 0.0, [9.0]
+            hit, zone, st = [], [], status()
             ans = cmd(cmd='start', plan_id=(st.get('plan') or {}).get('plan_id') or 'none', stop_seq=st.get('stop_seq'), epoch=st['position']['epoch'],
                       sha256=st['position']['reference_id'])
             t0 = time.monotonic()
             over = lambda: status().get('state') not in ('running', 'loaded', 'waiting_start') or status().get('reason') not in (None, '')
 
             def done():
-                r.closest = min(r.closest, r.gap())
+                r.closest, wall[0] = min(r.closest, r.gap()), min(wall[0], r.wall_gap())
+                bad_zone = z.body_in((r.odom[0], r.odom[1], r.yaw))
+                if bad_zone:
+                    zone.append((bad_zone, round(r.odom[0], 2), round(r.odom[1], 2)))
                 if r.touches():
                     hit.append((round(r.odom[0], 2), round(r.odom[1], 2)))
                 return time.monotonic() - t0 > 2 and over()
@@ -302,13 +323,12 @@ def main(folder, zones, *scen):
             way = sum(math.dist(a[:2], b[:2]) for a, b in zip(r.track, r.track[1:]))
             missed = [a for a in goals if min((math.dist(a, t[:2]) for t in r.track), default=9) > 0.45]
             turned = sum(math.remainder(b[2] - a[2], math.tau) for a, b in zip(r.track, r.track[1:]))
-            zone = any(z.body_in((x, y, 0.0)) for x, y in ())
             ok = loaded.get('ok') and ans.get('ok') and not hit and not r.back and r.vmax <= top + 0.01 and not zone and not missed and (
                 r.way > 0.3 and r.v < 0.02 if want == 'safe' else off > 0.5 and r.v < 0.02 if want else off < 0.45)
             bad += not ok
             print('PASS' if ok else 'FAIL', n, f'{time.monotonic() - t0:.0f} s, {way:.1f} m driven, turned {math.degrees(turned):.0f} deg, missed {missed or "nothing"}, {off:.2f} m from the goal, top {r.vmax:.2f} m/s,'
-                  f' box gap {r.closest:.2f} m,'
-                  f' touched {hit[:2] or "nothing"}, state {st.get("state")} {st.get("reason")}, start {ans.get("ok")} {ans.get("error", "")} {ans.get("reason", "")}',
+                  f' on the spot {math.degrees(r.spun):.0f} deg, wall gap {wall[0]:.2f} m, box gap {r.closest:.2f} m,'
+                  f' touched {hit[:2] or "nothing"}, no-go {zone[:2] or "never"}, state {st.get("state")} {st.get("reason")}, start {ans.get("ok")} {ans.get("error", "")} {ans.get("reason", "")}',
                   'track', r.track[::20], flush=True)
             r.word = f'{n}: {"arrived" if off < 0.45 else "stopped"}'
             cmd(cmd='cancel')
