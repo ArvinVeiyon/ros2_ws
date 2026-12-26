@@ -152,3 +152,25 @@ trusted heading, boundary, GPS goals, roads.
 
 **Status 12-25 noon:** (1) map job, zones and accept live; test-drive judging live 13:05; WSL's screens and the first real drive to do · AutoNav Start checks
 (`epoch`, `sha256`) installed 12:16 · AutoNav stays NO-GO until (3).
+
+## Revision 2026-12-26 — state before the first goal from G-Control
+
+**The goal now:** the first self-driven AutoNav goal from G-Control on the accepted map `Trial_House`, large room. Nothing extra is built before it (operator).
+The operator starts every drive; no script drives the rover.
+
+| Item | State 2026-12-26 |
+|---|---|
+| Speed guard, bridge checks, floor confirmation, disarm guard, 0.15 m/s | ✅ installed on both Pis (`9b3d741`); simulator runs passed |
+| Position drop-outs, lidar USB port and restart | ✅ installed on ROZ-NAV2; 10 min standing without a loss; ⬜ not shown while driving |
+| Lidar or Gemini lost while driving | simulator: stops in about 0.6 s and 0.18 m |
+| Armed in AutoNav without Start | ✅ 25 s, wheels 0 rpm (01:04, before the present install); ⬜ again, combined with the first stop drive |
+| Stop drives: RC kill switch, RC to Manual, Stop in G-Control | ⬜ each ≤ 1.0 s and ≤ 0.30 m, still for 3 s |
+| First goal 1 m, then 2 m | ⬜ |
+| ESC time-out 300 ms, 2 A | set, not proven; operator: no CAN interruption test, watch the ESCs over CAN and PX4's errors. Codex has not given its GO for stop drives |
+| ESC motor current limit | 30 A on all four since 14:53 (was 25 A); ⬜ not driven yet |
+
+**Gemini for holes, steps, low and high obstacles (operator's wish; indoor first, later outdoor):** step 1, code and simulator, is done on branch `map-create`
+(`161ac7b`): hole, low box, table, kerb and backing past a hole pass. ⛔ NOT installed. Next, after the first goals: live, only watching → into the planner →
+Codex and the operator's yes → indoor drives → outdoor.
+
+Size of the rover: [`rover_geometry.md`](rover_geometry.md) §1. Steps and stop rules: [`setup_manual.md`](setup_manual.md) §C10.3.

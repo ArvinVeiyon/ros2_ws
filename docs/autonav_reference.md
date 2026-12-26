@@ -525,6 +525,8 @@ These follow from physics and geometry, not from preference. **Each has already 
 
 ## 12. Test ladder and status
 
+> **Status 2026-12-26** (first goal from G-Control, what is installed, what is still open): [`autonav_goal.md`](autonav_goal.md), Revision 2026-12-26.
+
 Safety tests gate capability tests. **Pass criteria, not opinions.**
 
 | ID | Test | Pass criterion | Status |
